@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `msh agent-help`: print the language reference written for AI agents.
+  It is built into the binary, so it matches the installed version and needs no network access.
 - Functions
   - `toJsonFractured`: like `toJson`, but laid out over several lines for reading, in the style of the FracturedJson library.
     Short lists and dictionaries stay on one line, long lists of numbers are written several per line,

@@ -23,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"github.com/cespare/xxhash"
+	"github.com/mitchpaulus/mshell/doc"
 	"github.com/mitchpaulus/mshell/lib"
 	"html"
 	"path/filepath"
@@ -501,6 +502,11 @@ func main() {
 		return
 	}
 
+	if len(os.Args) >= 2 && os.Args[1] == "agent-help" {
+		os.Exit(runAgentHelpCommand(os.Args[2:]))
+		return
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "fm" {
 		startDir := ""
 		if len(os.Args) >= 3 {
@@ -567,6 +573,7 @@ func main() {
 			fmt.Println("Usage: msh lsp")
 			fmt.Println("Usage: msh fm")
 			fmt.Println("Usage: msh keys")
+			fmt.Println("Usage: msh agent-help")
 			fmt.Println("")
 			fmt.Println("Options:")
 			fmt.Println("  --html       Render the input as HTML")
@@ -583,6 +590,7 @@ func main() {
 			fmt.Println("  completions  Print shell completion script")
 			fmt.Println("  fm           Open the built-in file manager")
 			fmt.Println("  keys         Show each key pressed as a key binding writes it")
+			fmt.Println("  agent-help   Print the language reference written for AI agents")
 			os.Exit(0)
 			return
 		} else if arg == "--version" {
@@ -4796,6 +4804,20 @@ func runCompletionsCommand(args []string) int {
 	return 0
 }
 
+// runAgentHelpCommand prints the language reference written for AI agents,
+// doc/mshell.md, which is built into the binary.
+func runAgentHelpCommand(args []string) int {
+	if len(args) > 0 {
+		fmt.Fprintln(os.Stderr, "Usage: msh agent-help")
+		fmt.Fprintln(os.Stderr, "Prints the language reference written for AI agents.")
+		return 2
+	}
+	if _, err := os.Stdout.WriteString(doc.AgentHelp); err != nil {
+		return 1
+	}
+	return 0
+}
+
 func runEditCommand(args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		printEditUsage()
@@ -4845,7 +4867,7 @@ _msh_completion() {
             COMPREPLY=( $(compgen -W "--html --lex --parse --type-check-only --version --help -h -c" -- "$cur") )
             return 0
         fi
-        COMPREPLY=( $(compgen -W "bin edit lsp completions keys fm" -- "$cur") )
+        COMPREPLY=( $(compgen -W "bin edit lsp completions keys fm agent-help" -- "$cur") )
         return 0
     fi
 
@@ -4938,7 +4960,7 @@ function __msh_no_files
                 return 1
             end
             return 0
-        case edit completions lsp keys fm
+        case edit completions lsp keys fm agent-help
             return 0
     end
     return 1
@@ -4959,6 +4981,7 @@ function __msh_register_completions --argument-names cmd
     complete -c $cmd -n __msh_words_match -a lsp -d 'Run the language server'
     complete -c $cmd -n __msh_words_match -a fm -d 'Open the built-in file manager'
     complete -c $cmd -n __msh_words_match -a keys -d 'Show each key pressed as a key binding writes it'
+    complete -c $cmd -n __msh_words_match -a agent-help -d 'Print the language reference written for AI agents'
 
     complete -c $cmd -f -n __msh_no_files
 
@@ -4988,7 +5011,7 @@ func nushellCompletionScript() string {
 }
 
 def "msh_commands" [] {
-  [bin edit lsp completions keys fm]
+  [bin edit lsp completions keys fm agent-help]
 }
 
 def "msh_bin_subcommands" [] {
@@ -5058,7 +5081,7 @@ export extern "mshell completions" [
 func elvishCompletionScript() string {
 	return `fn _msh_complete { |@args|
   if (== (count $args) 0) {
-    put bin edit lsp completions keys fm --html --lex --parse --type-check-only --version --help -h -c
+    put bin edit lsp completions keys fm agent-help --html --lex --parse --type-check-only --version --help -h -c
     return
   }
 
