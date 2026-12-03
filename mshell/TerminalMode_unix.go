@@ -31,3 +31,15 @@ func setRawTerminalMode(fd int) error {
 	termios.Cc[unix.VTIME] = 0
 	return unix.IoctlSetTermios(fd, ioctlWriteTermios, termios)
 }
+
+// turnOffTerminalEcho stops the terminal from showing typed keys itself,
+// and changes nothing else. leaveRawMode and enterRawMode both set echo
+// again, so nothing has to turn it back on.
+func turnOffTerminalEcho(fd int) error {
+	termios, err := unix.IoctlGetTermios(fd, ioctlReadTermios)
+	if err != nil {
+		return err
+	}
+	termios.Lflag &^= unix.ECHO | unix.ECHONL
+	return unix.IoctlSetTermios(fd, ioctlWriteTermios, termios)
+}

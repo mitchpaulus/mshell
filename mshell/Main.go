@@ -4161,6 +4161,11 @@ func (state *TermState) printPrompt() error {
 	if state.evalState.PromptQuote == nil && state.evalState.RightPromptQuote == nil {
 		state.rightPrompt = promptRender{}
 	} else {
+		// A key typed while the quotes run, such as Enter held down, is kept
+		// for the editor. With echo on, the terminal would also show it now:
+		// an Enter would leave an empty row above the prompt. A failure
+		// leaves echo on.
+		turnOffTerminalEcho(state.stdInFd)
 		// One watcher for Ctrl-C serves both quotes.
 		var running atomic.Pointer[evalCancel]
 		stopInterrupts := watchInterrupts(&running)
