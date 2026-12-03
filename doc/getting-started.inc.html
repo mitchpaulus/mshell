@@ -161,7 +161,7 @@ The error is printed once, not again while the prompt keeps failing the same way
 <h2 id="getting-started-right-prompt">Right prompt</h2>
 
 <p>
-<code>setRightPrompt</code> sets a second prompt, shown at the right edge of the row the command is typed on.
+<code>setRightPrompt</code> sets a second prompt, shown at the right edge of the prompt's rows.
 It takes the same kind of quotation as <code>setPrompt</code>: it is given a <code>PromptInfo</code> and returns a list of <code>PromptItem</code> values.
 </p>
 
@@ -180,10 +180,20 @@ It takes the same kind of quotation as <code>setPrompt</code>: it is given a <co
 </pre>
 
 <p>
-The right prompt is one line, so <code>promptNewline</code> is an error in it.
+The right prompt's lines go with the prompt's lines, counted from the top:
+its first line is at the right edge of the prompt's first line, its second line at the right edge of the prompt's second line, and so on.
+So with a prompt of two lines, a right prompt of one line is on the top line, above the row the command is typed on.
+To put it on the command's row instead, start it with <code>promptNewline</code>.
+Lines of the right prompt after the prompt's last line are not shown.
+</p>
+
+<p>
+The line beside the prompt's last line shares its row with the command.
 It is shown while the command is on one row and leaves at least one blank cell before it.
-When the command, or the history suggestion after it, grows past that, or the command takes more than one row, the right prompt is hidden until there is room again.
-A right prompt wider than the terminal is not shown.
+When the command, or the history suggestion after it, grows past that, or the command takes more than one row, that line is hidden until there is room again.
+A line beside an earlier line of the prompt stays as you type.
+It is shown when that prompt line fits on one row and leaves at least one blank cell before it.
+A line wider than the terminal is not shown.
 There is no built-in right prompt.
 </p>
 
