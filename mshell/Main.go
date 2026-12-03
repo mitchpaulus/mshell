@@ -977,12 +977,15 @@ type TermState struct {
 	// promptProblem is the last error the prompt quote gave, printed once.
 	promptProblem string
 	// rightPrompt is what the setRightPrompt quote returned for this prompt.
-	// It is painted at the right edge of the command's row while the command
-	// is one row and leaves a blank cell before it.
+	// Its lines go with the prompt's lines, counted from the top. The line
+	// beside the prompt's last line is painted at the right edge of the
+	// command's row while the command is one row and leaves a blank cell
+	// before it. The lines above it are painted once, with the prompt.
 	rightPrompt      promptRender
-	rightPromptAtoms []DisplayAtom // rightPrompt.Text with widths resolved, set by paintPrompt.
-	rightPromptWidth Cells         // Cells rightPromptAtoms take, with any blank cells kept after them; 0 when there is no right prompt.
-	rightPromptPaint []byte        // The bytes that paint rightPrompt from its first cell, set by paintPrompt.
+	rightPromptAtoms []DisplayAtom    // rightPrompt.Text with widths resolved, set by paintPrompt.
+	rightPromptWidth Cells            // Cells the right prompt's line on the command's row takes, with any blank cells kept after it; 0 when there is none.
+	rightPromptPaint []byte           // The bytes that paint that line from its first cell, set by paintPrompt.
+	rightPromptRows  []rightPromptRow // The lines painted on prompt rows above the command's row, set by paintPrompt.
 	// rightPromptProblem is the last error the right prompt quote gave, printed once.
 	rightPromptProblem string
 	// abbrProblem is the last error an abbreviation's quote gave, and
@@ -4158,6 +4161,11 @@ func (state *TermState) printPrompt() error {
 	if state.evalState.PromptQuote == nil && state.evalState.RightPromptQuote == nil {
 		state.rightPrompt = promptRender{}
 	} else {
+		// A key typed while the quotes run, such as Enter held down, is kept
+		// for the editor. With echo on, the terminal would also show it now:
+		// an Enter would leave an empty row above the prompt. A failure
+		// leaves echo on.
+		turnOffTerminalEcho(state.stdInFd)
 		// One watcher for Ctrl-C serves both quotes.
 		var running atomic.Pointer[evalCancel]
 		stopInterrupts := watchInterrupts(&running)

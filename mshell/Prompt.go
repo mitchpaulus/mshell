@@ -15,8 +15,9 @@ import (
 // The interactive prompt a user defines (ai/prompt-design.typ). The init
 // file registers a quote with setPrompt; before each prompt the shell runs
 // it on a PromptInfo and paints the list of PromptItem values it returns.
-// A quote registered with setRightPrompt is run the same way, and its one
-// line is painted at the right edge of the command's row.
+// A quote registered with setRightPrompt is run the same way, and its
+// lines are painted at the right edge of the prompt's lines, counted from
+// the top.
 // Text items are sanitized and style items take no cells, so the shell
 // lays the prompt out exactly, as it does command text.
 
@@ -360,8 +361,8 @@ func sgr(params ...int) string {
 }
 
 // renderPrompt turns the list a prompt quote returned into a prompt to
-// paint, or says what is wrong with it. A right prompt is one line, so
-// promptNewline is wrong in it.
+// paint, or says what is wrong with it. right only names the prompt in
+// an error.
 func renderPrompt(obj MShellObject, right bool) (promptRender, error) {
 	return renderPromptReusing(obj, right, promptRender{})
 }
@@ -416,9 +417,6 @@ func renderPromptReusing(obj MShellObject, right bool, last promptRender) (promp
 			}
 			text = appendTerminalSafeText(text, s, false)
 		case "promptNewline":
-			if right {
-				return promptRender{}, bad("the right prompt is one line")
-			}
 			text = append(text, '\n')
 		case "setFgColorRgb", "setBgColorRgb":
 			var rgb [3]int

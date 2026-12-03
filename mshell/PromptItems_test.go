@@ -149,13 +149,13 @@ func TestDefaultPromptIsMagenta(t *testing.T) {
 	}
 }
 
-func TestRenderRightPromptIsOneLine(t *testing.T) {
-	_, err := renderPrompt(promptList(promptItem("promptText", MShellString{"a"}), promptItem("promptNewline")), true)
-	if err == nil || !strings.Contains(err.Error(), "item 1 of the right prompt, 'promptNewline': the right prompt is one line") {
-		t.Fatalf("got %v", err)
+func TestRenderRightPromptTakesNewlines(t *testing.T) {
+	r, err := renderPrompt(promptList(promptItem("promptText", MShellString{"a"}), promptItem("promptNewline"), promptItem("promptText", MShellString{"b"})), true)
+	if err != nil || r.Text != "a\nb" {
+		t.Fatalf("text %q, error %v", r.Text, err)
 	}
 	// A newline in text is shown visibly, as in the prompt.
-	r, err := renderPrompt(promptList(promptItem("promptText", MShellString{"a\nb"})), true)
+	r, err = renderPrompt(promptList(promptItem("promptText", MShellString{"a\nb"})), true)
 	if err != nil || r.Text != "a^Jb" {
 		t.Fatalf("text %q, error %v", r.Text, err)
 	}
@@ -164,14 +164,119 @@ func TestRenderRightPromptIsOneLine(t *testing.T) {
 // rightPromptScreen paints the prompt ":: " and a right prompt on a 5 by 20
 // screen, ready for a command.
 func rightPromptScreen(t *testing.T, right promptRender) (*commandScreen, *TermState, func() (TerminalToken, error)) {
+	return rightPromptScreenWith(t, ":: ", right)
+}
+
+// rightPromptScreenWith is rightPromptScreen with another prompt.
+func rightPromptScreenWith(t *testing.T, prompt SourceText, right promptRender) (*commandScreen, *TermState, func() (TerminalToken, error)) {
 	screen := newCommandScreen(t, 5, 20)
 	state := &TermState{numRows: 5, numCols: 20, rightPrompt: right}
 	state.widthCache.remember("世", 2)
 	read := func() (TerminalToken, error) { t.Fatal("known widths requested input"); return nil, io.EOF }
-	if err := state.paintPrompt(screen, read, ":: "); err != nil {
+	if err := state.paintPrompt(screen, read, prompt); err != nil {
 		t.Fatal(err)
 	}
 	return screen, state, read
+}
+
+// typeCommand sets the command, with the cursor at its end, and paints it.
+func typeCommand(t *testing.T, screen *commandScreen, state *TermState, read func() (TerminalToken, error), command string) {
+	t.Helper()
+	state.currentCommand, state.index = SourceText(command), ByteOffset(len(command))
+	if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil {
+		t.Fatalf("%q: ready %v, error %v", command, ready, err)
+	}
+}
+
+// checkRows fails unless the screen's first rows are want, without the
+// blank cells at their ends.
+func checkRows(t *testing.T, screen *commandScreen, want ...string) {
+	t.Helper()
+	for i, w := range want {
+		if got := strings.TrimRight(screen.rowText(i), " "); got != w {
+			t.Errorf("row %d is %q, want %q", i, got, w)
+		}
+	}
+}
+
+func TestRightPromptOnTheFirstLineOfATwoLinePrompt(t *testing.T) {
+	screen, state, read := rightPromptScreenWith(t, "~/dir\n:: ", promptRender{Text: "12:30"})
+	top := "~/dir" + strings.Repeat(" ", 10) + "12:30"
+	checkRows(t, screen, top, "::")
+	if screen.row != 1 || screen.col != 3 || screen.pending {
+		t.Fatalf("cursor at %d,%d pending %v", screen.row, screen.col, screen.pending)
+	}
+	// It is not on the command's row, so no command hides it.
+	typeCommand(t, screen, state, read, strings.Repeat("x", 30))
+	checkRows(t, screen, top, ":: " + strings.Repeat("x", 17), strings.Repeat("x", 13))
+}
+
+func TestRightPromptLineOnTheCommandRowHides(t *testing.T) {
+	for _, tt := range []struct{ name, right, top string }{
+		{"as many lines as the prompt", "top\n12:30", "~/dir" + strings.Repeat(" ", 12) + "top"},
+		{"first line empty", "\n12:30", "~/dir"},
+		// The third line has no prompt line to go with.
+		{"more lines than the prompt", "top\n12:30\nmore", "~/dir" + strings.Repeat(" ", 12) + "top"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			screen, state, read := rightPromptScreenWith(t, "~/dir\n:: ", promptRender{Text: SourceText(tt.right)})
+			typeCommand(t, screen, state, read, "ab")
+			checkRows(t, screen, tt.top, ":: ab" + strings.Repeat(" ", 10) + "12:30", "")
+			typeCommand(t, screen, state, read, strings.Repeat("x", 12))
+			checkRows(t, screen, tt.top, ":: " + strings.Repeat("x", 12), "")
+			typeCommand(t, screen, state, read, "ab")
+			checkRows(t, screen, tt.top, ":: ab" + strings.Repeat(" ", 10) + "12:30", "")
+		})
+	}
+}
+
+func TestRightPromptLineNeedsABlankCellAfterThePromptLine(t *testing.T) {
+	// 14 cells of prompt line and 5 of right prompt leave one blank cell.
+	screen, _, _ := rightPromptScreenWith(t, SourceText(strings.Repeat("p", 14) + "\n:: "), promptRender{Text: "12:30"})
+	checkRows(t, screen, strings.Repeat("p", 14) + " 12:30", "::")
+	screen, _, _ = rightPromptScreenWith(t, SourceText(strings.Repeat("p", 15) + "\n:: "), promptRender{Text: "12:30"})
+	checkRows(t, screen, strings.Repeat("p", 15), "::")
+	// A prompt line of more than one row has no right prompt line.
+	screen, _, _ = rightPromptScreenWith(t, SourceText(strings.Repeat("p", 25) + "\n:: "), promptRender{Text: "12:30"})
+	checkRows(t, screen, strings.Repeat("p", 20), strings.Repeat("p", 5), "::")
+}
+
+func TestRightPromptStyleCarriesOverALineBreak(t *testing.T) {
+	r, err := renderPrompt(promptList(
+		promptItem("setFgColor256", MShellInt{4}),
+		promptItem("promptText", MShellString{"top"}),
+		promptItem("promptNewline"),
+		promptItem("promptText", MShellString{"bot"}),
+	), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen, state, read := rightPromptScreenWith(t, "~/dir\n:: ", r)
+	if last := screen.writes[len(screen.writes)-1]; !strings.Contains(last, "\033[1A\033[18G\033[38;5;4mtop\033[0m\r\033[1B\033[4G") {
+		t.Fatalf("first line not painted in place: %q", last)
+	}
+	typeCommand(t, screen, state, read, "x")
+	if last := screen.writes[len(screen.writes)-1]; !strings.Contains(last, "\033[18G\033[38;5;4mbot\033[0m") {
+		t.Fatalf("second line not styled: %q", last)
+	}
+}
+
+// A terminal that wraps rows again after a size change wraps the row the
+// right prompt's line is on, since it is as long as the old width.
+func TestRightPromptRowCountedAfterNarrowing(t *testing.T) {
+	screen, state, read := rightPromptScreenWith(t, "~/dir\n:: ", promptRender{Text: "12:30"})
+	typeCommand(t, screen, state, read, "ab")
+	state.resizeReflow = true
+	if got := state.rowsToPromptTop(10); got != 2 {
+		t.Fatalf("at 10 columns the prompt's first row is %d rows up, want 2", got)
+	}
+	if got := state.rowsToPromptTop(30); got != 1 {
+		t.Fatalf("at 30 columns the prompt's first row is %d rows up, want 1", got)
+	}
+	state.resizeReflow = false
+	if got := state.rowsToPromptTop(10); got != 1 {
+		t.Fatalf("without wrapping again the prompt's first row is %d rows up, want 1", got)
+	}
 }
 
 func (screen *commandScreen) rowText(row int) string { return strings.Join(screen.cells[row], "") }
