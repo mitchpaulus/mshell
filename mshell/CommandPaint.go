@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strings"
 )
 
 type commandViewport struct {
@@ -163,6 +165,16 @@ func (state *TermState) appendCommandPaint(dst []byte, region ProbeRegion) ([]by
 	// command. It may be the entire viewport on a one-row terminal.
 	paintedLayoutRows := visibleEnd-int(view.Start)
 	if view.Rows > paintedLayoutRows && paintedLayoutRows > 0 { dst = append(dst, '\r', '\n') }
+	// The right prompt's line for the command's row shares the row of a
+	// one-row command, with at least one blank cell between them. The cursor is then on its row and before it, so
+	// a terminal that wraps the row again after a resize adds no rows above
+	// the cursor.
+	if width := state.rightPromptWidth; width > 0 && !next.PromptHidden && view.Rows == 1 && len(layout.Rows) == 1 &&
+		region.commandStartCol()+layout.Rows[0].Width+1+width <= region.Columns {
+		dst = append(dst, "\033[0m"...)
+		dst = appendProbeCursorControl(dst, int(region.Columns-width)+1, 'G')
+		dst = append(dst, state.rightPromptPaint...)
+	}
 	// Each trailer row is truncated to atoms that fit one row, so painting it
 	// can never wrap. CRLF first cancels any pending wrap from the row above.
 	for i, line := range trailerLines {
@@ -282,6 +294,44 @@ func (state *TermState) prepareMeasuredCommandDisplay(writer io.Writer, readTerm
 	})
 }
 
+// appendRightPromptLine appends one line of the right prompt, atoms[from:to],
+// as it is written from the cursor, and the sequence that turns its styles
+// off. The styles set on the lines before it are written first, so a color
+// carries over a line break as it does in the prompt.
+func appendRightPromptLine(dst []byte, right promptRender, atoms []DisplayAtom, from, to int) []byte {
+	checkPromptStyles(right.Styles, len(right.Text))
+	end := ByteOffset(len(right.Text))
+	if to < len(atoms) { end = atoms[to].SourceStart }
+	next := 0
+	for _, atom := range atoms[from:to] {
+		for ; next < len(right.Styles) && right.Styles[next].Offset <= atom.SourceStart; next++ { dst = append(dst, right.Styles[next].Seq...) }
+		dst = append(dst, atom.displayText(right.Text)...)
+	}
+	// A hyperlink is ended by the style after its text.
+	for ; next < len(right.Styles) && right.Styles[next].Offset <= end; next++ { dst = append(dst, right.Styles[next].Seq...) }
+	return append(dst, "\033[0m"...)
+}
+
+// rightPromptLineWidth is the cells one line of the right prompt takes. Like
+// a command's row, the line keeps each atom RequiredCells from the edge, so
+// the width includes the blank cells that takes.
+func rightPromptLineWidth(atoms []DisplayAtom) Cells {
+	var width, blank Cells
+	for i := len(atoms)-1; i >= 0; i-- {
+		blank = max(blank, atoms[i].RequiredCells-atoms[i].Width-width)
+		width += atoms[i].Width
+	}
+	return width+blank
+}
+
+// rightPromptRow is a line of the right prompt painted on a prompt row above
+// the command's row. rowsToPromptTop needs it after a size change.
+type rightPromptRow struct {
+	promptLineEnd ByteOffset // Where the prompt's line on this row ends in promptText.
+	gap           Cells      // Blank cells between the prompt's line and the right prompt's.
+	start, end    ByteOffset // The right prompt's line in rightPrompt.Text.
+}
+
 // paintPrompt lays out the known prompt text with the same atoms, measured
 // widths, placeholders and wrap rules as command text. The caller is in raw
 // mode. Starting at column one and ending at the layout's cursor establishes
@@ -291,21 +341,33 @@ func (state *TermState) paintPrompt(writer io.Writer, readTerminal func() (Termi
 	if columns < 4 || columns > Cells(maxTerminalCoordinate) || state.numRows < 1 || state.numRows > int(maxTerminalCoordinate) {
 		return fmt.Errorf("prompt: unsupported terminal geometry")
 	}
-	if err := writeProbeOutput(writer, []byte("\r\033[0m")); err != nil { return err }
+	// The prompt is painted for every line, into memory kept from the last one.
+	state.renderBuffer = append(state.renderBuffer[:0], "\r\033[0m"...)
+	if err := writeProbeOutput(writer, state.renderBuffer); err != nil { return err }
 	state.promptText = source
 	region := ProbeRegion{RelativeOrigin: true, OriginCol: 1, PaintedRows: 1, ScreenRows: state.numRows, Columns: columns}
-	atoms := segmentAtomsInto(nil, source)
+	state.promptAtoms = segmentAtomsInto(state.promptAtoms, source)
+	atoms := state.promptAtoms
 	misses := resolveCachedWidths(nil, source, atoms, &state.widthCache, &state.eligibilityCache, columns)
+	// The right prompt's unknown widths are measured with the prompt's.
+	right := state.rightPrompt.Text
+	state.rightPromptAtoms = segmentAtomsInto(state.rightPromptAtoms, right)
+	for _, miss := range resolveCachedWidths(nil, right, state.rightPromptAtoms, &state.widthCache, &state.eligibilityCache, columns) {
+		if len(misses) < maxWidthProbes && !slices.Contains(misses, miss) { misses = append(misses, miss) }
+	}
 	if len(misses) > 0 && state.numRows > 1 {
 		if err := state.measureWidths(writer, readTerminal, &region, &state.widthBatch, misses); err != nil { return err }
 	}
 	finishWidthResolution(source, atoms, &state.widthCache)
-	layout := layoutAtomsInto(nil, atoms, ByteOffset(len(source)), 0, columns)
+	finishWidthResolution(right, state.rightPromptAtoms, &state.widthCache)
+	layout := layoutAtomsInto(state.promptRows, atoms, ByteOffset(len(source)), 0, columns)
+	state.promptRows = layout.Rows
 	// Each style is written before the first atom at or after its offset.
 	// A background color is turned off for each line break and set again
 	// after it; otherwise a terminal that scrolls fills the new row with it.
-	var output []byte
+	output := state.renderBuffer[:0]
 	styles := state.promptStyles
+	checkPromptStyles(styles, len(source))
 	next, bg := 0, ""
 	writeStyles := func(upTo ByteOffset) {
 		for ; next < len(styles) && styles[next].Offset <= upTo; next++ {
@@ -342,6 +404,52 @@ func (state *TermState) paintPrompt(writer io.Writer, readTerminal func() (Termi
 		col = 0
 	}
 	output = append(output, "\033[0m"...)
+	// The right prompt's lines go with the prompt's lines, counted from the
+	// top. The line beside the prompt's last line shares the command's row,
+	// and is painted with the command. A line beside an earlier prompt line is
+	// painted here, when that prompt line is one row and leaves a blank cell
+	// before it. Lines after the prompt's last line are not shown.
+	state.rightPromptWidth = 0
+	state.rightPromptPaint = state.rightPromptPaint[:0]
+	state.rightPromptRows = state.rightPromptRows[:0]
+	rightAtoms := state.rightPromptAtoms
+	movedUp := false
+	for lineStart, promptRow := 0, 0; lineStart < len(rightAtoms) && promptRow < len(layout.Rows); promptRow++ {
+		lineEnd := lineStart
+		for lineEnd < len(rightAtoms) && rightAtoms[lineEnd].Kind != AtomHardBreak { lineEnd++ }
+		// The prompt's line starts at promptRow. Find the row it ends on.
+		lastRow := promptRow
+		for layout.Rows[lastRow].EndType != RowEndHard && layout.Rows[lastRow].EndType != RowEndFinal { lastRow++ }
+		width := rightPromptLineWidth(rightAtoms[lineStart:lineEnd])
+		if layout.Rows[lastRow].EndType == RowEndFinal {
+			if width > 0 {
+				state.rightPromptWidth = width
+				// This line is painted again for each key, so its bytes are built once here.
+				state.rightPromptPaint = appendRightPromptLine(state.rightPromptPaint, state.rightPrompt, rightAtoms, lineStart, lineEnd)
+			}
+			break
+		}
+		// A row that scrolled off the top of the screen cannot be reached.
+		up := row-promptRow
+		if gap := columns-layout.Rows[promptRow].Width-width; width > 0 && lastRow == promptRow && gap >= 1 && up < state.numRows {
+			output = appendProbeCursorControl(output, up, 'A')
+			output = appendProbeCursorControl(output, int(columns-width)+1, 'G')
+			output = appendRightPromptLine(output, state.rightPrompt, rightAtoms, lineStart, lineEnd)
+			// CR cancels the pending wrap of a line that ends in the last column.
+			output = append(output, '\r')
+			output = appendProbeCursorControl(output, up, 'B')
+			movedUp = true
+			lineEndOffset := ByteOffset(len(right))
+			if lineEnd < len(rightAtoms) { lineEndOffset = rightAtoms[lineEnd].SourceStart }
+			state.rightPromptRows = append(state.rightPromptRows, rightPromptRow{
+				promptLineEnd: atoms[layout.Rows[promptRow].AtomEnd].SourceStart, gap: gap,
+				start: rightAtoms[lineStart].SourceStart, end: lineEndOffset,
+			})
+		}
+		lineStart, promptRow = lineEnd+1, lastRow
+	}
+	if movedUp { output = appendProbeCursorControl(output, col+1, 'G') }
+	state.renderBuffer = output
 	if err := writeProbeOutput(writer, output); err != nil { return err }
 	state.numPromptLines = row+1
 	origin := 0
@@ -379,6 +487,23 @@ func (state *TermState) rowsToPromptTop(columns Cells) int {
 	}
 	painted := state.displaySource[:min(int(state.displayCursor), len(state.displaySource))]
 	source := state.promptText + painted
+	if len(state.rightPromptRows) > 0 {
+		// A row with a line of the right prompt on it is as long as the old
+		// width, so the terminal wraps it when the new width is less. Lay out
+		// what is on that row: the prompt's line, the blank cells and the
+		// right prompt's line.
+		var onScreen strings.Builder
+		from := ByteOffset(0)
+		for _, r := range state.rightPromptRows {
+			onScreen.WriteString(string(state.promptText[from:r.promptLineEnd]))
+			for range r.gap { onScreen.WriteByte(' ') }
+			onScreen.WriteString(string(state.rightPrompt.Text[r.start:r.end]))
+			from = r.promptLineEnd
+		}
+		onScreen.WriteString(string(state.promptText[from:]))
+		onScreen.WriteString(string(painted))
+		source = SourceText(onScreen.String())
+	}
 	atoms := segmentAtomsInto(nil, source)
 	resolveCachedWidths(nil, source, atoms, &state.widthCache, &state.eligibilityCache, columns)
 	finishWidthResolution(source, atoms, &state.widthCache)

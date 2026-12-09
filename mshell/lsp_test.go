@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1465,13 +1466,19 @@ func TestCodeActionQuotesAllLiteralsInInnermostList(t *testing.T) {
 			Start: protocol.Position{Line: 0, Character: 24},
 			End:   protocol.Position{Line: 0, Character: 24},
 		},
+		Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
 	})
 
-	if len(actions) != 1 {
-		t.Fatalf("expected one code action, got %d", len(actions))
+	// Every bare word in the list is read as a string, so both quote
+	// actions make the same edits.
+	if len(actions) != 2 {
+		t.Fatalf("expected two code actions, got %d", len(actions))
 	}
-	if actions[0].Title != "Quote all literals in list" {
-		t.Fatalf("unexpected code action title: %q", actions[0].Title)
+	if actions[0].Title != "Quote all literals in list" || actions[1].Title != "Quote literals in list that are strings" {
+		t.Fatalf("unexpected code action titles: %q, %q", actions[0].Title, actions[1].Title)
+	}
+	if !reflect.DeepEqual(actions[0].Edit, actions[1].Edit) {
+		t.Fatalf("the two actions differ: %+v, %+v", actions[0].Edit, actions[1].Edit)
 	}
 	if actions[0].Kind != protocol.RefactorRewrite {
 		t.Fatalf("unexpected code action kind: %q", actions[0].Kind)
@@ -1507,10 +1514,11 @@ func TestCodeActionQuotesNestedLiteralsFromOuterList(t *testing.T) {
 			Start: protocol.Position{Line: 0, Character: 6},
 			End:   protocol.Position{Line: 0, Character: 6},
 		},
+		Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
 	})
 
-	if len(actions) != 1 || actions[0].Edit == nil {
-		t.Fatalf("expected one code action with edits, got %+v", actions)
+	if len(actions) != 2 || actions[0].Edit == nil {
+		t.Fatalf("expected two code actions with edits, got %+v", actions)
 	}
 	edits := actions[0].Edit.Changes[uri]
 	want := []string{"'outer'", "'inner'", "'value'", "'tail'"}
@@ -1524,11 +1532,195 @@ func TestCodeActionQuotesNestedLiteralsFromOuterList(t *testing.T) {
 	}
 }
 
+// quoteListEdits runs the code actions of server at line and character of
+// the document uri, and gives the new text of each edit of the two quote
+// actions: all the literals, and only those read as strings. One that is
+// not offered gives nil.
+func quoteListEdits(t *testing.T, server *lspServer, uri protocol.DocumentURI, line, character uint32) (all, strs []string) {
+	t.Helper()
+	pos := protocol.Position{Line: line, Character: character}
+	actions := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range:        protocol.Range{Start: pos, End: pos},
+		Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+	})
+	newTexts := func(title string) []string {
+		for _, action := range actions {
+			if action.Title != title {
+				continue
+			}
+			var out []string
+			for _, edit := range action.Edit.Changes[uri] {
+				out = append(out, edit.NewText)
+			}
+			return out
+		}
+		return nil
+	}
+	return newTexts("Quote all literals in list"), newTexts("Quote literals in list that are strings")
+}
+
+// TestCodeActionQuotesOnlyLiteralsReadAsStrings: the second quote action
+// leaves every word that is not read as the string of its text: a
+// definition or an enum member of the document, a builtin, a member of a
+// built-in enum, and a path under the home directory. Nested lists too.
+func TestCodeActionQuotesOnlyLiteralsReadAsStrings(t *testing.T) {
+	uri := protocol.DocumentURI("file:///quote-list-strings.msh")
+	doc := "def helper ( -- str) \"x\" end\n" +
+		"enum Color = red | green int end\n" +
+		"[git helper [red Color] sort ok ~/notes x -v plain]\n" +
+		"[helper red sort]\n"
+	server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
+
+	all, strs := quoteListEdits(t, server, uri, 2, 1)
+	if want := []string{"'git'", "'helper'", "'red'", "'Color'", "'sort'", "'ok'", "'~/notes'", "'x'", "'-v'", "'plain'"}; !reflect.DeepEqual(all, want) {
+		t.Fatalf("quote all: %q, want %q", all, want)
+	}
+	// `Color` is a type, which is not a word.
+	if want := []string{"'git'", "'Color'", "'-v'", "'plain'"}; !reflect.DeepEqual(strs, want) {
+		t.Fatalf("quote strings: %q, want %q", strs, want)
+	}
+
+	// A list with no word read as a string: there is nothing to quote.
+	all, strs = quoteListEdits(t, server, uri, 3, 1)
+	if want := []string{"'helper'", "'red'", "'sort'"}; !reflect.DeepEqual(all, want) {
+		t.Fatalf("quote all: %q, want %q", all, want)
+	}
+	if strs != nil {
+		t.Fatalf("quote strings is offered with nothing to quote: %q", strs)
+	}
+}
+
+// TestCodeActionQuoteStringsKeepsStartupWords: the definitions and enum
+// members of the startup files a document is checked after are not read as
+// strings. A document that is a startup file is not checked after itself or
+// the files after it, so their names are strings there.
+func TestCodeActionQuoteStringsKeepsStartupWords(t *testing.T) {
+	dir := t.TempDir()
+	stdPath, initPath := filepath.Join(dir, "std.msh"), filepath.Join(dir, "init.msh")
+	stdText := "def stdOne ( -- int) 1 end\nenum StdColor = stdRed | stdBlue end\n[stdOne initOne stdRed word]\n"
+	initText := "def initOne ( -- int) 2 end\n[stdOne initOne stdRed word]\n"
+	var files []lspStartupFile
+	for _, f := range []struct{ path, text string }{{stdPath, stdText}, {initPath, initText}} {
+		if err := os.WriteFile(f.path, []byte(f.text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseMShellInput(f.text, &TokenFile{f.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, lspStartupFile{path: f.path, defs: parsed.Definitions, decls: declarationItems(parsed.Items)})
+	}
+	uri := func(p string) protocol.DocumentURI { return protocol.DocumentURI("file://" + filepath.ToSlash(p)) }
+	other := uri(filepath.Join(dir, "other.msh"))
+	server := &lspServer{startupFiles: files, documents: map[protocol.DocumentURI]*lspDocument{
+		other:         newLSPDocument("[stdOne initOne stdRed word]\n"),
+		uri(stdPath):  newLSPDocument(stdText),
+		uri(initPath): newLSPDocument(initText),
+	}}
+	server.stdlibDefs, server.startupDecls = joinStartupFiles(files)
+
+	cases := []struct {
+		name string
+		uri  protocol.DocumentURI
+		line uint32
+		want []string
+	}{
+		{"another document", other, 0, []string{"'word'"}},
+		// Its own definition, and the standard library's before it.
+		{"the init file", uri(initPath), 1, []string{"'word'"}},
+		// The init file loads after the standard library.
+		{"the standard library", uri(stdPath), 2, []string{"'initOne'", "'word'"}},
+	}
+	for _, c := range cases {
+		if _, strs := quoteListEdits(t, server, c.uri, c.line, 1); !reflect.DeepEqual(strs, c.want) {
+			t.Errorf("%s: quote strings: %q, want %q", c.name, strs, c.want)
+		}
+	}
+}
+
+// TestCoreBaseWordsAreRuntimeWords: every name the checker's table types is
+// a builtin or a startup definition at run time, so IsWord calls nothing a
+// word that a list would read as a string.
+func TestCoreBaseWordsAreRuntimeWords(t *testing.T) {
+	defs, decls, err := loadStartupForLSP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := NewCoreBase(defs, decls)
+	for id, sigs := range base.table.byName {
+		name := base.names.Name(NameId(id))
+		if _, builtin := BuiltInList[name]; len(sigs) > 0 && !builtin && !IsDefinitionDefined(name, defs) {
+			t.Errorf("the table types %q, which is neither a builtin nor a startup definition", name)
+		}
+	}
+	for _, name := range []string{"sort", "x", "return", "ok", "err", "just", "none", "map"} {
+		if !base.IsWord(name) {
+			t.Errorf("IsWord(%q) is false", name)
+		}
+	}
+	for _, name := range []string{"git", "-v", "Result", "notAWordAnywhere"} {
+		if base.IsWord(name) {
+			t.Errorf("IsWord(%q) is true", name)
+		}
+	}
+}
+
+// TestLSPLineScanMatchesTokenRange: a scan gives the range tokenRange
+// gives, for tokens in the order of the text and in any other order, where
+// a character is one, two or three bytes, or two UTF-16 code units.
+func TestLSPLineScanMatchesTokenRange(t *testing.T) {
+	doc := newLSPDocument("[a é😀 b [日本語 😀😀 c] d\n" +
+		"\n" +
+		"  e 😀 [f]\tg]\n" +
+		"[h]")
+	file, err := doc.parsed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var toks []*Token
+	for _, item := range file.Items {
+		toks = append(toks, collectListLiterals(item.(*MShellParseList))...)
+	}
+	if len(toks) != 12 {
+		t.Fatalf("%d literals, want 12", len(toks))
+	}
+	check := func(scan *lspLineScan, tok *Token) {
+		t.Helper()
+		if got, want := scan.tokenRange(tok), doc.tokenRange(*tok); got != want {
+			t.Errorf("%q at %d:%d: %+v, want %+v", tok.Lexeme, tok.Line, tok.Column, got, want)
+		}
+	}
+	scan := &lspLineScan{doc: doc}
+	for _, tok := range toks {
+		check(scan, tok)
+	}
+	// Backwards, and each token twice: the scan starts its line again.
+	for i := len(toks) - 1; i >= 0; i-- {
+		check(scan, toks[i])
+		check(scan, toks[i])
+	}
+	// Past the end of a line and of the document, and before their starts.
+	for _, at := range [][2]int{{0, 1000}, {1, 5}, {99, 3}, {-1, 2}, {0, -4}, {2, 3}, {2, 1}} {
+		if got, want := scan.position(at[0], at[1]), doc.position(at[0], at[1]); got != want {
+			t.Errorf("position(%d, %d): %+v, want %+v", at[0], at[1], got, want)
+		}
+	}
+}
+
 // prefixQuoteResult runs the prefix quote code action at line and character
 // of doc, and gives the text after its edit, or false if it is not offered.
 func prefixQuoteResult(t *testing.T, doc string, line, character uint32) (string, bool) {
 	t.Helper()
-	uri := protocol.DocumentURI("file:///prefix-quote.msh")
+	return rewriteActionResult(t, "Convert to prefix quote", doc, line, character)
+}
+
+// rewriteActionResult runs the refactor.rewrite code action named title at
+// line and character of doc, and gives the text after its edit, or false if
+// it is not offered.
+func rewriteActionResult(t *testing.T, title, doc string, line, character uint32) (string, bool) {
+	t.Helper()
+	uri := protocol.DocumentURI("file:///rewrite.msh")
 	opened := newLSPDocument(doc)
 	server := &lspServer{
 		documents: map[protocol.DocumentURI]*lspDocument{uri: opened},
@@ -1540,7 +1732,7 @@ func prefixQuoteResult(t *testing.T, doc string, line, character uint32) (string
 		Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
 	})
 	for _, action := range actions {
-		if action.Title != "Convert to prefix quote" {
+		if action.Title != title {
 			continue
 		}
 		if action.Kind != protocol.RefactorRewrite {
@@ -1769,6 +1961,315 @@ func TestCodeActionPrefixQuoteUnavailable(t *testing.T) {
 	}
 }
 
+func TestCodeActionIffToIf(t *testing.T) {
+	tests := []struct {
+		name      string
+		doc       string
+		line      uint32
+		character uint32
+		want      string
+	}{
+		{
+			name:      "true and false quotes on one line",
+			doc:       "@ok (\"yes\" wl) (\"no\" wl) iff",
+			character: 26,
+			want:      "@ok if \"yes\" wl else \"no\" wl end",
+		},
+		{
+			name:      "true quote only",
+			doc:       "@n 0 > (@items process) iff",
+			character: 25,
+			want:      "@n 0 > if @items process end",
+		},
+		{
+			name:      "cursor at the start of iff",
+			doc:       "true (1) (2) iff wl",
+			character: 13,
+			want:      "true if 1 else 2 end wl",
+		},
+		{
+			name:      "cursor just after iff",
+			doc:       "true (1) (2) iff wl",
+			character: 16,
+			want:      "true if 1 else 2 end wl",
+		},
+		{
+			name:      "spaces inside the parentheses",
+			doc:       "true (  1 ) ( 2  )   iff",
+			character: 22,
+			want:      "true if 1 else 2 end",
+		},
+		{
+			name:      "empty quotes",
+			doc:       "true () () iff",
+			character: 12,
+			want:      "true if else end",
+		},
+		{
+			name:      "empty true quote only",
+			doc:       "true () iff",
+			character: 9,
+			want:      "true if end",
+		},
+		{
+			name:      "no condition before the quote",
+			doc:       "def f (bool --)\n  (1 wl) iff\nend",
+			line:      1,
+			character: 10,
+			want:      "def f (bool --)\n  if 1 wl end\nend",
+		},
+		{
+			name:      "a quote before the two quotes is left",
+			doc:       "(0) true (1) (2) iff",
+			character: 18,
+			want:      "(0) true if 1 else 2 end",
+		},
+		{
+			name:      "nested iff, the inner one",
+			doc:       "true (false (1) (2) iff) (3) iff",
+			character: 21,
+			want:      "true (false if 1 else 2 end) (3) iff",
+		},
+		{
+			name:      "nested iff, the outer one",
+			doc:       "true (false (1) (2) iff) (3) iff",
+			character: 30,
+			want:      "true if false (1) (2) iff else 3 end",
+		},
+		{
+			name:      "unicode before the quotes",
+			doc:       "\"café😀\" wl true (1) (2) iff",
+			character: 28,
+			want:      "\"café😀\" wl true if 1 else 2 end",
+		},
+		{
+			name: "multiline already laid out",
+			doc: "def f (bool --)\n" +
+				"    (\n" +
+				"        \"yes\" wl\n" +
+				"    ) (\n" +
+				"        \"no\" wl\n" +
+				"    ) iff\n" +
+				"end",
+			line:      5,
+			character: 7,
+			want: "def f (bool --)\n" +
+				"    if\n" +
+				"        \"yes\" wl\n" +
+				"    else\n" +
+				"        \"no\" wl\n" +
+				"    end\n" +
+				"end",
+		},
+		{
+			name: "multiline true quote only",
+			doc: "@ok (\n" +
+				"  1 wl\n" +
+				"  2 wl\n" +
+				") iff wl",
+			line:      3,
+			character: 3,
+			want: "@ok if\n" +
+				"  1 wl\n" +
+				"  2 wl\n" +
+				"end wl",
+		},
+		{
+			name: "multiline with bodies next to the parentheses",
+			doc: "@ok (1 wl\n" +
+				"    2 wl) (3 wl\n" +
+				"    4 wl) iff",
+			line:      2,
+			character: 11,
+			want: "@ok if\n" +
+				"    1 wl\n" +
+				"    2 wl\n" +
+				"else\n" +
+				"    3 wl\n" +
+				"    4 wl\n" +
+				"end",
+		},
+		{
+			name: "one line quotes on separate lines",
+			doc: "  @ok (1 wl)\n" +
+				"      (2 wl) iff",
+			line:      1,
+			character: 14,
+			want: "  @ok if\n" +
+				"      1 wl\n" +
+				"  else\n" +
+				"      2 wl\n" +
+				"  end",
+		},
+		{
+			name: "one line quotes indent with tabs after a tab",
+			doc: "\t@ok (1 wl)\n" +
+				"\t(2 wl) iff",
+			line:      1,
+			character: 9,
+			want: "\t@ok if\n" +
+				"\t\t1 wl\n" +
+				"\telse\n" +
+				"\t\t2 wl\n" +
+				"\tend",
+		},
+		{
+			name: "one line quote takes the indent of the other quote's body",
+			doc: "@ok (1 wl) (\n" +
+				"  2 wl\n" +
+				") iff",
+			line:      2,
+			character: 3,
+			want: "@ok if\n" +
+				"  1 wl\n" +
+				"else\n" +
+				"  2 wl\n" +
+				"end",
+		},
+		{
+			name: "iff on its own line",
+			doc: "@ok (1) (2)\n" +
+				"iff",
+			line:      1,
+			character: 1,
+			want: "@ok if\n" +
+				"    1\n" +
+				"else\n" +
+				"    2\n" +
+				"end",
+		},
+		{
+			name: "multiline with an empty quote",
+			doc: "@ok () (\n" +
+				"  2\n" +
+				") iff",
+			line:      2,
+			character: 3,
+			want: "@ok if\n" +
+				"else\n" +
+				"  2\n" +
+				"end",
+		},
+		{
+			name: "comments in the bodies are kept",
+			doc: "@ok ( # yes\n" +
+				"  1 # one\n" +
+				") ( # no\n" +
+				"  2\n" +
+				"  # two\n" +
+				") iff # done",
+			line:      5,
+			character: 3,
+			want: "@ok if\n" +
+				"  # yes\n" +
+				"  1 # one\n" +
+				"else\n" +
+				"  # no\n" +
+				"  2\n" +
+				"  # two\n" +
+				"end # done",
+		},
+		{
+			name: "multiline string in a body is unchanged",
+			doc: "@ok (\"x \n" +
+				"  y\" wl) iff",
+			line:      1,
+			character: 10,
+			want: "@ok if\n" +
+				"  \"x \n" +
+				"  y\" wl\n" +
+				"end",
+		},
+		{
+			name: "multiline with unicode before the quote",
+			doc: "\"😀\" wl @ok (\n" +
+				"  1\n" +
+				") iff",
+			line:      2,
+			character: 4,
+			want: "\"😀\" wl @ok if\n" +
+				"  1\n" +
+				"end",
+		},
+		{
+			name: "carriage returns are kept",
+			doc: "@ok (\r\n" +
+				"  1\r\n" +
+				") (2) iff\r\n" +
+				"3",
+			line:      2,
+			character: 7,
+			want: "@ok if\r\n" +
+				"  1\r\n" +
+				"else\r\n" +
+				"  2\r\n" +
+				"end\r\n" +
+				"3",
+		},
+		{
+			name:      "in a quote",
+			doc:       "[1 2] (2 > (\"big\") (\"small\") iff) map",
+			character: 30,
+			want:      "[1 2] (2 > if \"big\" else \"small\" end) map",
+		},
+		{
+			name:      "in an if body",
+			doc:       "true if\n  false (1) (2) iff\nend",
+			line:      1,
+			character: 17,
+			want:      "true if\n  false if 1 else 2 end\nend",
+		},
+		{
+			name:      "in a match arm",
+			doc:       "1 match\n  1 : true (1) (2) iff\nend",
+			line:      1,
+			character: 20,
+			want:      "1 match\n  1 : true if 1 else 2 end\nend",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := rewriteActionResult(t, iffToIfTitle, tc.doc, tc.line, tc.character)
+			if !ok {
+				t.Fatal("expected an iff to if code action")
+			}
+			if got != tc.want {
+				t.Fatalf("got\n%s\nwant\n%s", got, tc.want)
+			}
+			// The rewrite parses.
+			if _, err := NewMShellParser(NewLexer(got, nil)).ParseFile(); err != nil {
+				t.Fatalf("the rewrite does not parse: %v\n%s", err, got)
+			}
+		})
+	}
+}
+
+func TestCodeActionIffToIfUnavailable(t *testing.T) {
+	tests := []struct {
+		name      string
+		doc       string
+		line      uint32
+		character uint32
+	}{
+		{name: "cursor on the condition", doc: "true (1) (2) iff", character: 2},
+		{name: "cursor in a quote", doc: "true (1) (2) iff", character: 6},
+		{name: "cursor past iff", doc: "true (1) (2) iff wl", character: 17},
+		{name: "no quote before iff", doc: "true @q iff", character: 9},
+		{name: "iff alone", doc: "iff", character: 1},
+		{name: "a word between the quote and iff", doc: "true (1) dup iff", character: 14},
+		{name: "comment before iff", doc: "true (1) # note\niff", line: 1, character: 1},
+		{name: "comment between the quotes", doc: "true (1) # note\n(2) iff", line: 1, character: 5},
+		{name: "prefix quote", doc: "true iff. 1 end", character: 6},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, ok := rewriteActionResult(t, iffToIfTitle, tc.doc, tc.line, tc.character); ok {
+				t.Fatalf("expected no iff to if code action, got %q", got)
+			}
+		})
+	}
+}
+
 func TestCodeActionUnavailableOutsideListOrForQuickFix(t *testing.T) {
 	uri := protocol.DocumentURI("file:///no-quote-list.msh")
 	doc := "word [echo arg]"
@@ -1801,6 +2302,84 @@ func TestCodeActionUnavailableOutsideListOrForQuickFix(t *testing.T) {
 		t.Fatalf("expected no refactor for a quick-fix-only request, got %+v", quickFixOnly)
 	}
 }
+// TestCodeActionsFindCursorInLongLists checks the rewrites in lists of
+// more items than itemsAtCursor gives to an action (itemsNearCursor), and
+// in a file of many definitions, where the items and the definition at
+// the cursor are found by binary search.
+func TestCodeActionsFindCursorInLongLists(t *testing.T) {
+	const iff, prefix = iffToIfTitle, "Convert to prefix quote"
+	pad := strings.Repeat("1 drop ", 20)
+	at := func(s string) uint32 { return uint32(len(pad) + len(s)) }
+	wrap := func(s string) string { return pad + s + " " + pad }
+
+	var defs strings.Builder
+	for i := range 30 {
+		fmt.Fprintf(&defs, "def f%d (--)\n    %s(%strue (1) (2) iff %s) drop %s\nend\n", i, pad, pad, pad, pad)
+	}
+	inDef := func(i int, line string) string {
+		lines := strings.Split(defs.String(), "\n")
+		lines[3*i+1] = line
+		return strings.Join(lines, "\n")
+	}
+	defLine := "    " + pad + "(" + pad + "true (1) (2) iff " + pad + ") drop " + pad
+	defWant := "    " + pad + "(" + pad + "true if 1 else 2 end " + pad + ") drop " + pad
+	defAt := uint32(len("    "+pad+"("+pad) + len("true (1) (2) i"))
+
+	tests := []struct {
+		name, title, doc string
+		line, character  uint32
+		want             string
+	}{
+		{"iff in the middle", iff, wrap("true (1) (2) iff"), 0, at("true (1) (2) i"), wrap("true if 1 else 2 end")},
+		{"iff just after its quote", iff, wrap("true (1) (2)iff"), 0, at("true (1) (2)"), wrap("true if 1 else 2 end")},
+		{"iff with one quote", iff, wrap("true (1) iff"), 0, at("true (1) i"), wrap("true if 1 end")},
+		{"iff last", iff, pad + "true (1) (2) iff", 0, at("true (1) (2) iff"), pad + "true if 1 else 2 end"},
+		{"iff and one quote first", iff, "(1) iff " + pad, 0, 5, "if 1 end " + pad},
+		{"iff and two quotes first", iff, "(1) (2) iff " + pad, 0, 9, "if 1 else 2 end " + pad},
+		{"prefix quote, cursor in the quote", prefix, wrap("[1] (2 *) map"), 0, at("[1] (2"), wrap("[1] map. 2 * end")},
+		{"prefix quote, cursor between quote and word", prefix, wrap("[1] (2 *)   map"), 0, at("[1] (2 *) "), wrap("[1] map. 2 * end")},
+		{"prefix quote, cursor at the end of the word", prefix, wrap("[1] (2 *) map"), 0, at("[1] (2 *) map"), wrap("[1] map. 2 * end")},
+		{"prefix quote last", prefix, pad + "[1] (2 *) map", 0, at("[1] (2 *) m"), pad + "[1] map. 2 * end"},
+		{"first definition", iff, defs.String(), 1, defAt, inDef(0, defWant)},
+		{"middle definition", iff, defs.String(), 3*14 + 1, defAt, inDef(14, defWant)},
+		{"last definition", iff, defs.String(), 3*29 + 1, defAt, inDef(29, defWant)},
+	}
+	if lines := strings.Split(defs.String(), "\n"); lines[1] != defLine {
+		t.Fatalf("definition line is %q, want %q", lines[1], defLine)
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := rewriteActionResult(t, tt.title, tt.doc, tt.line, tt.character)
+			if !ok {
+				t.Fatalf("%q not offered", tt.title)
+			}
+			if got != tt.want {
+				t.Fatalf("got:\n%s\nwant:\n%s", got, tt.want)
+			}
+		})
+	}
+
+	// The list at the cursor, in a long list and a long list of lists.
+	for _, doc := range []string{wrap("[a b]"), "[" + wrap("[a b]") + "]"} {
+		uri := protocol.DocumentURI("file:///lists.msh")
+		server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
+		pos := protocol.Position{Character: uint32(strings.Index(doc, "a b"))}
+		var edits []protocol.TextEdit
+		for _, action := range server.codeActions(protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range:        protocol.Range{Start: pos, End: pos},
+			Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+		}) {
+			if action.Title == quoteAllLiteralsTitle {
+				edits = action.Edit.Changes[uri]
+			}
+		}
+		if want := strings.Replace(doc, "[a b]", "['a' 'b']", 1); len(edits) != 2 || applyTextEdits(t, doc, edits) != want {
+			t.Fatalf("quoting the list at the cursor of %q gave edits %+v", doc, edits)
+		}
+	}
+}
+
 
 func TestCodeActionOnlyTargetsParsedListValues(t *testing.T) {
 	uri := protocol.DocumentURI("file:///parsed-lists.msh")
@@ -1835,6 +2414,7 @@ func TestCodeActionOnlyTargetsParsedListValues(t *testing.T) {
 				Start: position,
 				End:   position,
 			},
+			Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
 		})
 	}
 
@@ -1849,8 +2429,8 @@ func TestCodeActionOnlyTargetsParsedListValues(t *testing.T) {
 	}
 
 	actions := actionsAt("[echo arg]")
-	if len(actions) != 1 || actions[0].Edit == nil {
-		t.Fatalf("expected an action in the match-arm list value, got %+v", actions)
+	if len(actions) != 2 || actions[0].Edit == nil {
+		t.Fatalf("expected the two quote actions in the match-arm list value, got %+v", actions)
 	}
 	edits := actions[0].Edit.Changes[uri]
 	if len(edits) != 2 || edits[0].NewText != "'echo'" || edits[1].NewText != "'arg'" {
@@ -1874,8 +2454,8 @@ func TestCodeActionDoesNotCrossIntoOtherParseConstructs(t *testing.T) {
 			End:   protocol.Position{Line: 0, Character: 1},
 		},
 	})
-	if len(actions) != 1 || actions[0].Edit == nil {
-		t.Fatalf("expected one code action with edits, got %+v", actions)
+	if len(actions) != 2 || actions[0].Edit == nil {
+		t.Fatalf("expected two code actions with edits, got %+v", actions)
 	}
 	edits := actions[0].Edit.Changes[uri]
 	want := []string{"'inner'", "'arg'", "'outer'"}
@@ -2008,6 +2588,102 @@ func TestCodeActionFixesNewMarks(t *testing.T) {
 	if len(actions) != 1 || len(actions[0].Edit.Changes[uri]) != 2 {
 		t.Fatalf("expected one fix-all action with two edits, got %+v", actions)
 	}
+}
+
+// A bare word in a list that names nothing comes with a quick fix that
+// quotes it, and one action, offered wherever the cursor is, quotes every
+// such word in the file. Words that are called, patterns and types are left
+// alone, and the file checks once the edits are made.
+func TestCodeActionQuotesEveryUnknownWordInFile(t *testing.T) {
+	uri := protocol.DocumentURI("file:///quote-file.msh")
+	doc := "def helper ( -- str) \"h\" end\n" +
+		"[git status helper -u] ;\n" +
+		"[[printf \"café\\n\"] [grep café]] | ;\n" +
+		"[1 2] => [a b]\n" +
+		"(f! [cat @f] ;) drop\n"
+	server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
+	at := func(line, char uint32, only ...protocol.CodeActionKind) protocol.CodeActionParams {
+		return protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range:        protocol.Range{Start: protocol.Position{Line: line, Character: char}, End: protocol.Position{Line: line, Character: char}},
+			Context:      protocol.CodeActionContext{Only: only},
+		}
+	}
+
+	// On one word: the fix for that word.
+	actions := server.codeActions(at(1, 6, protocol.QuickFix))
+	if len(actions) != 1 || actions[0].Title != "Quote 'status'" || !actions[0].IsPreferred {
+		t.Fatalf("expected the fix for status, got %+v", actions)
+	}
+	edit := actions[0].Edit.Changes[uri][0]
+	if edit.NewText != "'status'" || edit.Range.Start != (protocol.Position{Line: 1, Character: 5}) || edit.Range.End != (protocol.Position{Line: 1, Character: 11}) {
+		t.Fatalf("unexpected edit %+v", edit)
+	}
+	// A word that is called has no error, so no fix.
+	if actions := server.codeActions(at(1, 14, protocol.QuickFix)); len(actions) != 0 {
+		t.Fatalf("expected no fix on a definition's name, got %+v", actions)
+	}
+
+	// Anywhere in the file: every such word at once.
+	actions = server.codeActions(at(0, 0, sourceFixAll))
+	if len(actions) != 1 || actions[0].Title != "Quote literals in file that are strings" || actions[0].Kind != sourceFixAll {
+		t.Fatalf("expected the quote-in-file action, got %+v", actions)
+	}
+	edits := actions[0].Edit.Changes[uri]
+	var got []string
+	for _, e := range edits {
+		got = append(got, e.NewText)
+	}
+	want := []string{"'git'", "'status'", "'-u'", "'printf'", "'grep'", "'café'", "'cat'"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("quoted %v, want %v", got, want)
+	}
+	// With no kind asked for, it is offered next to the list's own actions.
+	found := false
+	for _, a := range server.codeActions(at(1, 6)) {
+		found = found || a.Title == "Quote literals in file that are strings"
+	}
+	if !found {
+		t.Fatalf("the quote-in-file action is not offered when no kind is asked for")
+	}
+
+	// The edited file has no errors left.
+	fixed := applyTextEdits(t, doc, edits)
+	wantText := "def helper ( -- str) \"h\" end\n" +
+		"['git' 'status' helper '-u'] ;\n" +
+		"[['printf' \"café\\n\"] ['grep' 'café']] | ;\n" +
+		"[1 2] => [a b]\n" +
+		"(f! ['cat' @f] ;) drop\n"
+	if fixed != wantText {
+		t.Fatalf("edited text:\n%s\nwant:\n%s", fixed, wantText)
+	}
+	if diags := (&lspServer{}).computeDiagnostics("", fixed); len(diags) != 0 {
+		t.Fatalf("the edited file still has diagnostics: %+v", diags)
+	}
+}
+
+// applyTextEdits applies edits that do not overlap, last first.
+func applyTextEdits(t *testing.T, text string, edits []protocol.TextEdit) string {
+	t.Helper()
+	doc := newLSPDocument(text)
+	offset := func(p protocol.Position) int {
+		off := 0
+		for i := 0; i < int(p.Line); i++ {
+			off += len(doc.Lines[i]) + 1
+		}
+		units := uint32(0)
+		for i, r := range doc.Lines[p.Line] {
+			if units >= p.Character {
+				return off + i
+			}
+			units += uint32(len(utf16.Encode([]rune{r})))
+		}
+		return off + len(doc.Lines[p.Line])
+	}
+	for i := len(edits) - 1; i >= 0; i-- {
+		text = text[:offset(edits[i].Range.Start)] + edits[i].NewText + text[offset(edits[i].Range.End):]
+	}
+	return text
 }
 
 // A word the table types in one form and the walker in another (the dict
@@ -2162,6 +2838,30 @@ func TestTypeExprParseErrorPosition(t *testing.T) {
 // TestDiagnosticsShowStartupErrors shows an error in the startup files'
 // declarations on every document, as the command line fails every script
 // on it.
+// Every bare word in a list that names nothing gets its own diagnostic, at
+// the word, so a file written with bare strings shows all of them at once.
+func TestDiagnosticsForEveryBareWordInLists(t *testing.T) {
+	src := "[git status -u] ;\n[[make] [grep y]] | ;\n"
+	diags := (&lspServer{}).computeDiagnostics("", src)
+	want := []struct {
+		line, start, end uint32
+		name             string
+	}{
+		{0, 1, 4, "git"}, {0, 5, 11, "status"}, {0, 12, 14, "-u"},
+		{1, 2, 6, "make"}, {1, 9, 13, "grep"}, {1, 14, 15, "y"},
+	}
+	if len(diags) != len(want) {
+		t.Fatalf("got %d diagnostics, want %d: %v", len(diags), len(want), diags)
+	}
+	for i, w := range want {
+		d := diags[i]
+		if d.Range.Start.Line != w.line || d.Range.Start.Character != w.start || d.Range.End.Character != w.end ||
+			!strings.Contains(d.Message, "unknown identifier '"+w.name+"'") {
+			t.Errorf("diagnostic %d = %v %q, want %s at %d:%d-%d", i, d.Range, d.Message, w.name, w.line, w.start, w.end)
+		}
+	}
+}
+
 func TestDiagnosticsShowStartupErrors(t *testing.T) {
 	parsed, err := parseMShellInput("type U = [int] | [str]\n", &TokenFile{"init.msh"})
 	if err != nil {

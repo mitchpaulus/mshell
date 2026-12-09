@@ -131,6 +131,13 @@ type lspDocument struct {
 
 	sigsOnce sync.Once
 	sigs     map[string][]string
+
+	// declared are the names the document's own definitions and enum
+	// members take, and wordBase is the base it is checked with
+	// (lspServer.readsAsString).
+	declaredOnce sync.Once
+	declared     map[string]struct{}
+	wordBase     *CoreBase
 }
 
 // lspCheck is what the type checker says of a document.
@@ -149,6 +156,7 @@ type lspCheck struct {
 // lspTypeFix is a type error with a fix: its diagnostic and its edit.
 type lspTypeFix struct {
 	title string
+	kind  TypeFixKind
 	diag  protocol.Diagnostic
 	edit  protocol.TextEdit
 }
@@ -232,6 +240,43 @@ func (d *lspDocument) tokenRange(tok Token) protocol.Range {
 		Start: d.position(tok.Line-1, col),
 		End:   d.position(tok.Line-1, col+utf8.RuneCountInString(tok.Lexeme)),
 	}
+}
+
+// lspLineScan gives the ranges of tokens that are asked for in the order
+// of the text. It goes on from where the token before ended, so the tokens
+// of one line read the line once between them; tokenRange reads from the
+// start of the line for each, which is quadratic in a long line.
+type lspLineScan struct {
+	doc *lspDocument
+	// The scan is at 0-based rune column col of line, units UTF-16 code
+	// units and off bytes into it.
+	line, col, off int
+	units          uint32
+}
+
+// position is lspDocument.position.
+func (c *lspLineScan) position(line, col int) protocol.Position {
+	if line < 0 || line >= len(c.doc.Lines) {
+		return c.doc.position(line, col)
+	}
+	if line != c.line || col < c.col {
+		c.line, c.col, c.off, c.units = line, 0, 0, 0
+	}
+	text := c.doc.Lines[line]
+	for c.col < col && c.off < len(text) {
+		r, size := utf8.DecodeRuneInString(text[c.off:])
+		c.off += size
+		c.units += uint32(utf16.RuneLen(r))
+		c.col++
+	}
+	return protocol.Position{Line: uint32(line), Character: c.units}
+}
+
+// tokenRange is lspDocument.tokenRange.
+func (c *lspLineScan) tokenRange(tok *Token) protocol.Range {
+	col := tok.Column - 1
+	start := c.position(tok.Line-1, col)
+	return protocol.Range{Start: start, End: c.position(tok.Line-1, col+utf8.RuneCountInString(tok.Lexeme))}
 }
 
 type builtinInfo struct {
@@ -778,10 +823,11 @@ func (s *lspServer) codeActions(params protocol.CodeActionParams) []protocol.Cod
 	actions = append(actions, s.typeFixActions(doc, params)...)
 	actions = append(actions, s.treatAsStdLibActions(doc, params)...)
 	if codeActionKindRequested(params.Context.Only, protocol.RefactorRewrite) {
-		if a, ok := quoteLiteralsAction(doc, file, params); ok {
+		actions = append(actions, s.quoteLiteralsActions(doc, file, params)...)
+		if a, ok := prefixQuoteAction(doc, file, params); ok {
 			actions = append(actions, a)
 		}
-		if a, ok := prefixQuoteAction(doc, file, params); ok {
+		if a, ok := iffToIfAction(doc, file, params); ok {
 			actions = append(actions, a)
 		}
 	}
@@ -861,9 +907,16 @@ func (s *lspServer) startupFilesBeforeDocument(uri protocol.DocumentURI) int {
 	return startupFilesBefore(documentPath(uri), s.startupPaths()...)
 }
 
+// The titles of the actions that apply every fix of one sort in a file.
+const (
+	fixNewMarksTitle       = "Fix every `new` mark in this file"
+	quoteFileLiteralsTitle = "Quote literals in file that are strings"
+)
+
 // typeFixActions offers the fixes the core checker attaches to its errors:
 // each one whose error is in the requested range, as a quick fix, and all
-// of them at once.
+// of one sort at once, wherever the cursor is: every `new` mark, and every
+// bare word in a list that names nothing, which is quoted.
 func (s *lspServer) typeFixActions(doc *lspDocument, params protocol.CodeActionParams) []protocol.CodeAction {
 	quick := codeActionKindRequested(params.Context.Only, protocol.QuickFix)
 	all := codeActionKindRequested(params.Context.Only, sourceFixAll)
@@ -872,10 +925,12 @@ func (s *lspServer) typeFixActions(doc *lspDocument, params protocol.CodeActionP
 	}
 	uri := params.TextDocument.URI
 	var actions []protocol.CodeAction
-	var every []protocol.TextEdit
+	var marks, quotes []protocol.TextEdit
 	for _, fix := range s.checked(uri, doc).fixes {
-		if all {
-			every = append(every, fix.edit)
+		if all && fix.kind == FixQuote {
+			quotes = append(quotes, fix.edit)
+		} else if all {
+			marks = append(marks, fix.edit)
 		}
 		if quick && rangesOverlap(fix.diag.Range, params.Range) {
 			actions = append(actions, protocol.CodeAction{
@@ -887,12 +942,17 @@ func (s *lspServer) typeFixActions(doc *lspDocument, params protocol.CodeActionP
 			})
 		}
 	}
-	if all && len(every) > 0 {
-		actions = append(actions, protocol.CodeAction{
-			Title: "Fix every `new` mark in this file",
-			Kind:  sourceFixAll,
-			Edit:  &protocol.WorkspaceEdit{Changes: map[protocol.DocumentURI][]protocol.TextEdit{uri: every}},
-		})
+	for _, every := range []struct {
+		title string
+		edits []protocol.TextEdit
+	}{{fixNewMarksTitle, marks}, {quoteFileLiteralsTitle, quotes}} {
+		if len(every.edits) > 0 {
+			actions = append(actions, protocol.CodeAction{
+				Title: every.title,
+				Kind:  sourceFixAll,
+				Edit:  &protocol.WorkspaceEdit{Changes: map[protocol.DocumentURI][]protocol.TextEdit{uri: every.edits}},
+			})
+		}
 	}
 	return actions
 }
@@ -901,8 +961,12 @@ func (s *lspServer) typeFixActions(doc *lspDocument, params protocol.CodeActionP
 // only, so fixing every mark of a long file is linear in its size.
 func typeFixEdit(doc *lspDocument, f TypeFix) protocol.TextEdit {
 	start := doc.position(f.At.Line-1, f.At.Column-1)
-	if f.Kind == FixDelete {
+	switch f.Kind {
+	case FixDelete:
 		return protocol.TextEdit{Range: protocol.Range{Start: start, End: doc.position(f.Until.Line-1, f.Until.Column-1)}}
+	case FixQuote:
+		end := doc.position(f.At.Line-1, f.At.Column-1+utf8.RuneCountInString(f.At.Lexeme))
+		return protocol.TextEdit{Range: protocol.Range{Start: start, End: end}, NewText: "'" + f.At.Lexeme + "'"}
 	}
 	return protocol.TextEdit{Range: protocol.Range{Start: start, End: start}, NewText: f.Text}
 }
@@ -916,12 +980,21 @@ func rangesOverlap(a, b protocol.Range) bool {
 	return !before(a.End, b.Start) && !before(b.End, a.Start)
 }
 
-// quoteLiteralsAction offers to quote every bare word in the innermost
-// list literal at the cursor.
-func quoteLiteralsAction(doc *lspDocument, file *MShellFile, params protocol.CodeActionParams) (protocol.CodeAction, bool) {
+const (
+	quoteAllLiteralsTitle    = "Quote all literals in list"
+	quoteStringLiteralsTitle = "Quote literals in list that are strings"
+)
+
+// quoteLiteralsActions offers to quote the bare words in the innermost
+// list literal at the cursor: every one of them, and only those that name
+// nothing (readsAsString), which are errors until they are quoted and
+// leaves the words that are called as they are. The second is offered even
+// when it quotes the same words as the first, so an editor key bound to it
+// works in every list.
+func (s *lspServer) quoteLiteralsActions(doc *lspDocument, file *MShellFile, params protocol.CodeActionParams) []protocol.CodeAction {
 	line, col, ok := cursorAt(doc, params.Range.Start)
 	if !ok {
-		return protocol.CodeAction{}, false
+		return nil
 	}
 	var selected *MShellParseList
 	itemsAtCursor(file, line, col, func(items []MShellParseItem) {
@@ -935,41 +1008,122 @@ func quoteLiteralsAction(doc *lspDocument, file *MShellFile, params protocol.Cod
 		}
 	})
 	if selected == nil {
-		return protocol.CodeAction{}, false
+		return nil
 	}
 
 	literals := collectListLiterals(selected)
 	if len(literals) == 0 {
-		return protocol.CodeAction{}, false
+		return nil
 	}
-	edits := make([]protocol.TextEdit, 0, len(literals))
+	uri := params.TextDocument.URI
+	// Every edit's new text is a part of one string, and the words are in
+	// the order of the text, so each line is read once (lspLineScan).
+	size := 2 * len(literals)
 	for _, tok := range literals {
-		edits = append(edits, protocol.TextEdit{
-			Range:   doc.tokenRange(tok),
-			NewText: "'" + tok.Lexeme + "'",
-		})
+		size += len(tok.Lexeme)
+	}
+	var quoted strings.Builder
+	quoted.Grow(size)
+	for _, tok := range literals {
+		quoted.WriteByte('\'')
+		quoted.WriteString(tok.Lexeme)
+		quoted.WriteByte('\'')
+	}
+	newText := quoted.String()
+	// The edits of the words read as strings are the same edits with some
+	// left out, or the same slice if none is.
+	readsAsString := s.readsAsString(uri, doc, file)
+	all := make([]protocol.TextEdit, len(literals))
+	var strs []protocol.TextEdit
+	same := true
+	scan := lspLineScan{doc: doc}
+	for i, tok := range literals {
+		n := len(tok.Lexeme) + 2
+		all[i] = protocol.TextEdit{Range: scan.tokenRange(tok), NewText: newText[:n]}
+		newText = newText[n:]
+		if isString := readsAsString(tok.Lexeme); !isString && same {
+			same = false
+			strs = append(make([]protocol.TextEdit, 0, len(literals)-1), all[:i]...)
+		} else if isString && !same {
+			strs = append(strs, all[i])
+		}
+	}
+	if same {
+		strs = all
 	}
 
-	return protocol.CodeAction{
-		Title: "Quote all literals in list",
-		Kind:  protocol.RefactorRewrite,
-		Edit: &protocol.WorkspaceEdit{
-			Changes: map[protocol.DocumentURI][]protocol.TextEdit{
-				params.TextDocument.URI: edits,
-			},
-		},
-	}, true
+	action := func(title string, edits []protocol.TextEdit) protocol.CodeAction {
+		return protocol.CodeAction{
+			Title: title,
+			Kind:  protocol.RefactorRewrite,
+			Edit:  &protocol.WorkspaceEdit{Changes: map[protocol.DocumentURI][]protocol.TextEdit{uri: edits}},
+		}
+	}
+	actions := []protocol.CodeAction{action(quoteAllLiteralsTitle, all)}
+	if len(strs) > 0 {
+		actions = append(actions, action(quoteStringLiteralsTitle, strs))
+	}
+	return actions
 }
 
-func collectListLiterals(list *MShellParseList) []Token {
-	literals := make([]Token, 0)
+// readsAsString gives a function telling whether a bare word in a list of
+// the document names nothing, and so is meant as the string of its own
+// text: not a definition or an enum member of the document or of the
+// startup files it is checked after, not a builtin, and not a path under
+// the home directory, which is expanded. Such a word is an error until it
+// is quoted.
+//
+// The document's names and its base are worked out once per version of the
+// document, so asking on every cursor move reads only maps.
+func (s *lspServer) readsAsString(uri protocol.DocumentURI, doc *lspDocument, file *MShellFile) func(name string) bool {
+	doc.declaredOnce.Do(func() {
+		doc.declared = declaredNames(file.Definitions, file.Items)
+		doc.wordBase, _, _ = s.baseFor(uri)
+	})
+	own, base := doc.declared, doc.wordBase
+	return func(name string) bool {
+		if _, ok := own[name]; ok {
+			return false
+		}
+		return !strings.HasPrefix(name, "~/") && !base.IsWord(name)
+	}
+}
+
+// declaredNames are the names of defs and of the members of the enums
+// declared in items, the names findDeclaration finds that are words. It is
+// nil if there are none.
+func declaredNames(defs []MShellDefinition, items []MShellParseItem) map[string]struct{} {
+	var names map[string]struct{}
+	add := func(name string) {
+		if names == nil {
+			names = make(map[string]struct{}, len(defs))
+		}
+		names[name] = struct{}{}
+	}
+	for i := range defs {
+		add(defs[i].Name)
+	}
+	for _, item := range items {
+		if enum, ok := item.(*MShellEnumDecl); ok {
+			for _, member := range enum.Members {
+				add(member)
+			}
+		}
+	}
+	return names
+}
+
+// collectListLiterals are the bare words of list and of the lists in it,
+// in the order of the text.
+func collectListLiterals(list *MShellParseList) []*Token {
+	var literals []*Token
 	var collect func(*MShellParseList)
 	collect = func(current *MShellParseList) {
 		for _, item := range current.Items {
 			switch v := item.(type) {
 			case *Token:
 				if v.Type == LITERAL {
-					literals = append(literals, *v)
+					literals = append(literals, v)
 				}
 			case *MShellParseList:
 				collect(v)
@@ -1093,6 +1247,189 @@ func prefixQuoteText(doc *lspDocument, call quoteCall) string {
 	return head + strings.Join(lines, "\n") + "end"
 }
 
+const iffToIfTitle = "Convert iff to if block"
+
+// iffToIfAction offers, with the cursor on an `iff`, to rewrite it and the
+// quotes written just before it as an if block: `c (a) (b) iff` becomes
+// `c if a else b end`, and `c (a) iff` becomes `c if a end`. Written on one
+// line it stays on one line; otherwise `if` ends its line, and `else` and
+// `end` go on their own lines.
+//
+// A quote written at its `iff` runs in the variables of the code around it,
+// as the body of an if block does, and a quote cannot hold a `return`, so
+// the rewrite keeps the meaning. One quote before the `iff` is taken as the
+// quote run when true: what comes before it is not looked at, and if that
+// leaves a quote and not a condition, the if block is a type error.
+func iffToIfAction(doc *lspDocument, file *MShellFile, params protocol.CodeActionParams) (protocol.CodeAction, bool) {
+	line, col, ok := cursorAt(doc, params.Range.Start)
+	if !ok {
+		return protocol.CodeAction{}, false
+	}
+	var iff *Token
+	var onTrue, onFalse *MShellParseQuote
+	itemsAtCursor(file, line, col, func(items []MShellParseItem) {
+		for i, item := range items {
+			tok, ok := item.(*Token)
+			if !ok || tok.Type != IFF || !spanHolds(tok, tok, line, col) {
+				continue
+			}
+			last := parenQuoteBefore(doc, items, i, tok)
+			if last == nil {
+				continue
+			}
+			if i < 2 {
+				iff, onTrue = tok, last
+			} else if _, isQuote := items[i-2].(*MShellParseQuote); !isQuote {
+				iff, onTrue = tok, last
+			} else if first := parenQuoteBefore(doc, items, i-1, &last.StartToken); first != nil {
+				iff, onTrue, onFalse = tok, first, last
+			}
+		}
+	})
+	if iff == nil {
+		return protocol.CodeAction{}, false
+	}
+
+	open := onTrue.StartToken
+	return protocol.CodeAction{
+		Title: iffToIfTitle,
+		Kind:  protocol.RefactorRewrite,
+		Edit: &protocol.WorkspaceEdit{
+			Changes: map[protocol.DocumentURI][]protocol.TextEdit{
+				params.TextDocument.URI: {{
+					Range: protocol.Range{
+						Start: doc.position(open.Line-1, open.Column-1),
+						End:   doc.position(iff.Line-1, iff.Column-1+utf8.RuneCountInString(iff.Lexeme)),
+					},
+					NewText: iffToIfText(doc, onTrue, onFalse, iff),
+				}},
+			},
+		},
+	}, true
+}
+
+// parenQuoteBefore is the quote in parentheses that is the item before
+// items[i], or nil if that item is not one, or more than spaces and line
+// breaks come between it and next, the first token of items[i]: a comment
+// there would be lost.
+func parenQuoteBefore(doc *lspDocument, items []MShellParseItem, i int, next *Token) *MShellParseQuote {
+	if i == 0 {
+		return nil
+	}
+	quote, ok := items[i-1].(*MShellParseQuote)
+	if !ok || quote.StartToken.Type != LEFT_PAREN || quote.EndToken.Type != RIGHT_PAREN ||
+		!onlySpaceBetween(doc, &quote.EndToken, next) {
+		return nil
+	}
+	return quote
+}
+
+// iffToIfText is the if block that replaces the quotes of an `iff` and the
+// `iff`. onFalse is nil if there is no quote for false.
+func iffToIfText(doc *lspDocument, onTrue, onFalse *MShellParseQuote, iff *Token) string {
+	open := onTrue.StartToken
+	openLine := doc.Lines[open.Line-1]
+
+	if open.Line == iff.Line {
+		text := "if"
+		if body := quoteBodyOnLine(doc, onTrue); body != "" {
+			text += " " + body
+		}
+		if onFalse != nil {
+			text += " else"
+			if body := quoteBodyOnLine(doc, onFalse); body != "" {
+				text += " " + body
+			}
+		}
+		return text + " end"
+	}
+
+	// The lines of a body are left as they are, so the body is indented as
+	// the first of them is. A body all on the lines of its parentheses has
+	// no such line, and is indented one step more than the `if`.
+	indent := leadingIndent(openLine[:byteIndex(openLine, open.Column-1)])
+	bodyIndent, found := quoteBodyIndent(doc, onTrue)
+	if !found && onFalse != nil {
+		bodyIndent, found = quoteBodyIndent(doc, onFalse)
+	}
+	if !found {
+		unit := "    "
+		if strings.Contains(indent, "\t") {
+			unit = "\t"
+		}
+		bodyIndent = indent + unit
+	}
+
+	// At most a line for each line from the `(` to the `iff`, one more for
+	// the text after each `(`, and `if`, `else` and `end`.
+	lines := append(make([]string, 0, iff.Line-open.Line+6), "if")
+	lines = appendQuoteBodyLines(lines, doc, onTrue, bodyIndent)
+	if onFalse != nil {
+		lines = appendQuoteBodyLines(append(lines, indent+"else"), doc, onFalse, bodyIndent)
+	}
+	lines = append(lines, indent+"end")
+	// The line breaks written are those of the line the `if` is on.
+	if strings.HasSuffix(openLine, "\r") {
+		return strings.Join(lines, "\r\n")
+	}
+	return strings.Join(lines, "\n")
+}
+
+// quoteBodyOnLine is the text between the parentheses of a quote written on
+// one line, without the spaces around it.
+func quoteBodyOnLine(doc *lspDocument, quote *MShellParseQuote) string {
+	line := doc.Lines[quote.StartToken.Line-1]
+	return strings.TrimSpace(line[byteIndex(line, quote.StartToken.Column-1)+1 : byteIndex(line, quote.EndToken.Column-1)])
+}
+
+// quoteBodyIndent is the indent of the first line with text after the line
+// a quote opens on, up to its `)`, or false if there is none.
+func quoteBodyIndent(doc *lspDocument, quote *MShellParseQuote) (string, bool) {
+	open, close := quote.StartToken, quote.EndToken
+	if open.Line == close.Line {
+		return "", false
+	}
+	for _, line := range doc.Lines[open.Line : close.Line-1] {
+		if strings.TrimSpace(line) != "" {
+			return leadingIndent(line), true
+		}
+	}
+	closeLine := doc.Lines[close.Line-1]
+	if last := closeLine[:byteIndex(closeLine, close.Column-1)]; strings.TrimSpace(last) != "" {
+		return leadingIndent(last), true
+	}
+	return "", false
+}
+
+// appendQuoteBodyLines appends the lines of a quote's body, without the
+// carriage return of a line that ends in one. Text after `(` and text
+// before `)` each become a line of their own, the first indented with
+// bodyIndent; the lines between are left as they are.
+func appendQuoteBodyLines(lines []string, doc *lspDocument, quote *MShellParseQuote, bodyIndent string) []string {
+	open, close := quote.StartToken, quote.EndToken
+	if open.Line == close.Line {
+		if body := quoteBodyOnLine(doc, quote); body != "" {
+			lines = append(lines, bodyIndent+body)
+		}
+		return lines
+	}
+	openLine := doc.Lines[open.Line-1]
+	// A string may go on past the end of this line, so only the spaces
+	// before the text are dropped.
+	first := strings.TrimSuffix(openLine[byteIndex(openLine, open.Column-1)+1:], "\r")
+	if strings.TrimSpace(first) != "" {
+		lines = append(lines, bodyIndent+strings.TrimLeft(first, " \t"))
+	}
+	for _, line := range doc.Lines[open.Line : close.Line-1] {
+		lines = append(lines, strings.TrimSuffix(line, "\r"))
+	}
+	closeLine := doc.Lines[close.Line-1]
+	if last := closeLine[:byteIndex(closeLine, close.Column-1)]; strings.TrimSpace(last) != "" {
+		lines = append(lines, strings.TrimRight(last, " \t"))
+	}
+	return lines
+}
+
 // leadingIndent is the spaces and tabs at the start of s.
 func leadingIndent(s string) string {
 	return s[:len(s)-len(strings.TrimLeft(s, " \t"))]
@@ -1119,19 +1456,56 @@ func cursorAt(doc *lspDocument, p protocol.Position) (int, int, bool) {
 	return int(p.Line) + 1, doc.runeCol(p) + 1, true
 }
 
-// itemsAtCursor calls visit with each list of items the cursor at 1-based
-// line and rune column col may be in, outermost first: the file's top
-// level, each definition's body, and the items inside every list, quote,
-// block or other item around the cursor. Items not around the cursor are
-// not looked into, so this reads a small part of a large file.
+// itemsAtCursor calls visit with the items around the cursor at 1-based
+// line and rune column col in each list of items the cursor may be in,
+// outermost first: the file's top level, the body of the definition at the
+// cursor, and the items inside every list, quote, block or other item
+// around the cursor.
+//
+// The items of a list are in the order of the text, as the definitions of
+// a file are, so those at the cursor are found by binary search, and the
+// time does not grow with the size of the file. visit gets every item
+// that holds the cursor, the two items before the first of them, and the
+// item after the last; an index under 2 there is an index under 2 in the
+// whole list.
 func itemsAtCursor(file *MShellFile, line, col int, visit func(items []MShellParseItem)) {
 	itemsAtCursorIn(file.Items, line, col, visit)
-	for i := range file.Definitions {
-		itemsAtCursorIn(file.Definitions[i].Items, line, col, visit)
+	// Definitions do not nest, so the cursor is in the last one whose name
+	// is at or before it, if in any.
+	defs := file.Definitions
+	lo, hi := 0, len(defs)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if name := &defs[mid].NameToken; name.Line > line || name.Line == line && name.Column > col {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	if lo > 0 {
+		itemsAtCursorIn(defs[lo-1].Items, line, col, visit)
 	}
 }
 
+// itemsNearCursor is how many items itemsAtCursorIn gives to visit at
+// most: two that may hold the cursor (one ending at it and one starting at
+// it), two before them, and one after.
+const itemsNearCursor = 5
+
 func itemsAtCursorIn(items []MShellParseItem, line, col int, visit func(items []MShellParseItem)) {
+	if len(items) > itemsNearCursor {
+		// lo is the first item that starts after the cursor.
+		lo, hi := 0, len(items)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			if start := items[mid].GetStartToken(); start.Line > line || start.Line == line && start.Column > col {
+				hi = mid
+			} else {
+				lo = mid + 1
+			}
+		}
+		items = items[max(lo-itemsNearCursor+1, 0):min(lo+1, len(items))]
+	}
 	visit(items)
 	for _, item := range items {
 		switch v := item.(type) {
@@ -1637,7 +2011,7 @@ func (s *lspServer) checked(uri protocol.DocumentURI, doc *lspDocument) *lspChec
 				diag := typeErrorToDiagnostic(doc, e, arena, names)
 				check.diags = append(check.diags, diag)
 				if e.Severity == SeverityError && e.Fix.Kind != FixNone {
-					check.fixes = append(check.fixes, lspTypeFix{title: e.Fix.Title, diag: diag, edit: typeFixEdit(doc, e.Fix)})
+					check.fixes = append(check.fixes, lspTypeFix{title: e.Fix.Title, kind: e.Fix.Kind, diag: diag, edit: typeFixEdit(doc, e.Fix)})
 				}
 				// The error says where the name is defined already.
 				if e.Kind == TErrDeclaration && strings.Contains(e.Hint, stdLibTokenFile.Path) {

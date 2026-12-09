@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `msh agent-help`: print the language reference written for AI agents.
+  It is built into the binary, so it matches the installed version and needs no network access.
+- Functions
+  - `toJsonFractured`: like `toJson`, but laid out over several lines for reading, in the style of the FracturedJson library.
+    Short lists and dictionaries stay on one line, long lists of numbers are written several per line,
+    and a list of similar dictionaries is written as a table with the fields lined up.
+  - `toJsonLong`: like `toJson`, but with every item of a list or dictionary on its own line, indented 4 spaces.
 - `sanitize` option for `zipExtract`, `zipExtractEntry`, `tarExtract` and `tarExtractEntry`: rewrite entry names that are not valid on every operating system,
   such as `a:b?.txt` to `a_b_.txt` and `nul.txt` to `_nul.txt`. The result is the same on every OS.
   Two entries that end up with the same name are an error instead of one replacing the other.
@@ -22,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   On an `err` the quotation gets the error and returns a new `Result`. The quotation runs only when needed.
 - `Result`: a built-in enum for a value or the error that stopped it, `enum Result[a e] = ok a | err e end`.
   `?` unwraps an `ok`, and fails on an `err` with the error's `str` as the message.
-  Since `ok` and `err` are now words, a bare `ok` or `err` in a command list must be quoted: `[echo 'ok']`.
+  Since `ok` and `err` are now words, quote them to pass them to a command on the interactive command line: `echo 'ok'`.
 - `parseToml`: parse a TOML document from a string, binary, or file path. It gives a `Result[{Toml} str]`, an `err` saying why for text that is not valid TOML. `Toml` is a new built-in type.
 - `ExcelCell`: a built-in type for a cell `parseExcel` gives, `str | float | bool | ExcelError`, so stored rows can be typed `[[ExcelCell]]`.
   An error cell is an `excelError` holding the error's text, such as `"#DIV/0!"`.
@@ -30,11 +37,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   text, line breaks, colors (16, 256 or RGB), text attributes, the window title and hyperlinks.
   It is given a `PromptInfo` with the stack's depth and types, and whether the last line succeeded, its exit code and how long it took.
   A prompt that fails, takes longer than 3 seconds, or is interrupted with Ctrl-C is stopped, and the built-in prompt is shown.
+- `setRightPrompt` sets a right prompt, from the same kind of quotation as `setPrompt`.
+  Its lines are shown at the right edge of the prompt's lines, counted from the top.
+  The line on the command's row is hidden while the command reaches it or takes more than one row.
 - `setCursorShape` sets the cursor's shape while the interactive shell reads a command.
 - The language server supports goto declaration and goto definition on a `type` alias, an enum, an enum member, or a definition,
   going to its declaration in the file or in the standard library or init file.
+- The language server offers a `Quote literals in list that are strings` code action, next to `Quote all literals in list`.
+  It quotes only the bare words that name nothing, and leaves definitions, builtins, enum members and `~/` paths as they are:
+  with a definition `helper`, `[git helper -v]` becomes `['git' helper '-v']`.
 - The language server offers a `Convert to prefix quote` code action that rewrites a quote followed by a word, such as `(2 *) map`, as `map. 2 * end`.
   A quote on one line stays on one line; a multiline quote gets `map.` and `end` on their own lines.
+- The language server offers a `Convert iff to if block` code action on an `iff` that has its quotes written just before it:
+  `@ok ("yes" wl) ("no" wl) iff` becomes `@ok if "yes" wl else "no" wl end`, and `@ok ("yes" wl) iff` becomes `@ok if "yes" wl end`.
+  Written on one line it stays on one line; otherwise `else` and `end` get their own lines.
 - Enums: `enum Shape = circle float | rect float float | dot end` declares a type whose values are one of its members.
   A member's name makes a value from its payload (`2.0 circle`), and a `match` arm takes it apart (`circle r : ...`).
   The enum's name is a match pattern for any of its members (`Shape s : ...`).
@@ -179,10 +195,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A definition there with a type error stays defined, but code that calls it is refused, with the error; code that does not call it is checked as before.
 - The match pattern for a date/time is `datetime`, the same as the type name: `datetime d : ...`. Previously it was `date`.
 - `return` at the top level of an interactive line exits the shell, as it ends a script. Previously it ended only the line.
-- A bare word in a list literal is a string, exactly as if it were quoted: `[ls -l]` is `["ls" "-l"]`.
-  `typeof` gives `String`, a `str` match arm matches it, and every word that takes a string takes it.
-  `<`, `parseCsv`, `parseHtml` and `parseJson` read a string as the text itself, so a bare word given to them is text, not a file name: write a path (`` `data.csv` ``) to name a file.
-  A printed list shows the word quoted.
+- A bare word that names nothing is an error in a list literal, as it is everywhere else. A string is quoted: `[ls -l]` is now written `['ls' '-l']`.
+  A bare word is only ever a definition, a built-in or an enum member, so a new one no longer changes what an existing list means,
+  and a misspelled word is an error instead of text.
+  The error says to quote the word, and every such word in a file is reported at once, by `--type-check-only` and in the editor.
+  In the editor each error has a quick fix that quotes the word, the `Quote literals in file that are strings` code action quotes every one in the file,
+  and `Quote literals in list that are strings` quotes those of one list.
+  The interactive command line is unchanged: a line that starts with a program's name, such as `git status -u`, takes its words as strings.
+  A list literal typed there follows the new rule, and Tab quotes a file or argument it completes inside one.
 - A number too large to read, in a literal, an index such as `:99999999999999999999:`, or a positional argument, is an error when the script is read, not when that code runs.
   A slice like `1:99999999999999999999` used to crash.
 - The type checker (run on every script, by `--type-check-only`, and by the language server) is new.
@@ -259,6 +279,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Type checker: whether the elements of a list or the branches of an `if` or `match` have a common type no longer depends on their order.
+  `["a" true @x]` with `x` a `str | null` was rejected with "the elements of this list have no common type",
+  while `[@x "a" true]` was accepted. All the elements or branches are now joined at once, not two at a time.
+- The numeric keypad's keys (digits, `.`, `/`, `*`, `-`, `+`, Enter and the arrows) work in the interactive shell and the file manager
+  on terminals with the kitty keyboard protocol. They did nothing before.
 - Tab quotes an argument that would mean something else typed bare:
   `2.0` (the number 2), `@preview/x` (a variable), `<intro>` (a redirect), `true`, or the name of a built-in or definition.
   A file name is put in backticks, a completion definition's value in single quotes.
@@ -623,15 +648,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-<<<<<<< HEAD
 - A command whose first token is a lexer error, such as a lone quote, no longer crashes the interactive shell. It reports the parse error and prompts again.
 - Interactive movement, word deletion, typing, and completion replacement respect grapheme boundaries, keeping combining accents and joined emoji intact.
   Unicode aliases and multiline completion prefixes use the correct source positions; cycling completions preserves adjacent text even when it joins the inserted grapheme.
-=======
 - Unix command history is now private by default, with existing owned storage permissions repaired on load/save.
   Unsafe history objects are rejected and permission errors are reported.
->>>>>>> main
-
 - The type checker gave `index` and `lastIndexOf` a result type of `int`, but both
   return `Maybe[int]` at runtime (`none` when the substring is not found). The
   signature is now `(str str -- Maybe[int])`

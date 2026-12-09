@@ -279,14 +279,19 @@ func TestCoreChecker(t *testing.T) {
 		{`"a\nb" lines 1: as [str | int] drop`, true, ""},
 
 		// Commands: a redirect changes the type, so the list must be fresh (P7).
-		{`[echo hi] * ; wl`, true, ""},
-		{`[echo hi] c! @c * ; drop`, false, "the list must be new"},
-		{`[echo hi] c! @c deepCopy * ; wl`, true, ""},
-		{`[echo hi] * * ;`, false, "already has a capture"},
-		{`[[echo a] [cat]] | * ; wl`, true, ""},
-		{`[[make] 2>&1 [grep y]] | ;`, true, ""},
-		{`[[make] 2>&1 [grep y]] 0 nth ;`, false, "different redirects"},
-		{`[echo hi] e ; len wl`, true, ""},
+		{`['echo' 'hi'] * ; wl`, true, ""},
+		{`['echo' 'hi'] c! @c * ; drop`, false, "the list must be new"},
+		{`['echo' 'hi'] c! @c deepCopy * ; wl`, true, ""},
+		{`['echo' 'hi'] * * ;`, false, "already has a capture"},
+		{`[['echo' 'a'] ['cat']] | * ; wl`, true, ""},
+		{`[['make'] 2>&1 ['grep' 'y']] | ;`, true, ""},
+		{`[['make'] 2>&1 ['grep' 'y']] 0 nth ;`, false, "different redirects"},
+		{`['echo' 'hi'] e ; len wl`, true, ""},
+		// A word that names nothing is an error in a list literal too.
+		{`[echo hi] ;`, false, "unknown identifier 'echo'; if it is a string, quote it: 'echo'"},
+		{`['echo' hi] ;`, false, "unknown identifier 'hi'"},
+		{`[1 2 3 lenn] len wl`, false, "unknown identifier 'lenn'"},
+		{`['cat' ~/notes.txt] ;`, true, ""},
 		{`(1 wl) "out.txt" > x`, true, ""},
 		{`[[1]] ;`, true, ""},
 		{`[{a: 1}] ;`, false, "a command's arguments"},
@@ -508,6 +513,35 @@ func TestCoreChecker(t *testing.T) {
 		}
 		if !ok && !strings.Contains(errs[0], tc.want) {
 			t.Errorf("%s: first error %q does not contain %q", tc.src, errs[0], tc.want)
+		}
+	}
+}
+
+// Every bare word written directly in a list literal that names nothing is
+// reported, not only the first: checking goes on as if each were quoted, so
+// a file is fixed in one pass. Anywhere else the first unknown word stops
+// the unit, since what it would do to the stack is not known.
+func TestCoreCheckerReportsEveryBareWordInLists(t *testing.T) {
+	base := NewCoreBase(nil, nil)
+	for _, tc := range []struct {
+		src  string
+		want []string
+	}{
+		{"[git status -u] ;\n[[make] [grep y]] | ;\n(f! [cat @f] ;) drop", []string{"git", "status", "-u", "make", "grep", "y", "cat"}},
+		{"def f ( -- ) [echo hi] ; end\n[ls] ;", []string{"echo", "hi", "ls"}},
+		{`['git' status len] drop`, []string{"status"}},
+		{"[ true if foo else bar end ] drop\n[ls] ;", []string{"foo"}},
+		{"foo\n[ls] ;", []string{"foo"}},
+	} {
+		errs, ok := coreCheck(t, base, tc.src)
+		if ok || len(errs) != len(tc.want) {
+			t.Errorf("%s: ok = %v, errors %v, want one for each of %v", tc.src, ok, errs, tc.want)
+			continue
+		}
+		for i, name := range tc.want {
+			if !strings.Contains(errs[i], "unknown identifier '"+name+"'; if it is a string, quote it: '"+name+"'") {
+				t.Errorf("%s: error %d is %q, want unknown identifier '%s'", tc.src, i, errs[i], name)
+			}
 		}
 	}
 }
@@ -855,12 +889,16 @@ func TestCoreFinishedChoiceFits(t *testing.T) {
 
 // TestJoinOrderIndependent: whether the arms of a match join does not
 // depend on their order (ai/n-way-join.md). The pool mixes new, stored and
-// partly new dicts and lists with values of other kinds.
+// partly new dicts and lists with values of other kinds, and stored values
+// whose type is a union (`u` an `int | str`, `v` a `[int] | str`): an arm
+// that is a union has no single kind, so it is not grouped with the others
+// by kind. TestJoinOrderIndependentRandom does the same for random types,
+// without partly new values.
 func TestJoinOrderIndependent(t *testing.T) {
 	base := NewCoreBase(nil, nil)
 	pool := []string{"{a: 1}", "{b: 1}", "@s", "@t", "{a: @xs}", "{b: @xs}", "{a: [2]}",
-		"[1]", `["a"]`, "@xs", "[@xs]", "1", "none", "5 just"}
-	pre := "[1] xs! {a: 1} s! {a: 1} as {a?: int, b?: int} t! "
+		"[1]", `["a"]`, "@xs", "[@xs]", "1", "none", "5 just", "@u", "@v"}
+	pre := `[1] xs! {a: 1} s! {a: 1} as {a?: int, b?: int} t! true if 1 else "a" end u! true if @xs else "a" end v! `
 	check := func(arms []string) bool {
 		var b strings.Builder
 		b.WriteString(pre + "3 match ")
@@ -908,11 +946,12 @@ func TestJoinOrderIndependent(t *testing.T) {
 			accepted++
 		}
 	}
-	if accepted < 200 {
-		t.Errorf("only %d of 364 three-arm combinations check", accepted)
+	t.Logf("%d of %d three-arm combinations check", accepted, len(combos(pool, 3)))
+	if accepted < 300 {
+		t.Errorf("only %d of 560 three-arm combinations check", accepted)
 	}
 	// Four arms from part of the pool.
-	small := []string{"{a: 1}", "@t", "{a: @xs}", "{b: @xs}", "{a: [2]}", "[1]", "@xs"}
+	small := []string{"{a: 1}", "@t", "{a: @xs}", "{b: @xs}", "{a: [2]}", "[1]", "@xs", "@u", "@v"}
 	for _, combo := range combos(small, 4) {
 		try(combo)
 	}

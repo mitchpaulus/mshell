@@ -11,6 +11,7 @@ import (
 	"golang.org/x/term"
 	"slices"
 	"strings"
+	"sync/atomic"
 	// "runtime/pprof"
 	// "runtime/trace"
 	"runtime"
@@ -22,6 +23,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"github.com/cespare/xxhash"
+	"github.com/mitchpaulus/mshell/doc"
 	"github.com/mitchpaulus/mshell/lib"
 	"html"
 	"path/filepath"
@@ -500,6 +502,11 @@ func main() {
 		return
 	}
 
+	if len(os.Args) >= 2 && os.Args[1] == "agent-help" {
+		os.Exit(runAgentHelpCommand(os.Args[2:]))
+		return
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "fm" {
 		startDir := ""
 		if len(os.Args) >= 3 {
@@ -566,6 +573,7 @@ func main() {
 			fmt.Println("Usage: msh lsp")
 			fmt.Println("Usage: msh fm")
 			fmt.Println("Usage: msh keys")
+			fmt.Println("Usage: msh agent-help")
 			fmt.Println("")
 			fmt.Println("Options:")
 			fmt.Println("  --html       Render the input as HTML")
@@ -582,6 +590,7 @@ func main() {
 			fmt.Println("  completions  Print shell completion script")
 			fmt.Println("  fm           Open the built-in file manager")
 			fmt.Println("  keys         Show each key pressed as a key binding writes it")
+			fmt.Println("  agent-help   Print the language reference written for AI agents")
 			os.Exit(0)
 			return
 		} else if arg == "--version" {
@@ -960,8 +969,25 @@ type TermState struct {
 	numPromptLines int // Number of lines the prompt takes up
 	promptText     SourceText // Text of the prompt on screen, repainted after a resize.
 	promptStyles   []promptStyle // Escape sequences within promptText.
+	// userPromptRender is what the setPrompt quote last returned; the next
+	// prompt is rendered into its memory.
+	userPromptRender promptRender
+	promptAtoms    []DisplayAtom // Memory paintPrompt lays promptText out in, kept for the next prompt.
+	promptRows     []LayoutRow
 	// promptProblem is the last error the prompt quote gave, printed once.
 	promptProblem string
+	// rightPrompt is what the setRightPrompt quote returned for this prompt.
+	// Its lines go with the prompt's lines, counted from the top. The line
+	// beside the prompt's last line is painted at the right edge of the
+	// command's row while the command is one row and leaves a blank cell
+	// before it. The lines above it are painted once, with the prompt.
+	rightPrompt      promptRender
+	rightPromptAtoms []DisplayAtom    // rightPrompt.Text with widths resolved, set by paintPrompt.
+	rightPromptWidth Cells            // Cells the right prompt's line on the command's row takes, with any blank cells kept after it; 0 when there is none.
+	rightPromptPaint []byte           // The bytes that paint that line from its first cell, set by paintPrompt.
+	rightPromptRows  []rightPromptRow // The lines painted on prompt rows above the command's row, set by paintPrompt.
+	// rightPromptProblem is the last error the right prompt quote gave, printed once.
+	rightPromptProblem string
 	// abbrProblem is the last error an abbreviation's quote gave, and
 	// abbrMessage the one shown below the command line until the next key
 	// (Abbr.go).
@@ -1030,6 +1056,10 @@ type TermState struct {
 	tabCycleMatches    []string
 	// tabCycleQuoteWords[i] is quotesWords for tabCycleMatches[i].
 	tabCycleQuoteWords []bool
+	// tabQuoteAllWords is set when the word being completed is not one of
+	// a command line's own words: in a list literal, or on a line that is
+	// not a command line, a string is always quoted.
+	tabQuoteAllWords bool
 	// insertTokens is reused by buildCompletionInsert and
 	// buildSharedCompletionInsert to lex a match without allocating.
 	insertTokens []Token
@@ -2033,22 +2063,52 @@ func quotesWords(kind TabMatchType) bool {
 	return kind == TABMATCHVALUE || kind == TABMATCHFILE
 }
 
+// isWord reports whether name, typed bare, names a builtin, a definition
+// or an enum member of the session. Any other bare word is a string on a
+// command line, and an error anywhere else.
+func (state *TermState) isWord(name string) bool {
+	if _, ok := BuiltInList[name]; ok {
+		return true
+	}
+	if _, ok := state.evalState.EnumMembers[name]; ok {
+		return true
+	}
+	return IsDefinitionDefined(name, state.stdLibDefs)
+}
+
+// inOpenBracket reports whether the end of tokens is inside a list, dict
+// or quote that is still open.
+func inOpenBracket(tokens []Token) bool {
+	depth := 0
+	for i := range tokens {
+		switch tokens[i].Type {
+		case LEFT_SQUARE_BRACKET, LEFT_PAREN, LEFT_CURLY:
+			depth++
+		case RIGHT_SQUARE_BRACKET, RIGHT_PAREN, RIGHT_CURLY:
+			if depth > 0 {
+				depth--
+			}
+		}
+	}
+	return depth > 0
+}
+
 // wordReadsAsText reports whether tok, the only token of text, is read as
-// the string text in a command list: a plain word that is not a builtin,
-// a definition or an enum member, or an integer written the way it prints.
+// the string text where it is being completed. On a command line that is
+// a plain word that is not a builtin, a definition or an enum member;
+// anywhere else (tabQuoteAllWords) no plain word is. A path under the
+// home directory, which is expanded, and an integer written the way it
+// prints are read as their text everywhere.
 func (state *TermState) wordReadsAsText(tok Token, text string) bool {
 	switch tok.Type {
 	case LITERAL:
 		if tok.Lexeme != text {
 			return false
 		}
-		if _, ok := BuiltInList[text]; ok {
-			return false
+		if state.tabQuoteAllWords {
+			return strings.HasPrefix(text, "~/")
 		}
-		if _, ok := state.evalState.EnumMembers[text]; ok {
-			return false
-		}
-		return !IsDefinitionDefined(text, state.stdLibDefs)
+		return !state.isWord(text)
 	case INTEGER:
 		n, err := parseIntLiteral(text)
 		return err == nil && strconv.Itoa(n) == text
@@ -2117,9 +2177,14 @@ func (state *TermState) buildSharedCompletionInsert(longestCommonPrefix string, 
 		needsQuote := (len(tokens) > 2 && err == nil) || needsQuoteForWhitespace
 		if !needsQuote && quoteWords && err == nil && len(tokens) == 2 {
 			switch tokens[0].Type {
-			case LITERAL, MINUS, DOUBLEDASH, INTEGER, FLOAT:
-				// The start of a word, an option or a number: what it
-				// reads as is decided once the whole match is in.
+			case LITERAL, MINUS, DOUBLEDASH:
+				// The start of a word or an option: on a command line,
+				// what it reads as is decided once the whole match is
+				// in. Anywhere else it is quoted whatever it ends as.
+				needsQuote = state.tabQuoteAllWords && !strings.HasPrefix(longestCommonPrefix, "~/")
+			case INTEGER, FLOAT:
+				// The start of a number: what it reads as is decided
+				// once the whole match is in.
 			default:
 				// `@preview/` or `<`: no match can be typed bare.
 				needsQuote = true
@@ -3931,13 +3996,13 @@ func (state *TermState) ExecuteCurrentCommand() (bool, int) {
 			} else if pipeline != nil {
 				// Directly create the AST without re-parsing
 				var toMShellErr error
-				parsed, toMShellErr = pipeline.ToMShellFile()
+				parsed, toMShellErr = pipeline.ToMShellFile(state.isWord)
 				if toMShellErr != nil {
 					fmt.Fprintf(os.Stderr, "\r\nError transforming simple CLI: %s\r\n", toMShellErr)
 					fmt.Fprintf(os.Stdout, "\033[1G")
 					goto PromptPrint
 				}
-				state.Logf("Command: %s\n", pipeline.ToMShellString())
+				state.Logf("Command: %s\n", pipeline.ToMShellString(state.isWord))
 			} else {
 				// Empty pipeline, reset to original
 				l.resetInput(currentCommandStr)
@@ -4088,8 +4153,27 @@ func (state *TermState) printPrompt() error {
 	state.ensurePromptNewline()
 	// The prompt quote runs first, so what it prints comes before the
 	// prompt, which again starts on a line of its own.
-	render, userPrompt := state.userPrompt()
-	if state.evalState.PromptQuote != nil {
+	var render promptRender
+	userPrompt := false
+	// The quotes render into the memory of the last prompt's styles, which
+	// are not painted again.
+	state.promptStyles = nil
+	if state.evalState.PromptQuote == nil && state.evalState.RightPromptQuote == nil {
+		state.rightPrompt = promptRender{}
+	} else {
+		// A key typed while the quotes run, such as Enter held down, is kept
+		// for the editor. With echo on, the terminal would also show it now:
+		// an Enter would leave an empty row above the prompt. A failure
+		// leaves echo on.
+		turnOffTerminalEcho(state.stdInFd)
+		// One watcher for Ctrl-C serves both quotes.
+		var running atomic.Pointer[evalCancel]
+		stopInterrupts := watchInterrupts(&running)
+		render, userPrompt = state.userPrompt(&running)
+		// userRightPrompt renders into the last right prompt's memory, so
+		// state.rightPrompt still holds it here.
+		state.rightPrompt = state.userRightPrompt(&running)
+		stopInterrupts()
 		state.ensurePromptNewline()
 	}
 
@@ -4121,8 +4205,11 @@ func (state *TermState) printPrompt() error {
 		}
 		render = defaultPrompt(cwd, err == nil, len(state.stack))
 	}
+	// The prompt's window title is used when both prompts set one.
 	if render.HasTitle {
 		writeWindowTitle(render.Title)
+	} else if state.rightPrompt.HasTitle {
+		writeWindowTitle(state.rightPrompt.Title)
 	}
 
 	if err = state.enterRawMode(); err != nil {
@@ -4467,6 +4554,8 @@ func (state *TermState) completeAtCursor() {
 
 	// Check if we are in binary completion
 	binaryToken, binaryCompletion := state.isFirstTokenBinary(tokens)
+	// Only a command line's own words are strings without quotes.
+	state.tabQuoteAllWords = !binaryCompletion || inOpenBracket(tokens)
 
 	completionSource := state.currentCommand
 	replaceEnd := state.index
@@ -4723,6 +4812,20 @@ func runCompletionsCommand(args []string) int {
 	return 0
 }
 
+// runAgentHelpCommand prints the language reference written for AI agents,
+// doc/mshell.md, which is built into the binary.
+func runAgentHelpCommand(args []string) int {
+	if len(args) > 0 {
+		fmt.Fprintln(os.Stderr, "Usage: msh agent-help")
+		fmt.Fprintln(os.Stderr, "Prints the language reference written for AI agents.")
+		return 2
+	}
+	if _, err := os.Stdout.WriteString(doc.AgentHelp); err != nil {
+		return 1
+	}
+	return 0
+}
+
 func runEditCommand(args []string) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		printEditUsage()
@@ -4772,7 +4875,7 @@ _msh_completion() {
             COMPREPLY=( $(compgen -W "--html --lex --parse --type-check-only --version --help -h -c" -- "$cur") )
             return 0
         fi
-        COMPREPLY=( $(compgen -W "bin edit lsp completions keys fm" -- "$cur") )
+        COMPREPLY=( $(compgen -W "bin edit lsp completions keys fm agent-help" -- "$cur") )
         return 0
     fi
 
@@ -4865,7 +4968,7 @@ function __msh_no_files
                 return 1
             end
             return 0
-        case edit completions lsp keys fm
+        case edit completions lsp keys fm agent-help
             return 0
     end
     return 1
@@ -4886,6 +4989,7 @@ function __msh_register_completions --argument-names cmd
     complete -c $cmd -n __msh_words_match -a lsp -d 'Run the language server'
     complete -c $cmd -n __msh_words_match -a fm -d 'Open the built-in file manager'
     complete -c $cmd -n __msh_words_match -a keys -d 'Show each key pressed as a key binding writes it'
+    complete -c $cmd -n __msh_words_match -a agent-help -d 'Print the language reference written for AI agents'
 
     complete -c $cmd -f -n __msh_no_files
 
@@ -4915,7 +5019,7 @@ func nushellCompletionScript() string {
 }
 
 def "msh_commands" [] {
-  [bin edit lsp completions keys fm]
+  [bin edit lsp completions keys fm agent-help]
 }
 
 def "msh_bin_subcommands" [] {
@@ -4985,7 +5089,7 @@ export extern "mshell completions" [
 func elvishCompletionScript() string {
 	return `fn _msh_complete { |@args|
   if (== (count $args) 0) {
-    put bin edit lsp completions keys fm --html --lex --parse --type-check-only --version --help -h -c
+    put bin edit lsp completions keys fm agent-help --html --lex --parse --type-check-only --version --help -h -c
     return
   }
 

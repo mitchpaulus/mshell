@@ -274,6 +274,8 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	b.reg("toFixed", "(int | float int -- str)")
 	b.reg("numFmt", "(int | float NumFmtOptions -- str)")
 	b.reg("toJson", "(a -- str)")
+	b.reg("toJsonFractured", "(a -- str)")
+	b.reg("toJsonLong", "(a -- str)")
 	b.reg("typeof", "(a -- str)")
 
 	// String below, delimiter on top.
@@ -339,7 +341,7 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	}
 	t.urlEncodeDict = b.typ("{str: UrlEncodable}")
 
-	// A path names a file; a str (a bare word in a list literal too) is the text.
+	// A path names a file; a str is the text.
 	b.reg("parseJson", "(str | path | binary -- new Json)")
 	b.reg("parseToml", "(str | path | binary -- new Result[{Toml} str])")
 	// The document node: tag "" with the <html> element as its child.
@@ -547,6 +549,7 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	b.reg("runtime", "( -- str)")
 	b.reg("hostname", "( -- str)")
 	b.reg("setPrompt", "((PromptInfo -- [PromptItem]) -- )")
+	b.reg("setRightPrompt", "((PromptInfo -- [PromptItem]) -- )")
 	b.reg("setCursorShape", "(CursorShape -- )")
 	b.reg("abbrAdd", "(Abbr -- )")
 	b.reg("abbrErase", "(AbbrMatch -- )")
