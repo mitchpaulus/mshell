@@ -258,7 +258,7 @@ func buildCoreTable(res *coreResolver) *coreTable {
 		b.reg(name, "(float -- float)")
 	}
 	// Base below, exponent on top.
-	b.reg("pow", "(float float -- float)")
+	b.reg("pow", "(int int -- int)", "(float float -- float)")
 	b.reg("random", "( -- float)")
 	b.reg("randomFixed", "( -- float)")
 

@@ -1,0 +1,14 @@
+2 10 pow wl
+3 0 pow wl
+0 0 pow wl
+0 5 pow wl
+-2 3 pow wl
+-2 63 pow wl
+2 62 pow wl
+3 39 pow wl
+-1 1000000001 pow wl
+-1 1000000000 pow wl
+1 9000000000000000000 pow wl
+# Larger than 2^53, so a float would not be exact.
+7 22 pow wl
+2.0 10.0 pow 2 toFixed wl
