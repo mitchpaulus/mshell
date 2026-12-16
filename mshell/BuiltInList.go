@@ -186,6 +186,7 @@ var BuiltInList = map[string]struct{}{
 	"removeWindowsVolumePrefix": {},
 	"return": {},
 	"reverse": {},
+	"rightPad": {},
 	"rm": {},
 	"rmf": {},
 	"rot": {},

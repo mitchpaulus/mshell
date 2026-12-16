@@ -8294,7 +8294,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					case "startsWith":
 						stack.Push(MShellBool{strings.HasPrefix(str2, str1)})
 					}
-				case "leftPad":
+				case "leftPad", "rightPad":
 					obj1, obj2, obj3, err := stack.Pop3(t)
 					if err != nil {
 						return state.TypeMismatch(err.Error())
@@ -8302,25 +8302,25 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 
 					totalLen, ok := obj1.(MShellInt)
 					if !ok {
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot leftPad with a %s as the total length.\n", t.Line, t.Column, obj1.TypeName()))
+						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot %s with a %s as the total length.\n", t.Line, t.Column, t.Lexeme, obj1.TypeName()))
 					}
 
 					padStr, err := obj2.CastString()
 					if err != nil {
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot leftPad with a %s as the pad string.\n", t.Line, t.Column, obj2.TypeName()))
+						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot %s with a %s as the pad string.\n", t.Line, t.Column, t.Lexeme, obj2.TypeName()))
 					}
 
 					if padStr == "" {
-						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot leftPad with an empty pad string.\n", t.Line, t.Column))
+						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot %s with an empty pad string.\n", t.Line, t.Column, t.Lexeme))
 					}
 
 					inputStr, err := obj3.CastString()
 					if err != nil {
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot leftPad a %s.\n", t.Line, t.Column, obj3.TypeName()))
+						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot %s a %s.\n", t.Line, t.Column, t.Lexeme, obj3.TypeName()))
 					}
 
 					if totalLen.Value < 0 {
-						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot leftPad to a negative total length (%d).\n", t.Line, t.Column, totalLen.Value))
+						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot %s to a negative total length (%d).\n", t.Line, t.Column, t.Lexeme, totalLen.Value))
 					}
 
 					// Lengths count runes, so a multi-byte pad character is never cut.
@@ -8330,7 +8330,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					} else {
 						needed := totalLen.Value - inputLen
 						if needed > maxAllocCount/len(padStr) {
-							return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot leftPad to a total length of %d.\n", t.Line, t.Column, totalLen.Value))
+							return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot %s to a total length of %d.\n", t.Line, t.Column, t.Lexeme, totalLen.Value))
 						}
 						padRunes := []rune(padStr)
 						padLen := len(padRunes)
@@ -8341,6 +8341,10 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						var builder strings.Builder
 						builder.Grow(len(inputStr) + (repeatCount+1)*len(padStr))
 
+						if t.Lexeme == "rightPad" {
+							builder.WriteString(inputStr)
+						}
+
 						for range repeatCount {
 							builder.WriteString(padStr)
 						}
@@ -8349,7 +8353,9 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 							builder.WriteString(string(padRunes[:remainder]))
 						}
 
-						builder.WriteString(inputStr)
+						if t.Lexeme == "leftPad" {
+							builder.WriteString(inputStr)
+						}
 						stack.Push(MShellString{builder.String()})
 					}
 				case "isWeekend", "isWeekday", "dow":

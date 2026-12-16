@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `msh agent-help`: print the language reference written for AI agents.
   It is built into the binary, so it matches the installed version and needs no network access.
 - Functions
+  - `rightPad`: pad a string on the right to a minimum length, like `leftPad` does on the left.
+    `"cat" "." 5 rightPad` gives `cat..`.
   - `toJsonFractured`: like `toJson`, but laid out over several lines for reading, in the style of the FracturedJson library.
     Short lists and dictionaries stay on one line, long lists of numbers are written several per line,
     and a list of similar dictionaries is written as a table with the fields lined up.

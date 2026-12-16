@@ -303,6 +303,7 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	b.reg("findReplace", "(str | path str | path str | path -- str)")
 	// Input, pad string, total length in bytes.
 	b.reg("leftPad", "(str | path str | path int -- str)")
+	b.reg("rightPad", "(str | path str | path int -- str)")
 
 	// The string below, the regex on top.
 	b.reg("reMatch", "(str | path str | path -- bool)")
