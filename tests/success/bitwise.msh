@@ -10,3 +10,21 @@ true false or str wl
 "0f0f" hexDecode "ff00" hexDecode or str wl
 "0f0f" hexDecode "ff00" hexDecode xor str wl
 "" hexDecode "" hexDecode xor len wl
+1 4 shl wl
+1024 3 shr wl
+5 0 shl wl
+-8 1 shr wl
+-1 70 shr wl
+1 63 shl wl
+1 64 shl wl
+3 62 shl wl
+255 100 shr wl
+-3 2 shl wl
+-7 1 shr wl
+-1 1 shr wl
+7 1 shr wl
+1 62 shl wl
+5 64 shr wl
+-5 64 shr wl
+-5 64 shl wl
+-1 60 shr 15 and wl

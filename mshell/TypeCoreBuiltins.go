@@ -492,6 +492,10 @@ func buildCoreTable(res *coreResolver) *coreTable {
 		b.reg(name, "(bool bool -- bool)", "(bool ( -- bool) -- bool)", "(int int -- int)", "(binary binary -- binary)")
 	}
 	b.reg("xor", "(bool bool -- bool)", "(int int -- int)", "(binary binary -- binary)")
+	// The value, then the number of bits. A negative number of bits fails at runtime.
+	for _, name := range []string{"shl", "shr"} {
+		b.reg(name, "(int int -- int)")
+	}
 
 	// Paths. A path input is a str or a path.
 	b.reg("toPath", "(str | path -- path)")

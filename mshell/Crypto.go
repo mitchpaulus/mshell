@@ -202,6 +202,34 @@ func (state *EvalState) evalBitwise(t *Token, stack *MShellStack, obj1 MShellObj
 	return state.mismatchPtr(fmt.Sprintf("%d:%d: Cannot apply '%s' to a %s and %s.\n", t.Line, t.Column, t.Lexeme, obj2.TypeName(), obj1.TypeName()))
 }
 
+// evalShift runs shl and shr: an int shifted left or right by a number of
+// bits. shr copies the sign bit into the bits it opens up, so a negative
+// int stays negative. Bits shifted past either end are dropped, and Go
+// defines shifts of 64 or more, so only a negative count needs a check.
+func (state *EvalState) evalShift(t *Token, stack *MShellStack) *EvalResult {
+	obj1, obj2, err := stack.Pop2(*t)
+	if err != nil {
+		return state.mismatchPtr(err.Error())
+	}
+	count, ok := obj1.(MShellInt)
+	if !ok {
+		return state.mismatchPtr(fmt.Sprintf("%d:%d: The number of bits in '%s' is expected to be an integer, found a %s (%s)\n", t.Line, t.Column, t.Lexeme, obj1.TypeName(), obj1.DebugString()))
+	}
+	value, ok := obj2.(MShellInt)
+	if !ok {
+		return state.mismatchPtr(fmt.Sprintf("%d:%d: The value to shift in '%s' is expected to be an integer, found a %s (%s)\n", t.Line, t.Column, t.Lexeme, obj2.TypeName(), obj2.DebugString()))
+	}
+	if count.Value < 0 {
+		return state.checkedPtr(fmt.Sprintf("%d:%d: Cannot shift by %d bits in '%s', the number of bits cannot be negative.\n", t.Line, t.Column, count.Value, t.Lexeme))
+	}
+	if t.Lexeme == "shl" {
+		stack.Push(MShellInt{value.Value << count.Value})
+	} else {
+		stack.Push(MShellInt{value.Value >> count.Value})
+	}
+	return nil
+}
+
 // evalToBinary runs toBinary: a list of ints, each 0 to 255, to binary.
 func (state *EvalState) evalToBinary(t *Token, stack *MShellStack) *EvalResult {
 	obj, err := stack.Pop()

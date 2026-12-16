@@ -296,6 +296,59 @@ Each cipher both hides the data and detects any change to it.
     <span class="mshellLITERAL">none</span> <span class="mshellCOLON">:</span> <span class="mshellSTRING">&#34;wrong key, or the data was changed&#34;</span> <span class="mshellLITERAL">wle</span>
 <span class="mshellEND">end</span><span class="mshellEOF"></span></code></pre>
 
+<h2 id="bit-shifts">Shifting bits</h2>
+
+<p>
+<code>shl</code> and <code>shr</code> take an int and then the number of bits to shift it by.
+An int is 64 bits and signed, and the top bit holds the sign.
+Both must be ints: a float or a binary is an error.
+</p>
+
+<p>
+<code>shl</code> moves the bits left and fills in zeros on the right.
+While the result fits, each bit shifted is a multiplication by 2, for negative ints too.
+Bits shifted past the top are dropped without an error, so a result that does not fit can change sign or become <code>0</code>.
+This is different from <code>pow</code> and <code>*</code>: <code>2 63 pow</code> fails, and <code>1 63 shl</code> does not.
+</p>
+
+<p>
+<code>shr</code> moves the bits right and drops the ones shifted off the bottom.
+The new bits at the top are copies of the sign bit, so a negative int stays negative.
+Each bit shifted is a division by 2 that rounds down, toward negative infinity.
+Integer division with <code>/</code> rounds toward zero, so the two differ on negative odd ints.
+To get zeros at the top instead, <code>and</code> the result with a mask of the bits to keep.
+</p>
+
+<p>
+The number of bits can be <code>0</code>, which leaves the int unchanged, or 64 and more, which shifts every bit out.
+A negative number of bits is an error: it does not shift the other way.
+</p>
+
+<table>
+    <thead>
+        <tr> <th>Code</th> <th>Result</th> <th>Why</th> </tr>
+    </thead>
+    <tbody>
+        <tr> <td><code>1 4 shl</code></td> <td><code>16</code></td> <td>1 times 2, four times.</td> </tr>
+        <tr> <td><code>-3 2 shl</code></td> <td><code>-12</code></td> <td>Negative ints are multiplied the same way.</td> </tr>
+        <tr> <td><code>5 0 shl</code></td> <td><code>5</code></td> <td>Shifting by 0 bits changes nothing.</td> </tr>
+        <tr> <td><code>1 62 shl</code></td> <td><code>4611686018427387904</code></td> <td>The largest power of 2 that an int holds.</td> </tr>
+        <tr> <td><code>1 63 shl</code></td> <td><code>-9223372036854775808</code></td> <td>The bit lands on the sign bit, which gives the smallest int. No error.</td> </tr>
+        <tr> <td><code>3 62 shl</code></td> <td><code>-4611686018427387904</code></td> <td>The top bit of 3 is dropped, and the other lands on the sign bit.</td> </tr>
+        <tr> <td><code>1 64 shl</code></td> <td><code>0</code></td> <td>Every bit is shifted out. The same for any int and any number of bits from 64 up.</td> </tr>
+        <tr> <td><code>1024 3 shr</code></td> <td><code>128</code></td> <td>1024 divided by 2, three times.</td> </tr>
+        <tr> <td><code>7 1 shr</code></td> <td><code>3</code></td> <td>The bit shifted off the bottom is dropped.</td> </tr>
+        <tr> <td><code>-8 1 shr</code></td> <td><code>-4</code></td> <td>The sign is kept.</td> </tr>
+        <tr> <td><code>-7 1 shr</code></td> <td><code>-4</code></td> <td>Rounds down. <code>-7 2 /</code> gives <code>-3</code>.</td> </tr>
+        <tr> <td><code>-1 1 shr</code></td> <td><code>-1</code></td> <td>A negative int never reaches 0. It ends at -1.</td> </tr>
+        <tr> <td><code>5 64 shr</code></td> <td><code>0</code></td> <td>Every bit is shifted out of an int that is 0 or more.</td> </tr>
+        <tr> <td><code>-5 64 shr</code></td> <td><code>-1</code></td> <td>Every bit of a negative int becomes a copy of the sign bit.</td> </tr>
+        <tr> <td><code>-1 60 shr 15 and</code></td> <td><code>15</code></td> <td>The top 4 bits as a number from 0 to 15: <code>and</code> removes the copies of the sign bit.</td> </tr>
+        <tr> <td><code>1 -1 shl</code></td> <td><code>error</code></td> <td>The number of bits cannot be negative.</td> </tr>
+    </tbody>
+</table>
+
+
 <table class="function-table">
     <thead>
         <tr> <th>Name</th> <th>Description</th> <th>Signature</th> </tr>
@@ -304,6 +357,8 @@ Each cipher both hides the data and detects any change to it.
         <tr> <td><code id="func-and">and</code></td> <td>Bitwise and of two ints, or of each byte of two binaries of the same length. On bools it is logical and, and may take a quotation for its right side (see <a href="control-flow.html">Control Flow</a>).</td> <td><code>(<span class="sig-type sig-type-int">int</span> <span class="sig-type sig-type-int">int</span> -- <span class="sig-type sig-type-int">int</span>)</code>, <code>(<span class="sig-type sig-type-binary">binary</span> <span class="sig-type sig-type-binary">binary</span> -- <span class="sig-type sig-type-binary">binary</span>)</code>, <code>(<span class="sig-type sig-type-bool">bool</span> <span class="sig-type sig-type-bool">bool</span> -- <span class="sig-type sig-type-bool">bool</span>)</code></td> </tr>
         <tr> <td><code id="func-or">or</code></td> <td>Bitwise or of two ints, or of each byte of two binaries of the same length. On bools it is logical or, and may take a quotation for its right side.</td> <td><code>(<span class="sig-type sig-type-int">int</span> <span class="sig-type sig-type-int">int</span> -- <span class="sig-type sig-type-int">int</span>)</code>, <code>(<span class="sig-type sig-type-binary">binary</span> <span class="sig-type sig-type-binary">binary</span> -- <span class="sig-type sig-type-binary">binary</span>)</code>, <code>(<span class="sig-type sig-type-bool">bool</span> <span class="sig-type sig-type-bool">bool</span> -- <span class="sig-type sig-type-bool">bool</span>)</code></td> </tr>
         <tr> <td><code id="func-xor">xor</code></td> <td>Bitwise exclusive or of two ints, or of each byte of two binaries of the same length. On bools it is <code>true</code> when exactly one is <code>true</code>. Binaries of different lengths are an error.</td> <td><code>(<span class="sig-type sig-type-int">int</span> <span class="sig-type sig-type-int">int</span> -- <span class="sig-type sig-type-int">int</span>)</code>, <code>(<span class="sig-type sig-type-binary">binary</span> <span class="sig-type sig-type-binary">binary</span> -- <span class="sig-type sig-type-binary">binary</span>)</code>, <code>(<span class="sig-type sig-type-bool">bool</span> <span class="sig-type sig-type-bool">bool</span> -- <span class="sig-type sig-type-bool">bool</span>)</code></td> </tr>
+        <tr> <td><code id="func-shl">shl</code></td> <td>Shift the bits of an int left by a number of bits: <code>1 4 shl</code> gives <code>16</code>. Bits shifted past the top of the 64-bit int are dropped without an error, so the result can change sign or be <code>0</code>. A negative number of bits is an error. See <a href="#bit-shifts">Shifting bits</a>.</td> <td><code>(<span class="sig-type sig-type-int">int</span> <span class="sig-type sig-type-int">int</span> -- <span class="sig-type sig-type-int">int</span>)</code></td> </tr>
+        <tr> <td><code id="func-shr">shr</code></td> <td>Shift the bits of an int right by a number of bits: <code>1024 3 shr</code> gives <code>128</code>. The sign is kept, so <code>-8 1 shr</code> gives <code>-4</code>, and odd negative ints round down. A negative number of bits is an error. See <a href="#bit-shifts">Shifting bits</a>.</td> <td><code>(<span class="sig-type sig-type-int">int</span> <span class="sig-type sig-type-int">int</span> -- <span class="sig-type sig-type-int">int</span>)</code></td> </tr>
         <tr> <td><code id="func-toBinary">toBinary</code></td> <td>Make binary data from a list of byte values. Each int must be from 0 to 255.</td> <td><code>([<span class="sig-type sig-type-int">int</span>] -- <span class="sig-type sig-type-binary">binary</span>)</code></td> </tr>
         <tr> <td><code id="func-byteList">byteList</code></td> <td>List each byte of binary data as an int from 0 to 255.</td> <td><code>(<span class="sig-type sig-type-binary">binary</span> -- [<span class="sig-type sig-type-int">int</span>])</code></td> </tr>
         <tr> <td><code id="func-hexDecode">hexDecode</code></td> <td>Decode a hexadecimal string, two digits per byte, upper or lower case, into binary data. Any other character, or an odd number of digits, is an error. <code>str</code> on binary data gives the hexadecimal string.</td> <td><code>(<span class="sig-type sig-type-str">str</span> -- <span class="sig-type sig-type-binary">binary</span>)</code></td> </tr>

@@ -22,6 +22,8 @@ var BuiltInList = map[string]struct{}{
 	"hexDecode": {},
 	"toBinary": {},
 	"xor": {},
+	"shl": {},
+	"shr": {},
 	"append": {},
 	"appendFile": {},
 	"args": {},

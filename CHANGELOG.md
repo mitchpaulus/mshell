@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `msh agent-help`: print the language reference written for AI agents.
   It is built into the binary, so it matches the installed version and needs no network access.
 - Functions
+  - `shl` and `shr`: shift the bits of an integer left or right. `1 4 shl` gives `16`, and `1024 3 shr` gives `128`.
+    `shr` keeps the sign, so `-8 1 shr` gives `-4`.
   - `rightPad`: pad a string on the right to a minimum length, like `leftPad` does on the left.
     `"cat" "." 5 rightPad` gives `cat..`.
   - `toJsonFractured`: like `toJson`, but laid out over several lines for reading, in the style of the FracturedJson library.
