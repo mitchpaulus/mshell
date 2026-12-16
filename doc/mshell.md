@@ -1280,7 +1280,7 @@ A position can also be a literal value the element must equal:
 a quoted string, a number, `true`, `false`, a path, a rune, `none`, or `null`.
 
 ```mshell
-$args match
+args match
     ['cp' from to]     : $"copy {@from} to {@to}",
     ['rm' ...files]    : $"remove {@files len str} files",
     [...rest '--help'] : "help",
