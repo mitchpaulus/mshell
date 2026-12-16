@@ -12847,6 +12847,10 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					if r := state.evalBitwise(&t, stack, obj1, obj2); r != nil {
 						return *r
 					}
+				case "shl", "shr":
+					if r := state.evalShift(&t, stack); r != nil {
+						return *r
+					}
 				case "toBinary":
 					if r := state.evalToBinary(&t, stack); r != nil {
 						return *r

@@ -1,0 +1,1 @@
+1:6: Cannot shift by -2 bits in 'shr', the number of bits cannot be negative.

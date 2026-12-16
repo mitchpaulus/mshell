@@ -1539,6 +1539,11 @@ Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes s
 `str` on a binary gives its bytes as lowercase hexadecimal.
 
 - `and` / `or` / `xor`: Bitwise on two ints, or on each byte of two binaries of the same length (different lengths are an error). On bools, `and`/`or` are logical and `xor` is true when exactly one is true. `(int int -- int)` / `(binary binary -- binary)` / `(bool bool -- bool)`
+- `shl` / `shr`: Shift an int left or right by a number of bits, value first (`1 4 shl` is `16`, `1024 3 shr` is `128`). Ints are 64-bit signed. `(int int -- int)`
+  - `shl` fills with zeros and drops bits past the top with no error, unlike `pow` and `*`: `1 63 shl` is `-9223372036854775808`, `3 62 shl` is `-4611686018427387904`, `1 64 shl` is `0`. While the result fits it multiplies by 2 per bit, negatives too (`-3 2 shl` is `-12`).
+  - `shr` copies the sign bit into the top, so negatives stay negative and round down, not toward zero like `/`: `-8 1 shr` is `-4`, `-7 1 shr` is `-4` (`-7 2 /` is `-3`), `-1 1 shr` is `-1`. For zeros at the top, mask after: `-1 60 shr 15 and` is `15`.
+  - 0 bits leaves the int unchanged. 64 or more bits shifts everything out: `shl` gives `0`, `shr` gives `0`, or `-1` for a negative int.
+  - A negative number of bits is an error, as is a float or binary operand.
 - `toBinary`: Make binary from byte values, each 0 to 255. `([int] -- binary)`
 - `byteList`: Each byte as an int from 0 to 255. `(binary -- [int])`
 - `hexDecode`: Decode a hexadecimal string (two digits per byte, either case) into binary; any other character or an odd digit count is an error. `(str -- binary)`
