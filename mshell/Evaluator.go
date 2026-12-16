@@ -8332,25 +8332,35 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						if needed > maxAllocCount/len(padStr) {
 							return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot %s to a total length of %d.\n", t.Line, t.Column, t.Lexeme, totalLen.Value))
 						}
-						padRunes := []rune(padStr)
-						padLen := len(padRunes)
-
-						repeatCount := needed / padLen
-						remainder := needed % padLen
+						// Bytes of padding to write: whole copies of the pad string, then its first few runes.
+						padBytes := needed
+						if len(padStr) > 1 {
+							padRuneCount := utf8.RuneCountInString(padStr)
+							padBytes = needed / padRuneCount * len(padStr)
+							remainder := needed % padRuneCount
+							for i := range padStr {
+								if remainder == 0 {
+									padBytes += i
+									break
+								}
+								remainder--
+							}
+						}
 
 						var builder strings.Builder
-						builder.Grow(len(inputStr) + (repeatCount+1)*len(padStr))
+						builder.Grow(len(inputStr) + padBytes)
 
+						padStart := 0
 						if t.Lexeme == "rightPad" {
 							builder.WriteString(inputStr)
+							padStart = len(inputStr)
 						}
 
-						for range repeatCount {
-							builder.WriteString(padStr)
-						}
-
-						if remainder > 0 {
-							builder.WriteString(string(padRunes[:remainder]))
+						// Write the pad string once, then keep doubling the padding by copying
+						// what is already in the builder, so long pads take few large copies.
+						builder.WriteString(padStr[:min(len(padStr), padBytes)])
+						for written := builder.Len() - padStart; written < padBytes; written = builder.Len() - padStart {
+							builder.WriteString(builder.String()[padStart : padStart+min(written, padBytes-written)])
 						}
 
 						if t.Lexeme == "leftPad" {
