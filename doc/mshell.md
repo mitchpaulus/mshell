@@ -1472,7 +1472,7 @@ end wl # Output: 11
 - `floor`: Round a number down to the nearest integer. `(numeric -- int)`
 - `ceil`: Round a number up to the nearest integer. `(numeric -- int)`
 - `round`: Round to nearest integer. Rounds half-way away from zero. `(numeric -- int)`
-- `pow`: Raise a base to an exponent. `(float float -- float)`
+- `pow`: Raise a base to an exponent. Both must be the same type. With integers the result is exact, and it fails on a negative exponent or a result too large for an integer. `(int int -- int) | (float float -- float)`
 - `sqrt`: Square root. `(float -- float)`
 - `ln`: Natural logarithm. `(float -- float)`
 - `ln2`: Logarithm base 2. `(float -- float)`

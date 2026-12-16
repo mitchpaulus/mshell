@@ -10926,17 +10926,49 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(err.Error())
 					}
 
-					exponent, ok := obj1.(MShellFloat)
-					if !ok {
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: The exponent in 'pow' is expected to be a float, found a %s (%s)\n", t.Line, t.Column, obj1.TypeName(), obj1.DebugString()))
-					}
+					// obj1 is the exponent, obj2 is the base.
+					switch exponent := obj1.(type) {
+					case MShellInt:
+						base, ok := obj2.(MShellInt)
+						if !ok {
+							return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot raise a %s to an integer exponent. Use 'toFloat' / 'toInt' to convert explicitly — 'pow' does not coerce numeric types.\n", t.Line, t.Column, obj2.TypeName()))
+						}
 
-					base, ok := obj2.(MShellFloat)
-					if !ok {
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: The base in 'pow' is expected to be a float, found a %s (%s)\n", t.Line, t.Column, obj2.TypeName(), obj2.DebugString()))
-					}
+						if exponent.Value < 0 {
+							return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot raise the integer %d to the negative exponent %d, the result is not an integer. Use floats instead.\n", t.Line, t.Column, base.Value, exponent.Value))
+						}
 
-					stack.Push(MShellFloat{Value: math.Pow(base.Value, exponent.Value)})
+						result := 1
+						if base.Value == 0 || base.Value == 1 || base.Value == -1 {
+							// These never overflow, so do not loop over a possibly huge exponent.
+							if exponent.Value > 0 {
+								result = base.Value
+								if base.Value == -1 && exponent.Value%2 == 0 {
+									result = 1
+								}
+							}
+						} else {
+							// The base is at least 2 in size, so this stops within 64 multiplications.
+							for i := 0; i < exponent.Value; i++ {
+								next := result * base.Value
+								if next/base.Value != result {
+									return state.CheckedFailure(fmt.Sprintf("%d:%d: %d to the power %d does not fit in an integer. Use floats instead.\n", t.Line, t.Column, base.Value, exponent.Value))
+								}
+								result = next
+							}
+						}
+
+						stack.Push(MShellInt{Value: result})
+					case MShellFloat:
+						base, ok := obj2.(MShellFloat)
+						if !ok {
+							return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot raise a %s to a float exponent. Use 'toFloat' / 'toInt' to convert explicitly — 'pow' does not coerce numeric types.\n", t.Line, t.Column, obj2.TypeName()))
+						}
+
+						stack.Push(MShellFloat{Value: math.Pow(base.Value, exponent.Value)})
+					default:
+						return state.TypeMismatch(fmt.Sprintf("%d:%d: The exponent in 'pow' is expected to be an integer or a float, found a %s (%s)\n", t.Line, t.Column, obj1.TypeName(), obj1.DebugString()))
+					}
 				case "ln":
 					obj1, err := stack.Pop()
 					if err != nil {
