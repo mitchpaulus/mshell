@@ -12859,6 +12859,10 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					if r := state.evalByteList(&t, stack); r != nil {
 						return *r
 					}
+				case "crc32":
+					if r := state.evalCrc32(&t, stack); r != nil {
+						return *r
+					}
 				case "cryptoRandom":
 					if r := state.evalCryptoRandom(&t, stack); r != nil {
 						return *r

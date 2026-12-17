@@ -12,6 +12,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"math"
 	"sync"
@@ -21,7 +22,7 @@ import (
 )
 
 // Byte, encryption and compression builtins: the bitwise words on int and
-// binary, cryptoRandom, encrypt/decrypt with a Cipher, and
+// binary, crc32, cryptoRandom, encrypt/decrypt with a Cipher, and
 // compress/decompress with a Compression.
 
 // bitwiseInt applies and, or or xor to two ints.
@@ -276,6 +277,18 @@ func (state *EvalState) evalByteList(t *Token, stack *MShellStack) *EvalResult {
 		list.Items[i] = MShellInt{int(c)}
 	}
 	stack.Push(list)
+	return nil
+}
+
+// evalCrc32 runs crc32: the CRC-32 checksum of a binary as an int from 0
+// to 4294967295. It is the checksum PNG chunks, zip entries and gzip files
+// hold (the IEEE polynomial).
+func (state *EvalState) evalCrc32(t *Token, stack *MShellStack) *EvalResult {
+	b, r := state.popBinary(t, stack, "crc32", "value")
+	if r != nil {
+		return r
+	}
+	stack.Push(MShellInt{int(crc32.ChecksumIEEE(b))})
 	return nil
 }
 

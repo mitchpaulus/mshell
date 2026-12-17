@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `msh agent-help`: print the language reference written for AI agents.
   It is built into the binary, so it matches the installed version and needs no network access.
 - Functions
+  - `crc32`: the CRC-32 checksum of binary data as an int, the checksum PNG chunks, zip entries and gzip files hold.
+    `"123456789" utf8Bytes crc32 toHex` gives `cbf43926`.
   - `compress` and `decompress`: compress binary data and get it back, in the format a `Compression` names: `compressionZlib`, `compressionGzip` or `compressionDeflate`.
     `decompress` gives a `Result`, an `err` saying why for data that is cut short, corrupt, or in another format.
     Data that decompresses to more than `MSH_READ_LIMIT` bytes (default 104857600, `0` for no limit) is an `err` too.

@@ -16,6 +16,7 @@ var BuiltInList = map[string]struct{}{
 	"addDays": {},
 	"and": {},
 	"byteList": {},
+	"crc32": {},
 	"cryptoRandom": {},
 	"compress": {},
 	"decompress": {},
