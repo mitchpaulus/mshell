@@ -23,7 +23,8 @@ import (
 
 // builtinDeclSource declares Result (a value or an error, unwrapped by
 // '?'), the types of the prompt builtins, the
-// Cipher that encrypt and decrypt take (Crypto.go), the types of the
+// Cipher that encrypt and decrypt take and the Compression that compress
+// and decompress take (Crypto.go), the types of the
 // abbreviation builtins (Abbr.go), the types of the key binding
 // builtins (Bindings.go) and of the file manager's (FmBindings.go), and
 // the cells parseExcel gives (Excel.go). They are
@@ -69,6 +70,8 @@ enum CursorShape =
 end
 
 enum Cipher = cipherAesGcm | cipherChaCha20Poly1305 | cipherXChaCha20Poly1305 end
+
+enum Compression = compressionZlib | compressionGzip | compressionDeflate end
 
 enum ExcelError = excelError str end
 

@@ -12871,6 +12871,14 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					if r := state.evalDecrypt(&t, stack); r != nil {
 						return *r
 					}
+				case "compress":
+					if r := state.evalCompress(&t, stack); r != nil {
+						return *r
+					}
+				case "decompress":
+					if r := state.evalDecompress(&t, stack); r != nil {
+						return *r
+					}
 				case "abbrAdd":
 					if r := state.evalAbbrAdd(&t, stack); r != nil {
 						return *r
@@ -14227,7 +14235,8 @@ func (state *EvalState) evalNotEqualToken(t *Token, stack *MShellStack, context 
 
 
 // readLimitEnvVar names the environment variable that caps how many bytes a
-// bulk read into memory (the `stdin` builtin) will accept before failing.
+// bulk read into memory (the `stdin` builtin) will accept before failing,
+// and how many bytes `decompress` gives before it gives an err.
 const readLimitEnvVar = "MSH_READ_LIMIT"
 
 // defaultReadLimit is the cap used when MSH_READ_LIMIT is unset: 100 MiB.

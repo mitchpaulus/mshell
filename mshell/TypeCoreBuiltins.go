@@ -327,6 +327,10 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	// for a wrong key or changed data.
 	b.reg("encrypt", "(binary binary Cipher -- new Encrypted)")
 	b.reg("decrypt", "(Encrypted binary Cipher -- Maybe[binary])")
+	// Data, format. decompress gives err for data that is not one whole
+	// stream of the format.
+	b.reg("compress", "(binary Compression -- binary)")
+	b.reg("decompress", "(binary Compression -- Result[binary str])")
 	// A str or binary is hashed as its content; a path names a file.
 	b.reg("md5", "(str | path | binary -- str)")
 	// Always names a file.

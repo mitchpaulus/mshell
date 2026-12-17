@@ -98,6 +98,9 @@ func TestPromptTablesCoverBuiltinEnums(t *testing.T) {
 		"PromptItem": nil,
 		// Not a prompt enum; TestCipherNewCoversCipher checks it.
 		"Cipher": nil,
+		// Not a prompt enum; TestCompressionFormatsCoverCompression
+		// checks it.
+		"Compression": nil,
 		// Not a prompt enum; parseExcel makes its one member, which
 		// TestParseExcelBytes checks.
 		"ExcelError": nil,
@@ -228,6 +231,7 @@ func TestPromptBuiltinsDocumented(t *testing.T) {
 		"PromptItem":     userDocName,
 		"CursorShape":    userDocName,
 		"Cipher":         funcDocName,
+		"Compression":    funcDocName,
 		"ExcelError":     funcDocName,
 		"Result":         typeDocName,
 		"AbbrMatch":      userDocName,

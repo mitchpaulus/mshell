@@ -296,6 +296,33 @@ Each cipher both hides the data and detects any change to it.
     <span class="mshellLITERAL">none</span> <span class="mshellCOLON">:</span> <span class="mshellSTRING">&#34;wrong key, or the data was changed&#34;</span> <span class="mshellLITERAL">wle</span>
 <span class="mshellEND">end</span><span class="mshellEOF"></span></code></pre>
 
+<h2 id="compression">Compression</h2>
+
+<p>
+<code>compress</code> and <code>decompress</code> take a <code>Compression</code>, a built-in enum that names the format.
+All three formats hold the same compressed data and differ in what is put around it.
+</p>
+
+<ul>
+    <li><code>compressionZlib</code>: zlib (RFC 1950). A 2 byte header, the compressed data, and a checksum. PNG image data, git objects and PDF streams use it.</li>
+    <li><code>compressionGzip</code>: gzip (RFC 1952), the format of <code>.gz</code> files. A header, the compressed data, a checksum and the length.</li>
+    <li><code>compressionDeflate</code>: DEFLATE (RFC 1951). The compressed data alone, with no header and no checksum. Zip file entries use it.</li>
+</ul>
+
+<p>
+<code>decompress</code> gives a <a href="data-types.html#data-type-result"><code>Result</code></a>: <code>ok</code> with the data, or <code>err</code> with the reason.
+Data that is in another format, is cut short, is corrupt, has a checksum that does not match, or has other bytes after its end gives an <code>err</code>.
+gzip data written one after another, as <code>cat a.gz b.gz</code> gives, decompresses into one binary.
+The decompressed data is held in memory.
+Data that decompresses to more than <code>MSH_READ_LIMIT</code> bytes (default 104857600, <code>0</code> for no limit) gives an <code>err</code>, which keeps a small file made to decompress to a huge one from using all the memory.
+</p>
+
+<pre><code><span class="mshellPATH">`notes.txt`</span> <span class="mshellLITERAL">readFileBytes</span> <span class="mshellLITERAL">compressionGzip</span> <span class="mshellLITERAL">compress</span> <span class="mshellPATH">`notes.txt.gz`</span> <span class="mshellLITERAL">writeFile</span>
+<span class="mshellPATH">`notes.txt.gz`</span> <span class="mshellLITERAL">readFileBytes</span> <span class="mshellLITERAL">compressionGzip</span> <span class="mshellLITERAL">decompress</span> <span class="mshellMATCH">match</span>
+    <span class="mshellLITERAL">ok</span> <span class="mshellLITERAL">data</span> <span class="mshellCOLON">:</span> <span class="mshellVARRETRIEVE">@data</span> <span class="mshellLITERAL">utf8Str</span> <span class="mshellLITERAL">w</span><span class="mshellCOMMA">,</span>
+    <span class="mshellLITERAL">err</span> <span class="mshellLITERAL">why</span> <span class="mshellCOLON">:</span> <span class="mshellFORMATSTRINGSTART">$&#34;notes.txt.gz is not gzip data: {</span><span class="mshellVARRETRIEVE">@why</span><span class="mshellFORMATSTRINGEND">}&#34;</span> <span class="mshellLITERAL">wle</span>
+<span class="mshellEND">end</span><span class="mshellEOF"></span></code></pre>
+
 <h2 id="bit-shifts">Shifting bits</h2>
 
 <p>
@@ -365,6 +392,8 @@ A negative number of bits is an error: it does not shift the other way.
         <tr> <td><code id="func-cryptoRandom">cryptoRandom</code></td> <td>Generate that many random bytes from the operating system's secure random source (Go <a href="https://pkg.go.dev/crypto/rand" target="_blank" rel="noopener noreferrer"><code>crypto/rand</code></a>). Use it for keys, nonces and tokens.</td> <td><code>(<span class="sig-type sig-type-int">int</span> -- <span class="sig-type sig-type-binary">binary</span>)</code></td> </tr>
         <tr> <td><code id="func-encrypt">encrypt</code></td> <td>Encrypt data with a key and a <code>Cipher</code>, using a new random nonce. Gives an <code>Encrypted</code> dictionary with <code>nonce</code>, <code>ciphertext</code> and <code>tag</code>, all binary. The ciphertext is as long as the data, and the tag is 16 bytes. <code>toJson</code> writes each field as base64.</td> <td><code>(<span class="sig-type sig-type-binary">binary</span>:data <span class="sig-type sig-type-binary">binary</span>:key Cipher -- <span class="sig-type sig-type-dict">Encrypted</span>)</code></td> </tr>
         <tr> <td><code id="func-decrypt">decrypt</code></td> <td>Decrypt an <code>Encrypted</code> dictionary with the key and <code>Cipher</code> it was made with. Gives <code>none</code> when the key is wrong or any part was changed. A nonce or tag of the wrong length for the cipher is an error.</td> <td><code>(<span class="sig-type sig-type-dict">Encrypted</span> <span class="sig-type sig-type-binary">binary</span>:key Cipher -- <span class="sig-type sig-type-maybe">Maybe</span>[<span class="sig-type sig-type-binary">binary</span>])</code></td> </tr>
+        <tr> <td><code id="func-compress">compress</code></td> <td>Compress data into the format a <code>Compression</code> names: <code>compressionZlib</code>, <code>compressionGzip</code> or <code>compressionDeflate</code>. The gzip header holds no file name and no time. See <a href="#compression">Compression</a>.</td> <td><code>(<span class="sig-type sig-type-binary">binary</span> Compression -- <span class="sig-type sig-type-binary">binary</span>)</code></td> </tr>
+        <tr> <td><code id="func-decompress">decompress</code></td> <td>Decompress data in the format a <code>Compression</code> names. Gives an <code>err</code> with the reason when the data is not one whole stream of that format, such as data that is cut short or has a checksum that does not match. See <a href="#compression">Compression</a>.</td> <td><code>(<span class="sig-type sig-type-binary">binary</span> Compression -- <span class="sig-type sig-type-maybe">Result</span>[<span class="sig-type sig-type-binary">binary</span> <span class="sig-type sig-type-str">str</span>])</code></td> </tr>
     </tbody>
 </table>
 

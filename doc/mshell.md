@@ -779,7 +779,7 @@ A generic cannot be a union member.
 
 `type Name = T` is an alias, interchangeable with `T`; it may be recursive through a list, dict, field, quotation or enum (`type Person = {name: str, friends: [Person]}`).
 Built-in aliases: `Json` (`null | bool | int | float | str | [Json] | {Json}`, what `parseJson` gives), `Toml` (`bool | int | float | str | datetime | [Toml] | {Toml}`, the values in the dict `parseToml` gives), `HtmlNode`, and the dicts builtins take or give: `HttpRequest`, `HttpResponse`, `Cookie`, `PackEntry`, `TarDest`, `ExtractOptions`, `ExtractEntryOptions`, `ZipEntryInfo`, `TarEntryInfo`, `NumFmtOptions`, `Link`, `EnvEvent`, `CompletionResult`, `PromptInfo`, `Abbr`, `AbbrInfo`, `Key` (`rune | NamedKey | ModifiedKey`), `EditState`, `Binding`, `FmLine`, `FmState`, `FmProgram` (`[FmOp | EditOp]`), `FmBinding`, `Encrypted` (`{nonce: binary, ciphertext: binary, tag: binary}`); `ExcelCell` (`str | float | bool | ExcelError`, a cell `parseExcel` gives); and `UrlEncodable` (`str | path | int | [str | path | int]`), the values `urlEncode` takes in a dict.
-The interactive prompt's enums are built in: `PromptItem`, `Base16Color`, `BaseBrightness`, `TextAttribute`, `CursorShape`; so is `Cipher` (`cipherAesGcm | cipherChaCha20Poly1305 | cipherXChaCha20Poly1305`), which `encrypt` and `decrypt` take.
+The interactive prompt's enums are built in: `PromptItem`, `Base16Color`, `BaseBrightness`, `TextAttribute`, `CursorShape`; so is `Cipher` (`cipherAesGcm | cipherChaCha20Poly1305 | cipherXChaCha20Poly1305`), which `encrypt` and `decrypt` take, and `Compression` (`compressionZlib | compressionGzip | compressionDeflate`), which `compress` and `decompress` take.
 The abbreviation enums are built in too: `AbbrMatch`, `AbbrPosition`, `AbbrExpansion`.
 So are the key binding enums: `NamedKey` (`keyEnter`, `keyF1`, ...), `ModifiedKey` (`keyCtrl`, `keyAlt`, `keyShift`, `keySuper`), `EditMode`, `EditOp` (`editAccept`, `editRun`, ...), `BindingAction`.
 So are the file manager's binding enums: `FmMode`, `FmPrompt`, `FmDistance`, `FmOp` (`fmDown`, `fmCd`, ...), `FmAction`.
@@ -1550,6 +1550,8 @@ Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes s
 - `cryptoRandom`: Secure random bytes from the operating system, for keys and nonces. `(int -- binary)`
 - `encrypt`: Encrypt data with a key and a `Cipher`, using a new random nonce. `(binary:data binary:key Cipher -- Encrypted)`
 - `decrypt`: Decrypt with the key and `Cipher` used to encrypt; `none` when the key is wrong or any part was changed. A nonce or tag of the wrong length is an error. `(Encrypted binary:key Cipher -- Maybe[binary])`
+- `compress`: Compress data into the format a `Compression` names. `(binary Compression -- binary)`
+- `decompress`: Decompress data in the format a `Compression` names; `err` with the reason when the data is in another format, cut short, corrupt, fails its checksum, has other bytes after its end, or decompresses to more than `MSH_READ_LIMIT` bytes (default 104857600, `0` for no limit). `(binary Compression -- Result[binary str])`
 
 `Encrypted` is `{nonce: binary, ciphertext: binary, tag: binary}`; the ciphertext is as long as the data and the tag is 16 bytes.
 `Cipher` members and their key and nonce sizes in bytes:
@@ -1563,6 +1565,17 @@ Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes s
 "attack at dawn" utf8Bytes @key cipherAesGcm encrypt e!
 @e toJson wl   # each field as base64
 @e @key cipherAesGcm decrypt ? utf8Str wl
+```
+
+`Compression` members:
+
+- `compressionZlib`: zlib, RFC 1950 (PNG image data, git objects, PDF streams).
+- `compressionGzip`: gzip, RFC 1952 (`.gz` files). The header `compress` writes holds no file name and no time. `decompress` joins gzip data written one after another into one binary.
+- `compressionDeflate`: DEFLATE alone, RFC 1951, with no header and no checksum (zip file entries).
+
+```mshell
+`notes.txt` readFileBytes compressionGzip compress `notes.txt.gz` writeFile
+`notes.txt.gz` readFileBytes compressionGzip decompress ? utf8Str w
 ```
 
 ## List Functions
