@@ -1,0 +1,71 @@
+# Example for ai/d3.typ. The data is made up.
+#
+#     MSHINIT=ai/d3-prototype.msh msh ai/d3-example.msh > ai/d3-example.svg
+
+[
+    {t: 2026-01-01, load: 310.0}
+    {t: 2026-02-01, load: 335.0}
+    {t: 2026-03-01, load: 420.0}
+    {t: 2026-04-01, load: 560.0}
+    {t: 2026-05-01, load: 790.0}
+    {t: 2026-06-01, load: 1040.0}
+    {t: 2026-07-01, load: 1180.0}
+    {t: 2026-08-01, load: 1150.0}
+    {t: 2026-09-01, load: 930.0}
+    {t: 2026-10-01, load: 640.0}
+    {t: 2026-11-01, load: 410.0}
+    {t: 2026-12-01, load: 330.0}
+] monthly!
+
+[
+    {name: "Tower", eui: 71.5}
+    {name: "Lab", eui: 182.0}
+    {name: "Garage", eui: 12.4}
+    {name: "Annex", eui: 96.3}
+] buildings!
+
+# The figure is 6.5 by 2.6 inches. Two plot boxes sit side by side inside it.
+6.5 inch figW! 2.6 inch figH!
+0 0 @figW @figH box {top: 22, right: 8, bottom: 22, left: 34} inset 2 40 splitCols panels!
+@panels :0: left! @panels :1: right!
+
+# Left: a line over time, with the area under it.
+2026-01-01 2026-12-01 @left xSpan timeScale sx!
+@monthly (:load?) extentBy 0 include 5 nice @left ySpan linear sy!
+
+@monthly (:t? @sx at) (:load? @sy at) points top!
+@monthly (:t? @sx at) (drop 0.0 @sy at) points base!
+
+[
+    @sy @left 5 gridY "#dddddd" stroke 0.5 strokeWidth
+    @top @base (curveMonotoneX) area path "#4e79a7" fill 0.15 opacity
+    @top curveMonotoneX path noFill "#4e79a7" stroke 1.25 strokeWidth
+    @top (p! @p :x? @p :y? 1.6 circle) map group "white" fill "#4e79a7" stroke
+    @sx @left {ticks: 12} axisBottom
+    @sy @left {ticks: 5, label: (0 toFixed)} axisLeft
+    @left :x? @left :y? 8.0 - "Peak cooling load (tons)" text southWest anchor
+] group linePanel!
+
+# Right: one bar per building.
+@buildings (:name?) map @right xSpan 0.3 band bx!
+0 200 span @right ySpan linear by!
+@bx bandWidth bw!
+
+[
+    @by @right 4 gridY "#dddddd" stroke 0.5 strokeWidth
+    @buildings (d!
+        @d :name? @bx at @bw 2.0 / - left0!
+        @d :eui? @by at top0!
+        [
+            @left0 @top0 @bw 0.0 @by at @top0 - rect "#f28e2b" fill
+            @left0 @bw 2.0 / + @top0 3.0 - @d :eui? 0 toFixed text south anchor
+        ] group
+    ) map group
+    @bx @right {} axisBottom
+    @by @right {ticks: 4} axisLeft
+    @right :x? @right :y? 8.0 - "Energy use intensity (kBtu/ft²)" text southWest anchor
+] group barPanel!
+
+@figW @figH [@linePanel @barPanel] svg
+    "Arial, Helvetica, sans-serif" fontFamily 7 fontSize
+    render w

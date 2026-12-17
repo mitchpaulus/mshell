@@ -1,0 +1,479 @@
+# Prototype for the design in ai/d3.typ: a d3-style SVG library as plain mshell definitions.
+# It exists to show the design type checks and runs. It is not the final library.
+#
+# mshell has no way to load a second file yet, so run an example with this file as the init file:
+#
+#     MSHINIT=ai/d3-prototype.msh msh ai/d3-example.msh > ai/d3-example.svg
+
+# Types {{{
+type Num = int | float
+type AttrVal = str | int | float
+type Pt = {x: float, y: float}
+type Span = {from: float, to: float}
+type Box = {x: float, y: float, w: float, h: float}
+
+enum Node = el str {AttrVal} [Node] | txt str | rawSvg str end
+enum Seg = moveTo Num Num | lineTo Num Num | cubicTo Num Num Num Num Num Num | closePath end
+enum Compass = north | south | east | west | northEast | northWest | southEast | southWest | center end
+
+# A scale places a datum of type a on one axis.
+#   at:    the position of a datum
+#   ticks: about that many well placed datums
+#   label: the text for a datum, given the number of ticks asked for
+#   band:  the width one datum takes up; 0 for a continuous scale
+enum Scale[a] = scaleOf {at: (a -- float), ticks: (int -- [a]), label: (a int -- str), band: float} end
+# }}}
+
+# Nodes and attributes {{{
+def elem (str -- new Node) {} as {AttrVal} [] as [Node] el end
+
+# Set one attribute. The node given is not changed; the result is another node.
+def attr (Node str AttrVal -- Node)
+    n!, k!, v!
+    @n match
+        el tag attrs kids : @tag @attrs deepCopy @k @v set @kids el,
+        _ : @n,
+    end
+end
+
+def attrOf (Node str -- Maybe[AttrVal])
+    k!
+    match
+        el _ attrs _ : @attrs @k get,
+        _ : none,
+    end
+end
+
+# Set several attributes from a dictionary, such as a style kept in a variable.
+def attrs (Node {AttrVal} -- Node)
+    n!, more!
+    @n match
+        el tag old kids :
+            @old deepCopy acc!
+            @more keyValues (kv! @acc @kv :k? @kv :v? setd) each
+            @tag @acc @kids el,
+        _ : @n,
+    end
+end
+
+def group ([Node] -- Node) kids! "g" {} as {AttrVal} @kids el end
+
+def fill (Node str -- Node) "fill" swap attr end
+def stroke (Node str -- Node) "stroke" swap attr end
+def strokeWidth (Node Num -- Node) "stroke-width" swap attr end
+def opacity (Node Num -- Node) "opacity" swap attr end
+def fontSize (Node Num -- Node) "font-size" swap attr end
+def fontFamily (Node str -- Node) "font-family" swap attr end
+def class (Node str -- Node) "class" swap attr end
+def noFill (Node -- Node) "none" fill end
+def dash (Node [Num] -- Node) (toFloat str) map " " join "stroke-dasharray" swap attr end
+# }}}
+
+# Rendering {{{
+def xmlEscape (str -- str)
+    "&" "&amp;" findReplace "<" "&lt;" findReplace ">" "&gt;" findReplace "\"" "&quot;" findReplace
+end
+
+# At most two decimals, with no trailing zeros.
+def numStr (Num -- str) toFloat 100.0 * round toFloat 100.0 / str end
+
+def attrStr (AttrVal -- str)
+    match
+        str s : @s xmlEscape,
+        int i : @i str,
+        float f : @f numStr,
+    end
+end
+
+def isElem (Node -- bool)
+    match
+        el _ _ _ : true,
+        _ : false,
+    end
+end
+
+def renderLines (Node str -- new [str])
+    n!, ind!
+    @n match
+        txt s : [@ind @s xmlEscape +],
+        rawSvg s : [@ind @s +],
+        el tag attrs kids :
+            @attrs keyValues (kv! $" {@kv :k?}=\"{@kv :v? attrStr}\"") map "" join a!
+            @kids len 0 = if
+                [$"{@ind}<{@tag}{@a}/>"]
+            else* @kids (isElem) all *if
+                [$"{@ind}<{@tag}{@a}>"]
+                @kids (@ind "  " + renderLines) map concat +
+                [$"{@ind}</{@tag}>"] +
+            else
+                @kids ("" renderLines "" join) map "" join inner!
+                [$"{@ind}<{@tag}{@a}>{@inner}</{@tag}>"]
+            end,
+    end
+end
+
+def render (Node -- str) "" renderLines unlines end
+
+# Width and height are in points (1/72 inch), and so is every coordinate inside.
+def svg (Num Num [Node] -- Node)
+    w!, h!, kids!
+    "svg"
+    {
+        xmlns: "http://www.w3.org/2000/svg",
+        width: $"{@w numStr}pt",
+        height: $"{@h numStr}pt",
+        viewBox: $"0 0 {@w numStr} {@h numStr}"
+    } as {AttrVal}
+    @kids el
+end
+
+def inch (Num -- float) toFloat 72.0 * end
+# }}}
+
+# Shapes {{{
+def line (Num Num Num Num -- new Node)
+    x1!, y1!, x2!, y2!
+    "line" {x1: @x1, y1: @y1, x2: @x2, y2: @y2} as {AttrVal} [] as [Node] el
+end
+
+def rect (Num Num Num Num -- new Node)
+    px!, py!, w!, h!
+    "rect" {x: @px, y: @py, width: @w, height: @h} as {AttrVal} [] as [Node] el
+end
+
+def circle (Num Num Num -- new Node)
+    cx!, cy!, r!
+    "circle" {cx: @cx, cy: @cy, r: @r} as {AttrVal} [] as [Node] el
+end
+
+def text (Num Num str -- new Node)
+    px!, py!, s!
+    "text" {x: @px, y: @py} as {AttrVal} [@s txt] el
+end
+
+# Which point of the text sits on the text's x and y.
+def anchor (Node Compass -- Node)
+    c!
+    @c match
+        north : "middle" "0.71em",
+        south : "middle" "0",
+        east : "end" "0.32em",
+        west : "start" "0.32em",
+        northEast : "end" "0.71em",
+        northWest : "start" "0.71em",
+        southEast : "end" "0",
+        southWest : "start" "0",
+        center : "middle" "0.32em",
+    end
+    dy!
+    "text-anchor" swap attr "dy" @dy attr
+end
+
+# Each transform word acts on the picture so far, so it goes in front of the ones already there.
+def addTransform (Node str -- Node)
+    n!, t!
+    @n "transform" attrOf match
+        just old : $"{@t} {@old attrStr}",
+        none : @t,
+    end
+    new!
+    @n "transform" @new attr
+end
+
+def translate (Node Num Num -- Node)
+    dx!, dy!
+    $"translate({@dx numStr},{@dy numStr})" addTransform
+end
+
+def rotate (Node Num -- Node)
+    deg!
+    $"rotate({@deg numStr})" addTransform
+end
+# }}}
+
+# Paths and curves {{{
+def segStr (Seg -- str)
+    match
+        moveTo a b : $"M{@a numStr},{@b numStr}",
+        lineTo a b : $"L{@a numStr},{@b numStr}",
+        cubicTo a b c d p q : $"C{@a numStr},{@b numStr} {@c numStr},{@d numStr} {@p numStr},{@q numStr}",
+        closePath : "Z",
+    end
+end
+
+def path ([Seg] -- new Node)
+    (segStr) map "" join d!
+    "path" {d: @d} as {AttrVal} [] as [Node] el
+end
+
+def pt (Num Num -- new Pt) a!, b! {x: @a toFloat, y: @b toFloat} end
+
+# One point per datum: the first quotation gives x, the second gives y.
+def points ([a] (a -- float) (a -- float) -- [Pt])
+    data!, fx!, fy!
+    @data (d! @d @fx x @d @fy x pt) map
+end
+
+# A curve is any word that turns points into path segments.
+def curveLinear ([Pt] -- new [Seg])
+    enumerate (it!
+        @it :item? p!
+        @it :index? 0 = if @p :x? @p :y? moveTo else @p :x? @p :y? lineTo end
+    ) map
+end
+
+def curveStepAfter ([Pt] -- [Seg])
+    pts!
+    @pts len seq (i!
+        @pts @i nth p!
+        @i 0 = if
+            [@p :x? @p :y? moveTo]
+        else
+            [@p :x? @pts @i 1 - nth :y? lineTo @p :x? @p :y? lineTo]
+        end
+    ) map concat
+end
+
+def sign (float -- float)
+    v!
+    @v 0.0 < if -1.0 else* @v 0.0 > *if 1.0 else 0.0 end
+end
+
+# Cubic curve through every point that never overshoots in y. Needs increasing x. As d3's curveMonotoneX.
+def curveMonotoneX ([Pt] -- new [Seg])
+    pts!
+    @pts len n!
+    @n 3 < if @pts curveLinear return end
+    @n 1 - seq (i! @pts @i 1 + nth :x? @pts @i nth :x? -) map h!
+    @n 1 - seq (i! @pts @i 1 + nth :y? @pts @i nth :y? - @h @i nth /) map s!
+    @n seq (i!
+        @i 0 = @i @n 1 - = or if
+            0.0
+        else
+            @s @i 1 - nth s0! @s @i nth s1! @h @i 1 - nth h0! @h @i nth h1!
+            @s0 @h1 * @s1 @h0 * + @h0 @h1 + / mid!
+            @s0 sign @s1 sign + [@s0 abs @s1 abs @mid abs 0.5 *] min *
+        end
+    ) map m!
+    @m 3.0 @s :0: * @m :1: - 2.0 / 0 setAt drop
+    @m 3.0 @s @n 2 - nth * @m @n 2 - nth - 2.0 / @n 1 - setAt drop
+    [@pts :0: :x? @pts :0: :y? moveTo]
+    @n 1 - seq (i!
+        @pts @i nth p0! @pts @i 1 + nth p1! @h @i nth 3.0 / dx!
+        @p0 :x? @dx +  @p0 :y? @dx @m @i nth * +
+        @p1 :x? @dx -  @p1 :y? @dx @m @i 1 + nth * -
+        @p1 :x? @p1 :y? cubicTo
+    ) map +
+end
+
+# The closed outline between two rows of points, each drawn with the same curve.
+def area ([Pt] [Pt] ([Pt] -- [Seg]) -- new [Seg])
+    top!, bottom!, curve!
+    @top @curve x
+    @bottom reverse @curve x (
+        match
+            moveTo a b : @a @b lineTo,
+            Seg sg : @sg,
+        end
+    ) map +
+    [closePath] +
+end
+# }}}
+
+# Spans and boxes {{{
+def span (Num Num -- new Span) a!, b! {from: @a toFloat, to: @b toFloat} end
+
+def box (Num Num Num Num -- new Box)
+    px!, py!, w!, h!
+    {x: @px toFloat, y: @py toFloat, w: @w toFloat, h: @h toFloat}
+end
+
+def inset (Box {top?: Num, right?: Num, bottom?: Num, left?: Num} -- new Box)
+    b!, m!
+    @m :top 0 maybe toFloat t!
+    @m :right 0 maybe toFloat r!
+    @m :bottom 0 maybe toFloat bt!
+    @m :left 0 maybe toFloat l!
+    {x: @b :x? @l +, y: @b :y? @t +, w: @b :w? @l - @r -, h: @b :h? @t - @bt -}
+end
+
+def xSpan (Box -- new Span) b! @b :x? @b :x? @b :w? + span end
+# From the bottom edge to the top edge, so larger data is drawn higher.
+def ySpan (Box -- new Span) b! @b :y? @b :h? + @b :y? span end
+
+# That many boxes side by side, with a gap between them.
+def splitCols (Box int Num -- [Box])
+    b!, n!, gap!
+    @b :w? @gap toFloat @n 1 - toFloat * - @n toFloat / w!
+    @n seq (i! @b :x? @w @gap toFloat + @i toFloat * + @b :y? @w @b :h? box) map
+end
+
+def extent ([float] -- new Span) v! @v min @v max span end
+
+def extentBy ([a] (a -- float) -- new Span) map extent end
+
+def include (Span Num -- new Span)
+    sp!, v!
+    [@sp :from? @v toFloat] min [@sp :to? @v toFloat] max span
+end
+# }}}
+
+# Scales {{{
+# A step of 1, 2 or 5 times a power of ten that gives about n steps across the span.
+def tickStep (Span int -- float)
+    sp!, n!
+    @sp :to? @sp :from? - abs @n toFloat / raw!
+    @raw ln10 floor toFloat pw!
+    @raw 10.0 @pw pow / err!
+    @err 7.07 >= if 10.0 else* @err 3.16 >= *if 5.0 else* @err 1.41 >= *if 2.0 else 1.0 end
+    10.0 @pw pow *
+end
+
+def ticks (Span int -- new [float])
+    sp!, n!
+    @sp @n tickStep step!
+    [@sp :from? @sp :to?] min @step / 0.000001 - ceil i0!
+    [@sp :from? @sp :to?] max @step / 0.000001 + floor i1!
+    @i1 @i0 - 1 + seq (@i0 + toFloat @step *) map
+end
+
+# Widen the span to whole steps.
+def nice (Span int -- new Span)
+    sp!, n!
+    @sp @n tickStep step!
+    @sp :from? @step / 0.000001 + floor toFloat @step *
+    @sp :to? @step / 0.000001 - ceil toFloat @step *
+    span
+end
+
+def linear (Span Span -- new Scale[float])
+    d!, r!
+    @d :from? d0! @r :from? r0!
+    @r :to? @r0 - @d :to? @d0 - / m!
+    {
+        at: (@d0 - @m * @r0 +),
+        ticks: (n! @d @n ticks),
+        label: (n! v! @d @n tickStep ln10 floor -1 * 0 max2 dec! @v @dec toFixed),
+        band: 0.0
+    } scaleOf
+end
+
+# Names in order across the range. The padding is the share of each step left empty.
+def band ([str] Span Num -- new Scale[str])
+    names!, r!, padding!
+    @r :to? @r :from? - @names len toFloat / step!
+    @r :from? r0!
+    {
+        at: (name! @names (@name =) linearSearchIndex ? toFloat 0.5 + @step * @r0 +),
+        ticks: (drop @names),
+        label: (drop) as (str int -- str),
+        band: @step 1.0 @padding toFloat - *
+    } scaleOf
+end
+
+def monthStart (int -- datetime)
+    k!
+    @k 12 / y! @k 12 mod 1 + m!
+    $"{@y}-{@m str "0" 2 leftPad}-01" toDt ?
+end
+
+# Ticks at the start of months. The prototype has no other time tick.
+def timeScale (datetime datetime Span -- new Scale[datetime])
+    t0!, t1!, r!
+    @r :from? r0!
+    @r :to? @r0 - @t1 @t0 - / m!
+    @t0 year 12 * @t0 month 1 - + k0!
+    @t1 year 12 * @t1 month 1 - + k1!
+    {
+        at: (@t0 - @m * @r0 +),
+        ticks: (n!
+            @k1 @k0 - toFloat @n toFloat / ceil 1 max2 by!
+            @k1 @k0 - 1 + seq (@k0 +) map (@by mod 0 =) filter (monthStart) map (@t0 - 0.0 >=) filter
+        ),
+        label: (drop "Jan" dateFmt),
+        band: 0.0
+    } scaleOf
+end
+
+def at (a Scale[a] -- float)
+    match
+        scaleOf s : @s :at? x,
+    end
+end
+
+def ticksOf (Scale[a] int -- [a])
+    n!
+    match
+        scaleOf s : @n @s :ticks? x,
+    end
+end
+
+def labelOf (a Scale[a] int -- str)
+    n!
+    match
+        scaleOf s : @n @s :label? x,
+    end
+end
+
+def bandWidth (Scale[a] -- float)
+    match
+        scaleOf s : @s :band?,
+    end
+end
+# }}}
+
+# Axes {{{
+# SVG draws no stroke unless told to, and text would inherit a stroke set on the axis group,
+# so the stroke is set on each line.
+def axisStroke (Node -- Node) "black" stroke 0.5 strokeWidth end
+
+def axisBottom (Scale[a] Box {ticks?: int, label?: (a -- str), tickSize?: Num} -- Node)
+    s!, b!, o!
+    @o :ticks 6 maybe n!
+    @o :tickSize 3 maybe toFloat size!
+    @o :label match
+        just q : @q,
+        none : (@s @n labelOf),
+    end
+    f!
+    @b :y? @b :h? + y0!
+    [
+        @b :x? @y0 @b :x? @b :w? + @y0 line axisStroke "domain" class
+        @s @n ticksOf (t!
+            @t @s at px!
+            [
+                @px @y0 @px @y0 @size + line axisStroke
+                @px @y0 @size + 2.0 + @t @f x text north anchor
+            ] group "tick" class
+        ) map group
+    ] group "axis" class
+end
+
+def axisLeft (Scale[a] Box {ticks?: int, label?: (a -- str), tickSize?: Num} -- Node)
+    s!, b!, o!
+    @o :ticks 6 maybe n!
+    @o :tickSize 3 maybe toFloat size!
+    @o :label match
+        just q : @q,
+        none : (@s @n labelOf),
+    end
+    f!
+    @b :x? x0!
+    [
+        @x0 @b :y? @x0 @b :y? @b :h? + line axisStroke "domain" class
+        @s @n ticksOf (t!
+            @t @s at py!
+            [
+                @x0 @size - @py @x0 @py line axisStroke
+                @x0 @size - 2.0 - @py @t @f x text east anchor
+            ] group "tick" class
+        ) map group
+    ] group "axis" class
+end
+
+# One horizontal line across the box per tick.
+def gridY (Scale[a] Box int -- Node)
+    s!, b!, n!
+    @s @n ticksOf (t! @t @s at py! @b :x? @py @b :x? @b :w? + @py line) map group "grid" class
+end
+# }}}
