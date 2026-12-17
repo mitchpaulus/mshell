@@ -1,0 +1,15 @@
+"abcd" utf8Bytes 0 take len wl
+"abcd" utf8Bytes 2 take utf8Str wl
+"abcd" utf8Bytes 4 take utf8Str wl
+"abcd" utf8Bytes 9 take utf8Str wl
+"abcd" utf8Bytes 0 skip utf8Str wl
+"abcd" utf8Bytes 3 skip utf8Str wl
+"abcd" utf8Bytes 4 skip len wl
+"abcd" utf8Bytes 9 skip len wl
+[] toBinary 2 take len wl
+[] toBinary 2 skip len wl
+# A binary is a value: joining onto a taken part leaves the original as it was.
+"ab" utf8Bytes "cd" utf8Bytes + whole!
+@whole 2 take "XY" utf8Bytes + utf8Str wl
+@whole utf8Str wl
+[0 1 127 255] toBinary 1 skip 2 take str wl
