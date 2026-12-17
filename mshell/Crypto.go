@@ -2,18 +2,25 @@ package main
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/subtle"
+	"errors"
 	"fmt"
+	"io"
+	"sync"
 	"sync/atomic"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
-// Byte and encryption builtins: the bitwise words on int and binary,
-// cryptoRandom, and encrypt/decrypt with a Cipher.
+// Byte, encryption and compression builtins: the bitwise words on int and
+// binary, cryptoRandom, encrypt/decrypt with a Cipher, and
+// compress/decompress with a Compression.
 
 // bitwiseInt applies and, or or xor to two ints.
 func bitwiseInt(op string, a, b int) int {
@@ -162,15 +169,16 @@ func (state *EvalState) popBinary(t *Token, stack *MShellStack, word string, wha
 	return b.Data, nil
 }
 
-// popCipher pops a Cipher member's name for word.
-func (state *EvalState) popCipher(t *Token, stack *MShellStack, word string) (string, *EvalResult) {
+// popEnumMember pops a value of the built-in enum named enumName for
+// word, and gives its member's name.
+func (state *EvalState) popEnumMember(t *Token, stack *MShellStack, word string, enumName string) (string, *EvalResult) {
 	obj, err := stack.Pop()
 	if err != nil {
-		return "", state.mismatchPtr(fmt.Sprintf("%d:%d: '%s' needs a Cipher, but the stack is empty.\n", t.Line, t.Column, word))
+		return "", state.mismatchPtr(fmt.Sprintf("%d:%d: '%s' needs a %s, but the stack is empty.\n", t.Line, t.Column, word, enumName))
 	}
 	e, ok := obj.(*MShellEnum)
-	if !ok || e.EnumName != "Cipher" {
-		return "", state.mismatchPtr(fmt.Sprintf("%d:%d: '%s' expected a Cipher on top of the stack, found a %s (%s).\n", t.Line, t.Column, word, obj.TypeName(), obj.DebugString()))
+	if !ok || e.EnumName != enumName {
+		return "", state.mismatchPtr(fmt.Sprintf("%d:%d: '%s' expected a %s on top of the stack, found a %s (%s).\n", t.Line, t.Column, word, enumName, obj.TypeName(), obj.DebugString()))
 	}
 	return e.Member, nil
 }
@@ -292,7 +300,7 @@ func (state *EvalState) evalCryptoRandom(t *Token, stack *MShellStack) *EvalResu
 
 // evalEncrypt runs encrypt: (binary:data binary:key Cipher -- Encrypted).
 func (state *EvalState) evalEncrypt(t *Token, stack *MShellStack) *EvalResult {
-	member, r := state.popCipher(t, stack, "encrypt")
+	member, r := state.popEnumMember(t, stack, "encrypt", "Cipher")
 	if r != nil {
 		return r
 	}
@@ -323,7 +331,7 @@ func (state *EvalState) evalEncrypt(t *Token, stack *MShellStack) *EvalResult {
 // evalDecrypt runs decrypt:
 // (Encrypted binary:key Cipher -- Maybe[binary]).
 func (state *EvalState) evalDecrypt(t *Token, stack *MShellStack) *EvalResult {
-	member, r := state.popCipher(t, stack, "decrypt")
+	member, r := state.popEnumMember(t, stack, "decrypt", "Cipher")
 	if r != nil {
 		return r
 	}
@@ -359,6 +367,191 @@ func (state *EvalState) evalDecrypt(t *Token, stack *MShellStack) *EvalResult {
 		stack.Push(&Maybe{obj: newBinary(plaintext)})
 	} else {
 		stack.Push(&Maybe{obj: nil})
+	}
+	return nil
+}
+
+// compressionWriter is the part of the flate, zlib and gzip writers that
+// compress uses.
+type compressionWriter interface {
+	io.WriteCloser
+	Reset(w io.Writer)
+}
+
+// compressionFormat is how compress and decompress handle one member of
+// the built-in Compression enum.
+type compressionFormat struct {
+	// name is what an error message calls the format.
+	name string
+	// writers holds writers that finished a compress, for the next one to
+	// use. A new writer allocates over a megabyte before it compresses
+	// anything, which a loop over many small binaries would pay each time.
+	writers sync.Pool
+	// readers holds readers that finished a decompress, for the next one
+	// to use. A new reader allocates about 40 KiB.
+	readers sync.Pool
+	// open reads the format's header from r and gives a reader for the
+	// data of one stream: old set to read r, or a new reader when old is
+	// nil. When it fails it still gives old. The reader takes bytes from
+	// r one at a time, so when the stream ends r is at the first byte
+	// after it.
+	open func(old io.ReadCloser, r *bytes.Reader) (io.ReadCloser, error)
+	// concatenated is true when streams written one after another
+	// decompress as one, which only gzip defines.
+	concatenated bool
+}
+
+// compressionFormats has the format of each member of the built-in
+// Compression enum. TestCompressionFormatsCoverCompression keeps it in
+// step with builtinDeclSource.
+var compressionFormats = map[string]*compressionFormat{
+	"compressionZlib": {
+		name:    "zlib",
+		writers: sync.Pool{New: func() any { return zlib.NewWriter(nil) }},
+		open: func(old io.ReadCloser, r *bytes.Reader) (io.ReadCloser, error) {
+			if old == nil {
+				return zlib.NewReader(r)
+			}
+			return old, old.(zlib.Resetter).Reset(r, nil)
+		},
+	},
+	"compressionGzip": {
+		name:    "gzip",
+		writers: sync.Pool{New: func() any { return gzip.NewWriter(nil) }},
+		open: func(old io.ReadCloser, r *bytes.Reader) (io.ReadCloser, error) {
+			gz, _ := old.(*gzip.Reader)
+			if gz == nil {
+				gz = new(gzip.Reader)
+			}
+			err := gz.Reset(r)
+			// Stop at the end of this stream; decompress starts the
+			// next one, so it can tell another stream from other bytes.
+			gz.Multistream(false)
+			return gz, err
+		},
+		concatenated: true,
+	},
+	"compressionDeflate": {
+		name: "deflate",
+		writers: sync.Pool{New: func() any {
+			// The only error is for a level that does not exist.
+			w, _ := flate.NewWriter(nil, flate.DefaultCompression)
+			return w
+		}},
+		open: func(old io.ReadCloser, r *bytes.Reader) (io.ReadCloser, error) {
+			if old == nil {
+				return flate.NewReader(r), nil
+			}
+			return old, old.(flate.Resetter).Reset(r, nil)
+		},
+	},
+}
+
+// compress gives data in the format, at the default compression level.
+func (f *compressionFormat) compress(data []byte) []byte {
+	var out bytes.Buffer
+	w := f.writers.Get().(compressionWriter)
+	w.Reset(&out)
+	// Write and Close fail only when the buffer they write to does, and a
+	// bytes.Buffer never does.
+	w.Write(data)
+	w.Close()
+	f.writers.Put(w)
+	return out.Bytes()
+}
+
+// decompress reverses compress. The error says why data is not one whole
+// stream of the format.
+func (f *compressionFormat) decompress(data []byte) ([]byte, error) {
+	src := bytes.NewReader(data)
+	var out bytes.Buffer
+	r, _ := f.readers.Get().(io.ReadCloser)
+	defer func() {
+		if r != nil {
+			f.readers.Put(r)
+		}
+	}()
+	for {
+		var err error
+		r, err = f.open(r, src)
+		if err == nil {
+			_, err = out.ReadFrom(r)
+		}
+		if err == nil {
+			err = r.Close()
+		}
+		if err != nil {
+			return nil, f.describeError(err)
+		}
+		left := src.Len()
+		if left == 0 {
+			return out.Bytes(), nil
+		}
+		// What follows a gzip stream must be another one, so bytes that
+		// do not hold a gzip header are reported as following the data.
+		if !f.concatenated || left < 2 || data[len(data)-left] != 0x1f || data[len(data)-left+1] != 0x8b {
+			return nil, f.trailingError(left)
+		}
+	}
+}
+
+// trailingError is for count bytes that follow the end of the compressed
+// data and are not more of it.
+func (f *compressionFormat) trailingError(count int) error {
+	if count == 1 {
+		return fmt.Errorf("1 byte follows the end of the %s data", f.name)
+	}
+	return fmt.Errorf("%d bytes follow the end of the %s data", count, f.name)
+}
+
+// describeError says what err, from one of the Go readers, found wrong.
+func (f *compressionFormat) describeError(err error) error {
+	var corrupt flate.CorruptInputError
+	switch {
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return fmt.Errorf("the %s data stops before its end", f.name)
+	case errors.Is(err, zlib.ErrHeader), errors.Is(err, gzip.ErrHeader):
+		return fmt.Errorf("the data does not start with a %s header", f.name)
+	case errors.Is(err, zlib.ErrChecksum), errors.Is(err, gzip.ErrChecksum):
+		return fmt.Errorf("the %s checksum does not match the decompressed data", f.name)
+	case errors.Is(err, zlib.ErrDictionary):
+		return fmt.Errorf("the %s data needs a preset dictionary, which decompress cannot take", f.name)
+	case errors.As(err, &corrupt):
+		return fmt.Errorf("the %s data is corrupt", f.name)
+	}
+	return err
+}
+
+// evalCompress runs compress: (binary Compression -- binary).
+func (state *EvalState) evalCompress(t *Token, stack *MShellStack) *EvalResult {
+	member, r := state.popEnumMember(t, stack, "compress", "Compression")
+	if r != nil {
+		return r
+	}
+	data, r := state.popBinary(t, stack, "compress", "input")
+	if r != nil {
+		return r
+	}
+	stack.Push(newBinary(compressionFormats[member].compress(data)))
+	return nil
+}
+
+// evalDecompress runs decompress:
+// (binary Compression -- Result[binary str]).
+func (state *EvalState) evalDecompress(t *Token, stack *MShellStack) *EvalResult {
+	member, r := state.popEnumMember(t, stack, "decompress", "Compression")
+	if r != nil {
+		return r
+	}
+	data, r := state.popBinary(t, stack, "decompress", "input")
+	if r != nil {
+		return r
+	}
+	out, err := compressionFormats[member].decompress(data)
+	if err != nil {
+		stack.Push(newResult(false, MShellString{Content: err.Error()}))
+	} else {
+		stack.Push(newResult(true, newBinary(out)))
 	}
 	return nil
 }

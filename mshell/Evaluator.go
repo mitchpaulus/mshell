@@ -12871,6 +12871,14 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					if r := state.evalDecrypt(&t, stack); r != nil {
 						return *r
 					}
+				case "compress":
+					if r := state.evalCompress(&t, stack); r != nil {
+						return *r
+					}
+				case "decompress":
+					if r := state.evalDecompress(&t, stack); r != nil {
+						return *r
+					}
 				case "abbrAdd":
 					if r := state.evalAbbrAdd(&t, stack); r != nil {
 						return *r

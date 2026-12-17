@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"testing"
+)
 
 // TestCipherNewCoversCipher checks that every member of the built-in
 // Cipher enum has an AEAD and a key size, and that no others do.
@@ -56,6 +61,151 @@ func TestEncryptRoundTrip(t *testing.T) {
 		if _, _, err := decryptParts(member, aead, short); err == nil {
 			t.Errorf("%s: a short tag was not an error", member)
 		}
+	}
+}
+
+// TestCompressionFormatsCoverCompression checks that every member of the
+// built-in Compression enum has a format, and that no others do.
+func TestCompressionFormatsCoverCompression(t *testing.T) {
+	d := builtinEnums(t)["Compression"]
+	if d == nil {
+		t.Fatal("Compression is not a built-in enum")
+	}
+	var formats []string
+	for k := range compressionFormats {
+		formats = append(formats, k)
+	}
+	sameNames(t, "compressionFormats", d.Members, formats)
+}
+
+// TestCompressRoundTrip checks that each format decompresses what it
+// compresses, for sizes from empty to larger than the 32 KiB the formats
+// look back over, and that compressing the same data twice, the second
+// time with a writer used before, gives the same bytes.
+func TestCompressRoundTrip(t *testing.T) {
+	for member, f := range compressionFormats {
+		for _, n := range []int{0, 1, 100, 70000, 1 << 20} {
+			data := make([]byte, n)
+			for i := range data {
+				data[i] = byte(i * i >> 8)
+			}
+			packed := f.compress(data)
+			if again := f.compress(data); !bytes.Equal(packed, again) {
+				t.Errorf("%s: compressing %d bytes twice gave different results", member, n)
+			}
+			got, err := f.decompress(packed)
+			if err != nil || !bytes.Equal(got, data) {
+				t.Errorf("%s: %d bytes did not round trip: %v", member, n, err)
+			}
+		}
+	}
+}
+
+// TestDecompressOtherTools checks data compressed by Python's zlib and
+// gzip modules at level 9, which Go's writers never produce.
+func TestDecompressOtherTools(t *testing.T) {
+	want := "hello hello hello hello\n"
+	for member, packed := range map[string]string{
+		"compressionZlib":    "78dacb48cdc9c957c84027b90070be08bb",
+		"compressionGzip":    "1f8b0800000000000203cb48cdc9c957c84027b9000088590b18000000",
+		"compressionDeflate": "cb48cdc9c957c84027b900",
+	} {
+		data, err := hex.DecodeString(packed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := compressionFormats[member].decompress(data)
+		if err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v", member, got, err)
+		}
+	}
+}
+
+// TestDecompressRejectsBadData checks that data cut short at any length,
+// data with bytes after its end, and data with one bit changed are all
+// errors that name the format, and that only gzip joins two streams.
+func TestDecompressRejectsBadData(t *testing.T) {
+	data := []byte("hello hello hello hello\n")
+	for member, f := range compressionFormats {
+		packed := f.compress(data)
+		for n := 0; n < len(packed); n++ {
+			if got, err := f.decompress(packed[:n]); err == nil {
+				t.Errorf("%s: the first %d of %d bytes gave %q", member, n, len(packed), got)
+			} else if want := "the " + f.name + " data stops before its end"; err.Error() != want {
+				t.Errorf("%s: the first %d of %d bytes gave %q, want %q", member, n, len(packed), err, want)
+			}
+		}
+		for extra, want := range map[string]string{
+			"\x00":     "1 byte follows the end of the " + f.name + " data",
+			"abc":      "3 bytes follow the end of the " + f.name + " data",
+			"\x1f":     "1 byte follows the end of the " + f.name + " data",
+			"\x1f\x00": "2 bytes follow the end of the " + f.name + " data",
+		} {
+			_, err := f.decompress(append(bytes.Clone(packed), extra...))
+			if err == nil || err.Error() != want {
+				t.Errorf("%s: %q after the data gave %v, want %q", member, extra, err, want)
+			}
+		}
+		twice, err := f.decompress(append(bytes.Clone(packed), packed...))
+		if f.concatenated {
+			if err != nil || string(twice) != string(data)+string(data) {
+				t.Errorf("%s: two streams gave %q, %v", member, twice, err)
+			}
+			// A second stream that is cut short is not bytes after the end.
+			if _, err := f.decompress(append(bytes.Clone(packed), packed[:5]...)); err == nil || err.Error() != "the gzip data stops before its end" {
+				t.Errorf("%s: a second stream cut short gave %v", member, err)
+			}
+		} else if want := fmt.Sprintf("%d bytes follow the end of the %s data", len(packed), f.name); err == nil || err.Error() != want {
+			t.Errorf("%s: two streams gave %v, want %q", member, err, want)
+		}
+	}
+	for _, member := range []string{"compressionZlib", "compressionGzip"} {
+		f := compressionFormats[member]
+		packed := f.compress(data)
+		packed[0] ^= 1
+		if _, err := f.decompress(packed); err == nil || err.Error() != "the data does not start with a "+f.name+" header" {
+			t.Errorf("%s: a changed first byte gave %v", member, err)
+		}
+		packed[0] ^= 1
+		// The checksum is the last 4 bytes of zlib data, and the 4 bytes
+		// before the length at the end of gzip data.
+		at := len(packed) - 1
+		if member == "compressionGzip" {
+			at = len(packed) - 5
+		}
+		packed[at] ^= 1
+		if _, err := f.decompress(packed); err == nil || err.Error() != "the "+f.name+" checksum does not match the decompressed data" {
+			t.Errorf("%s: a changed checksum gave %v", member, err)
+		}
+	}
+	// 0x07 starts a block of type 3, which deflate does not define.
+	if _, err := compressionFormats["compressionDeflate"].decompress([]byte{0x07}); err == nil || err.Error() != "the deflate data is corrupt" {
+		t.Errorf("a block of an undefined type gave %v", err)
+	}
+	// Bit 5 of the second byte asks for a preset dictionary.
+	if _, err := compressionFormats["compressionZlib"].decompress([]byte{0x78, 0xbb, 0, 0, 0, 2}); err == nil || err.Error() != "the zlib data needs a preset dictionary, which decompress cannot take" {
+		t.Errorf("zlib data with a preset dictionary gave %v", err)
+	}
+}
+
+// BenchmarkCompressSmall measures compressing a small binary, as a loop
+// over many of them does.
+func BenchmarkCompressSmall(b *testing.B) {
+	data := bytes.Repeat([]byte("hello "), 50)
+	f := compressionFormats["compressionZlib"]
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f.compress(data)
+	}
+}
+
+// BenchmarkDecompressSmall measures decompressing a small binary.
+func BenchmarkDecompressSmall(b *testing.B) {
+	f := compressionFormats["compressionZlib"]
+	packed := f.compress(bytes.Repeat([]byte("hello "), 50))
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		f.decompress(packed)
 	}
 }
 

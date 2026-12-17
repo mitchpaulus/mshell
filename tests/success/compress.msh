@@ -1,0 +1,45 @@
+"hello hello hello hello\n" utf8Bytes data!
+
+# Each format gives back what it compressed.
+[compressionZlib compressionGzip compressionDeflate] (c!
+    @data @c compress packed!
+    @packed @c decompress ? utf8Str w
+    # Data cut short, and data with a byte after its end, are errors.
+    @packed :-1 @c decompress str wl
+    @packed "00" hexDecode + @c decompress str wl
+) each
+
+# zlib data starts with 78, and gzip data with 1f 8b.
+@data compressionZlib compress :1 str wl
+@data compressionGzip compress :2 str wl
+
+# 1000 zero bytes compress to far fewer.
+0 1000 repeat toBinary zeros!
+@zeros compressionDeflate compress len 30 < str wl
+@zeros compressionDeflate compress compressionDeflate decompress ? len wl
+
+# An empty binary compresses and decompresses.
+[] toBinary compressionZlib compress compressionZlib decompress ? len wl
+
+# Data compressed by Python's zlib and gzip modules at level 9.
+"78dacb48cdc9c957c84027b90070be08bb" hexDecode compressionZlib decompress ? utf8Str w
+"1f8b0800000000000203cb48cdc9c957c84027b9000088590b18000000" hexDecode compressionGzip decompress ? utf8Str w
+"cb48cdc9c957c84027b900" hexDecode compressionDeflate decompress ? utf8Str w
+
+# gzip data written one after another decompresses as one. zlib does not.
+@data compressionGzip compress gz!
+@gz @gz + compressionGzip decompress ? utf8Str w
+@data compressionZlib compress z!
+@z @z + compressionZlib decompress str wl
+
+# Data in another format, a changed checksum, and data that is not compressed.
+@gz compressionZlib decompress str wl
+@z compressionGzip decompress str wl
+@z :-1 "00" hexDecode + compressionZlib decompress str wl
+"ff" hexDecode compressionDeflate decompress str wl
+
+# The error is a str to match on.
+@z :5 compressionZlib decompress match
+    ok v : @v len wl,
+    err why : "failed: " @why + wl
+end

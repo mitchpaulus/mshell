@@ -1,0 +1,2 @@
+"hello" utf8Bytes compressionZlib decompress ? utf8Str wl
+"never" wl

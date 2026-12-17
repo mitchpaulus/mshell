@@ -1,0 +1,2 @@
+# decompress gives a Result, not the binary itself.
+"78" hexDecode compressionZlib decompress len wl
