@@ -322,6 +322,8 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	// Each int must be 0 to 255.
 	b.reg("toBinary", "([int] -- binary)")
 	b.reg("byteList", "(binary -- new [int])")
+	// The CRC-32 checksum, 0 to 4294967295.
+	b.reg("crc32", "(binary -- int)")
 	b.reg("cryptoRandom", "(int -- binary)")
 	// Data, key, cipher. encrypt makes a random nonce; decrypt gives none
 	// for a wrong key or changed data.

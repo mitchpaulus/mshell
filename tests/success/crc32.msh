@@ -1,0 +1,8 @@
+"123456789" utf8Bytes crc32 wl
+"123456789" utf8Bytes crc32 toHex wl
+"" utf8Bytes crc32 wl
+"IEND" utf8Bytes crc32 toHex wl
+[255 255 255 255] toBinary crc32 wl
+[0] toBinary crc32 wl
+"The quick brown fox jumps over the lazy dog" utf8Bytes crc32 toHex wl
+256 seq toBinary crc32 wl
