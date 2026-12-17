@@ -9,6 +9,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -471,10 +472,27 @@ func (f *compressionFormat) decompress(data []byte) ([]byte, error) {
 			f.readers.Put(r)
 		}
 	}()
+	// The last 4 bytes of gzip data hold the length of what its last
+	// stream decompresses to. Deflate never shrinks data to less than
+	// 1/1032 of its size, which limits what a wrong length can ask for.
+	size := 0
+	if f.concatenated && len(data) >= 4 {
+		size = min(int(binary.LittleEndian.Uint32(data[len(data)-4:])), len(data)*1032)
+	}
 	for {
 		var err error
 		r, err = f.open(r, src)
 		if err == nil {
+			// Make room for all the output at once, now that the header
+			// shows the data is gzip. Growing as the output arrives
+			// instead copies it several times and leaves a buffer up to
+			// twice its length. ReadFrom needs MinRead spare bytes to
+			// find the end without growing again, and starts with that
+			// many, which is enough for a small output.
+			if size > bytes.MinRead {
+				out.Grow(size + bytes.MinRead)
+				size = 0
+			}
 			_, err = out.ReadFrom(r)
 		}
 		if err == nil {

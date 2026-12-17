@@ -188,6 +188,48 @@ func TestDecompressRejectsBadData(t *testing.T) {
 	}
 }
 
+// TestDecompressGzipLength checks gzip data large enough that decompress
+// makes room from the length in its last 4 bytes: the result has little
+// spare room, streams joined in either order decompress whether the last
+// length is smaller or larger than the whole, and a wrong length is an
+// error.
+func TestDecompressGzipLength(t *testing.T) {
+	f := compressionFormats["compressionGzip"]
+	large := make([]byte, 1<<20)
+	for i := range large {
+		large[i] = byte(i * i >> 8)
+	}
+	small := []byte("hello hello hello hello\n")
+	packedLarge, packedSmall := f.compress(large), f.compress(small)
+
+	got, err := f.decompress(packedLarge)
+	if err != nil || !bytes.Equal(got, large) {
+		t.Fatalf("%d bytes did not round trip: %v", len(large), err)
+	}
+	if spare := cap(got) - len(got); spare > len(got)/8 {
+		t.Errorf("%d bytes came back with room for %d more", len(got), spare)
+	}
+
+	for _, order := range [][2][]byte{{large, small}, {small, large}} {
+		joined := append(f.compress(order[0]), f.compress(order[1])...)
+		got, err := f.decompress(joined)
+		if want := append(bytes.Clone(order[0]), order[1]...); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("streams of %d and %d bytes: got %d bytes, %v", len(order[0]), len(order[1]), len(got), err)
+		}
+	}
+
+	// The length is the last 4 bytes, lowest byte first.
+	for _, packed := range [][]byte{packedLarge, packedSmall} {
+		for _, at := range []int{len(packed) - 1, len(packed) - 4} {
+			wrong := bytes.Clone(packed)
+			wrong[at] ^= 0x40
+			if _, err := f.decompress(wrong); err == nil || err.Error() != "the gzip checksum does not match the decompressed data" {
+				t.Errorf("a changed length in %d bytes gave %v", len(packed), err)
+			}
+		}
+	}
+}
+
 // BenchmarkCompressSmall measures compressing a small binary, as a loop
 // over many of them does.
 func BenchmarkCompressSmall(b *testing.B) {
@@ -206,6 +248,26 @@ func BenchmarkDecompressSmall(b *testing.B) {
 	b.ReportAllocs()
 	for i := 0; i < b.N; i++ {
 		f.decompress(packed)
+	}
+}
+
+// BenchmarkDecompressLarge measures decompressing a megabyte in each
+// format. Only gzip data says how long its output is.
+func BenchmarkDecompressLarge(b *testing.B) {
+	data := make([]byte, 1<<20)
+	for i := range data {
+		data[i] = byte(i * i >> 8)
+	}
+	for _, member := range []string{"compressionZlib", "compressionGzip", "compressionDeflate"} {
+		f := compressionFormats[member]
+		packed := f.compress(data)
+		b.Run(f.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for i := 0; i < b.N; i++ {
+				f.decompress(packed)
+			}
+		})
 	}
 }
 
