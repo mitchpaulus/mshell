@@ -12113,10 +12113,10 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					}
 
 					if intObj.Value < 0 {
-						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot take a negative number of items from a list.\n", t.Line, t.Column))
+						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot take a negative number of items.\n", t.Line, t.Column))
 					}
 
-					// obj2 should be a list or string
+					// obj2 should be a list, string or binary
 					switch obj2Typed := obj2.(type) {
 					case *MShellList:
 						listObj := obj2Typed
@@ -12134,8 +12134,11 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 							return state.CheckedFailure(fmt.Sprintf("%d:%d: %s\n", t.Line, t.Column, err.Error()))
 						}
 						stack.Push(newStr)
+					case MShellBinary:
+						// Shares the bytes, as a slice of a binary does.
+						stack.Push(newBinary(obj2Typed.Data[:min(intObj.Value, len(obj2Typed.Data))]))
 					default:
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: The second parameter in 'take' is expected to be a list or string, found a %s (%s)\n", t.Line, t.Column, obj2.TypeName(), obj2.DebugString()))
+						return state.TypeMismatch(fmt.Sprintf("%d:%d: The second parameter in 'take' is expected to be a list, string or binary, found a %s (%s)\n", t.Line, t.Column, obj2.TypeName(), obj2.DebugString()))
 					}
 				case "skip":
 					obj1, obj2, err := stack.Pop2(t)
@@ -12153,7 +12156,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Cannot skip a negative number of items.\n", t.Line, t.Column))
 					}
 
-					// obj2 should be a list or string
+					// obj2 should be a list, string or binary
 					switch obj2Typed := obj2.(type) {
 					case *MShellList:
 						listObj := obj2Typed
@@ -12172,8 +12175,11 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 							return state.CheckedFailure(fmt.Sprintf("%d:%d: %s\n", t.Line, t.Column, err.Error()))
 						}
 						stack.Push(newStr)
+					case MShellBinary:
+						// Shares the bytes, as a slice of a binary does.
+						stack.Push(newBinary(obj2Typed.Data[min(intObj.Value, len(obj2Typed.Data)):]))
 					default:
-						return state.TypeMismatch(fmt.Sprintf("%d:%d: The second parameter in 'skip' is expected to be a list or string, found a %s (%s)\n", t.Line, t.Column, obj2.TypeName(), obj2.DebugString()))
+						return state.TypeMismatch(fmt.Sprintf("%d:%d: The second parameter in 'skip' is expected to be a list, string or binary, found a %s (%s)\n", t.Line, t.Column, obj2.TypeName(), obj2.DebugString()))
 					}
 				case "setPrompt":
 					obj, err := stack.Pop()

@@ -398,8 +398,8 @@ func buildCoreTable(res *coreResolver) *coreTable {
 	// whose output is not a list (str, Grid).
 	b.reg("seq", "(int -- new [int])")
 	b.reg("reverse", append([]string{"([a] -- [a])"}, gridForms("(G_s -- Grid_s)")...)...)
-	b.reg("take", "([a] int -- [a])", "(str int -- str)")
-	b.reg("skip", "([a] int -- [a])", "(str int -- str)")
+	b.reg("take", "([a] int -- [a])", "(str int -- str)", "(binary int -- binary)")
+	b.reg("skip", "([a] int -- [a])", "(str int -- str)", "(binary int -- binary)")
 	// sort and sortV turn every element into a string, sort the strings,
 	// and return them: `[10 9] sort` is `["10" "9"]`.
 	// Lists are invariant, so a list of one element type has its own form,
