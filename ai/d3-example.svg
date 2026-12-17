@@ -1,0 +1,190 @@
+<svg font-family="Arial, Helvetica, sans-serif" font-size="7" height="187.2pt" viewBox="0 0 468 187.2" width="468pt" xmlns="http://www.w3.org/2000/svg">
+  <g>
+    <g class="grid" stroke="#dddddd" stroke-width="0.5">
+      <line x1="34" x2="227" y1="165.2" y2="165.2"/>
+      <line x1="34" x2="227" y1="141.33" y2="141.33"/>
+      <line x1="34" x2="227" y1="117.47" y2="117.47"/>
+      <line x1="34" x2="227" y1="93.6" y2="93.6"/>
+      <line x1="34" x2="227" y1="69.73" y2="69.73"/>
+      <line x1="34" x2="227" y1="45.87" y2="45.87"/>
+      <line x1="34" x2="227" y1="22" y2="22"/>
+    </g>
+    <path d="M34,128.21C39.97,127.71 45.94,127.21 51.91,125.22C57.31,123.43 62.7,119.24 68.09,115.08C74.06,110.47 80.03,105.92 86.01,98.37C91.78,91.07 97.56,80.31 103.34,70.93C109.31,61.23 115.28,48.91 121.25,41.09C127.03,33.53 132.81,24.39 138.59,24.39C144.56,24.39 150.53,25.58 156.5,27.97C162.47,30.35 168.45,43.86 174.42,54.22C180.19,64.25 185.97,78.61 191.75,88.83C197.72,99.38 203.69,110.1 209.66,116.27C215.44,122.24 221.22,124.03 227,125.82L227,165.2C221.22,165.2 215.44,165.2 209.66,165.2C203.69,165.2 197.72,165.2 191.75,165.2C185.97,165.2 180.19,165.2 174.42,165.2C168.45,165.2 162.47,165.2 156.5,165.2C150.53,165.2 144.56,165.2 138.59,165.2C132.81,165.2 127.03,165.2 121.25,165.2C115.28,165.2 109.31,165.2 103.34,165.2C97.56,165.2 91.78,165.2 86.01,165.2C80.03,165.2 74.06,165.2 68.09,165.2C62.7,165.2 57.31,165.2 51.91,165.2C45.94,165.2 39.97,165.2 34,165.2Z" fill="#4e79a7" opacity="0.15"/>
+    <path d="M34,128.21C39.97,127.71 45.94,127.21 51.91,125.22C57.31,123.43 62.7,119.24 68.09,115.08C74.06,110.47 80.03,105.92 86.01,98.37C91.78,91.07 97.56,80.31 103.34,70.93C109.31,61.23 115.28,48.91 121.25,41.09C127.03,33.53 132.81,24.39 138.59,24.39C144.56,24.39 150.53,25.58 156.5,27.97C162.47,30.35 168.45,43.86 174.42,54.22C180.19,64.25 185.97,78.61 191.75,88.83C197.72,99.38 203.69,110.1 209.66,116.27C215.44,122.24 221.22,124.03 227,125.82" fill="none" stroke="#4e79a7" stroke-width="1.25"/>
+    <g fill="white" stroke="#4e79a7">
+      <circle cx="34" cy="128.21" r="1.6"/>
+      <circle cx="51.91" cy="125.22" r="1.6"/>
+      <circle cx="68.09" cy="115.08" r="1.6"/>
+      <circle cx="86.01" cy="98.37" r="1.6"/>
+      <circle cx="103.34" cy="70.93" r="1.6"/>
+      <circle cx="121.25" cy="41.09" r="1.6"/>
+      <circle cx="138.59" cy="24.39" r="1.6"/>
+      <circle cx="156.5" cy="27.97" r="1.6"/>
+      <circle cx="174.42" cy="54.22" r="1.6"/>
+      <circle cx="191.75" cy="88.83" r="1.6"/>
+      <circle cx="209.66" cy="116.27" r="1.6"/>
+      <circle cx="227" cy="125.82" r="1.6"/>
+    </g>
+    <g class="axis">
+      <line class="domain" stroke="black" stroke-width="0.5" x1="34" x2="227" y1="165.2" y2="165.2"/>
+      <g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="34" x2="34" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="34" y="170.2">Jan</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="51.91" x2="51.91" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="51.91" y="170.2">Feb</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="68.09" x2="68.09" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="68.09" y="170.2">Mar</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="86.01" x2="86.01" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="86.01" y="170.2">Apr</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="103.34" x2="103.34" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="103.34" y="170.2">May</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="121.25" x2="121.25" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="121.25" y="170.2">Jun</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="138.59" x2="138.59" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="138.59" y="170.2">Jul</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="156.5" x2="156.5" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="156.5" y="170.2">Aug</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="174.42" x2="174.42" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="174.42" y="170.2">Sep</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="191.75" x2="191.75" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="191.75" y="170.2">Oct</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="209.66" x2="209.66" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="209.66" y="170.2">Nov</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="227" x2="227" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="227" y="170.2">Dec</text>
+        </g>
+      </g>
+    </g>
+    <g class="axis">
+      <line class="domain" stroke="black" stroke-width="0.5" x1="34" x2="34" y1="22" y2="165.2"/>
+      <g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="165.2" y2="165.2"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="165.2">0</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="141.33" y2="141.33"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="141.33">200</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="117.47" y2="117.47"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="117.47">400</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="93.6" y2="93.6"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="93.6">600</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="69.73" y2="69.73"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="69.73">800</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="45.87" y2="45.87"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="45.87">1000</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="31" x2="34" y1="22" y2="22"/>
+          <text dy="0.32em" text-anchor="end" x="29" y="22">1200</text>
+        </g>
+      </g>
+    </g>
+    <text dy="0" text-anchor="start" x="34" y="14">Peak cooling load (tons)</text>
+  </g>
+  <g>
+    <g class="grid" stroke="#dddddd" stroke-width="0.5">
+      <line x1="267" x2="460" y1="165.2" y2="165.2"/>
+      <line x1="267" x2="460" y1="129.4" y2="129.4"/>
+      <line x1="267" x2="460" y1="93.6" y2="93.6"/>
+      <line x1="267" x2="460" y1="57.8" y2="57.8"/>
+      <line x1="267" x2="460" y1="22" y2="22"/>
+    </g>
+    <g>
+      <g>
+        <rect fill="#f28e2b" height="51.19" width="33.78" x="274.24" y="114.01"/>
+        <text dy="0" text-anchor="middle" x="291.13" y="111.01">72</text>
+      </g>
+      <g>
+        <rect fill="#f28e2b" height="130.31" width="33.78" x="322.49" y="34.89"/>
+        <text dy="0" text-anchor="middle" x="339.38" y="31.89">182</text>
+      </g>
+      <g>
+        <rect fill="#f28e2b" height="8.88" width="33.78" x="370.74" y="156.32"/>
+        <text dy="0" text-anchor="middle" x="387.63" y="153.32">12</text>
+      </g>
+      <g>
+        <rect fill="#f28e2b" height="68.95" width="33.78" x="418.99" y="96.25"/>
+        <text dy="0" text-anchor="middle" x="435.88" y="93.25">96</text>
+      </g>
+    </g>
+    <g class="axis">
+      <line class="domain" stroke="black" stroke-width="0.5" x1="267" x2="460" y1="165.2" y2="165.2"/>
+      <g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="291.13" x2="291.13" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="291.13" y="170.2">Tower</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="339.38" x2="339.38" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="339.38" y="170.2">Lab</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="387.63" x2="387.63" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="387.63" y="170.2">Garage</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="435.88" x2="435.88" y1="165.2" y2="168.2"/>
+          <text dy="0.71em" text-anchor="middle" x="435.88" y="170.2">Annex</text>
+        </g>
+      </g>
+    </g>
+    <g class="axis">
+      <line class="domain" stroke="black" stroke-width="0.5" x1="267" x2="267" y1="22" y2="165.2"/>
+      <g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="264" x2="267" y1="165.2" y2="165.2"/>
+          <text dy="0.32em" text-anchor="end" x="262" y="165.2">0</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="264" x2="267" y1="129.4" y2="129.4"/>
+          <text dy="0.32em" text-anchor="end" x="262" y="129.4">50</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="264" x2="267" y1="93.6" y2="93.6"/>
+          <text dy="0.32em" text-anchor="end" x="262" y="93.6">100</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="264" x2="267" y1="57.8" y2="57.8"/>
+          <text dy="0.32em" text-anchor="end" x="262" y="57.8">150</text>
+        </g>
+        <g class="tick">
+          <line stroke="black" stroke-width="0.5" x1="264" x2="267" y1="22" y2="22"/>
+          <text dy="0.32em" text-anchor="end" x="262" y="22">200</text>
+        </g>
+      </g>
+    </g>
+    <text dy="0" text-anchor="start" x="267" y="14">Energy use intensity (kBtu/ft²)</text>
+  </g>
+</svg>

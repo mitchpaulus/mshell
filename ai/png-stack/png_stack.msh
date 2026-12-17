@@ -1,0 +1,138 @@
+#!/usr/bin/env msh
+# Stack two PNGs vertically: msh png_stack.msh TOP.png BOTTOM.png OUT.png
+#
+# Pixels are never decoded.
+# The filtered rows of the bottom image are put after those of the top image.
+# Only the first row of the bottom image is rewritten,
+# because its filter assumed a row of zeros above it.
+
+# ---- Stand-ins for words mshell does not have yet -------------------------
+# Each def below has the name and signature proposed for a built-in.
+# Delete this section when they exist; the rest of the script does not change,
+# except that bskip and btake become skip and take.
+
+enum Compression = compZlib | compGzip | compDeflate end
+
+def pythonFilter (binary str -- binary)
+    data!, code!
+    ['python3' '-c' @code] @data < *b !
+end
+
+def decompress (binary Compression -- Result[binary str])
+    drop 'import sys,zlib; sys.stdout.buffer.write(zlib.decompress(sys.stdin.buffer.read()))' pythonFilter ok
+end
+
+def compress (binary Compression -- binary)
+    drop 'import sys,zlib; sys.stdout.buffer.write(zlib.compress(sys.stdin.buffer.read()))' pythonFilter
+end
+
+def crc32 (binary -- int)
+    'import sys,zlib; sys.stdout.write(str(zlib.crc32(sys.stdin.buffer.read())))' pythonFilter utf8Str toInt ?
+end
+
+# Bytes as an unsigned big-endian int.
+def beInt (binary -- int)
+    str parseHex ?
+end
+
+# An int as that many big-endian bytes.
+def beBytes (int int -- binary)
+    count!
+    toHex "0" @count 2 * leftPad hexDecode
+end
+
+# skip and take on a binary. Today both reject a binary,
+# and a slice like 8:12 only takes fixed numbers.
+def bskip (binary int -- binary)
+    2 * swap str swap skip hexDecode
+end
+
+def btake (binary int -- binary)
+    2 * swap str swap take hexDecode
+end
+
+# ---- The script ------------------------------------------------------------
+
+def die (str -- never)
+    wle 1 exit
+end
+
+def noBytes (-- binary)
+    "" utf8Bytes
+end
+
+def pngSignature (-- binary)
+    "89504e470d0a1a0a" hexDecode
+end
+
+# Every chunk of a PNG file by its type.
+# Chunks of the same type are joined, so 'IDAT' is the whole compressed stream.
+def readPng (str -- {binary})
+    file!
+    @file readFileBytes d!
+    @d len 8 < or. @d :8 pngSignature != end if $"{@file}: not a PNG" die end
+    {} as {binary} chunks!
+    8 pos!
+    (
+        @pos @d len >= if break end
+        @d @pos bskip rest!
+        @rest :4 beInt n!
+        @rest 4:8 utf8Str type!
+        @chunks @type  @chunks @type noBytes getDef  @rest 8: @n btake +  setd
+        @pos 12 + @n + pos!
+    ) loop
+    @chunks
+end
+
+# One chunk of a PNG file: length, type, body, checksum of type and body.
+def pngChunk (str binary -- binary)
+    body! utf8Bytes type!
+    @body len 4 beBytes @type + @body + @type @body + crc32 4 beBytes +
+end
+
+# Undo the Average filter on a row that had a row of zeros above it.
+# pixelBytes is how many bytes back the pixel to the left is.
+def unAverage (binary int -- binary)
+    pixelBytes! byteList raw!
+    @raw len seq @pixelBytes skip each.
+        i!
+        @raw  @raw @i nth  @raw @i @pixelBytes - nth 2 / +  255 and  @i setAt drop
+    end
+    @raw toBinary
+end
+
+args len 3 != if "usage: png_stack.msh TOP.png BOTTOM.png OUT.png" die end
+args => [topFile bottomFile outFile]
+@topFile readPng top!
+@bottomFile readPng bottom!
+
+# IHDR: width, height, then 5 bytes: bit depth, color type, compression, filter, interlace.
+@top :IHDR? header!
+@header :4 beInt width!
+@header 8: format!
+@bottom :IHDR? :4, 8: @header :4, 8: != if "the images differ in width or pixel format" die end
+["PLTE" "tRNS"] (k! @top @k noBytes getDef @bottom @k noBytes getDef =) all not if "the images differ in palette" die end
+@format byteList => [depth colorType _ _ interlace]
+@interlace 0 != if "interlaced PNGs are not supported" die end
+
+# Channels per pixel for color types 0, 2, 3, 4 and 6.
+[1 0 3 1 2 0 4] @colorType nth @depth * pixelBits!
+@pixelBits 8 / 1 max2 pixelBytes!
+@width @pixelBits * 7 + 8 / 1 + rowBytes!   # a row is a filter byte and then the pixels
+
+@top :IDAT? compZlib decompress ? a!
+@bottom :IDAT? compZlib decompress ? b!
+
+# Against a row of zeros, Up is the same as no filter and Paeth is the same as Sub.
+@b :0: beInt filter!
+@b 1: @rowBytes 1 - btake row!
+@filter 3 = if @row @pixelBytes unAverage row! end
+[[0 1 0 0 1] @filter nth] toBinary @row + firstRow!
+
+@header 4:8 beInt @bottom :IHDR? 4:8 beInt + height!
+pngSignature "IHDR" @header :4 @height 4 beBytes + @format + pngChunk + out!
+["PLTE" "tRNS"] each. k! @top @k get whenJust. @k swap pngChunk @out swap + out! end end
+@out
+"IDAT" @a @firstRow + @b @rowBytes bskip + compZlib compress pngChunk +
+"IEND" noBytes pngChunk +
+@outFile writeFile
