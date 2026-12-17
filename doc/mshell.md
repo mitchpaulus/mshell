@@ -1551,7 +1551,7 @@ Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes s
 - `encrypt`: Encrypt data with a key and a `Cipher`, using a new random nonce. `(binary:data binary:key Cipher -- Encrypted)`
 - `decrypt`: Decrypt with the key and `Cipher` used to encrypt; `none` when the key is wrong or any part was changed. A nonce or tag of the wrong length is an error. `(Encrypted binary:key Cipher -- Maybe[binary])`
 - `compress`: Compress data into the format a `Compression` names. `(binary Compression -- binary)`
-- `decompress`: Decompress data in the format a `Compression` names; `err` with the reason when the data is in another format, cut short, corrupt, fails its checksum, or has other bytes after its end. `(binary Compression -- Result[binary str])`
+- `decompress`: Decompress data in the format a `Compression` names; `err` with the reason when the data is in another format, cut short, corrupt, fails its checksum, has other bytes after its end, or decompresses to more than `MSH_READ_LIMIT` bytes (default 104857600, `0` for no limit). `(binary Compression -- Result[binary str])`
 
 `Encrypted` is `{nonce: binary, ciphertext: binary, tag: binary}`; the ciphertext is as long as the data and the tag is 16 bytes.
 `Cipher` members and their key and nonce sizes in bytes:

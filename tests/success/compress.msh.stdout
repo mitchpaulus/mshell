@@ -23,3 +23,6 @@ err(the data does not start with a gzip header)
 err(the zlib checksum does not match the decompressed data)
 err(the deflate data is corrupt)
 failed: the zlib data stops before its end
+1000
+err(the gzip data decompresses to more than the MSH_READ_LIMIT of 999 bytes)
+1000

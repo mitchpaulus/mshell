@@ -313,7 +313,8 @@ All three formats hold the same compressed data and differ in what is put around
 <code>decompress</code> gives a <a href="data-types.html#data-type-result"><code>Result</code></a>: <code>ok</code> with the data, or <code>err</code> with the reason.
 Data that is in another format, is cut short, is corrupt, has a checksum that does not match, or has other bytes after its end gives an <code>err</code>.
 gzip data written one after another, as <code>cat a.gz b.gz</code> gives, decompresses into one binary.
-The decompressed data is held in memory, and there is no limit on its size.
+The decompressed data is held in memory.
+Data that decompresses to more than <code>MSH_READ_LIMIT</code> bytes (default 104857600, <code>0</code> for no limit) gives an <code>err</code>, which keeps a small file made to decompress to a huge one from using all the memory.
 </p>
 
 <pre><code><span class="mshellPATH">`notes.txt`</span> <span class="mshellLITERAL">readFileBytes</span> <span class="mshellLITERAL">compressionGzip</span> <span class="mshellLITERAL">compress</span> <span class="mshellPATH">`notes.txt.gz`</span> <span class="mshellLITERAL">writeFile</span>

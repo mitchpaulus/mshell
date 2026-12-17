@@ -14235,7 +14235,8 @@ func (state *EvalState) evalNotEqualToken(t *Token, stack *MShellStack, context 
 
 
 // readLimitEnvVar names the environment variable that caps how many bytes a
-// bulk read into memory (the `stdin` builtin) will accept before failing.
+// bulk read into memory (the `stdin` builtin) will accept before failing,
+// and how many bytes `decompress` gives before it gives an err.
 const readLimitEnvVar = "MSH_READ_LIMIT"
 
 // defaultReadLimit is the cap used when MSH_READ_LIMIT is unset: 100 MiB.

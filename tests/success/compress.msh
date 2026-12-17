@@ -43,3 +43,12 @@
     ok v : @v len wl,
     err why : "failed: " @why + wl
 end
+
+# MSH_READ_LIMIT is the most bytes decompress gives. It is read at each call, and 0 removes the limit.
+@zeros compressionGzip compress packedZeros!
+"MSH_READ_LIMIT" "1000" setenv
+@packedZeros compressionGzip decompress ? len wl
+"MSH_READ_LIMIT" "999" setenv
+@packedZeros compressionGzip decompress str wl
+"MSH_READ_LIMIT" "0" setenv
+@packedZeros compressionGzip decompress ? len wl

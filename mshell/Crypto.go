@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -448,6 +449,27 @@ var compressionFormats = map[string]*compressionFormat{
 	},
 }
 
+// compressionFormatOf gives the format of a member of the built-in
+// Compression enum.
+func compressionFormatOf(member string) *compressionFormat {
+	f := compressionFormats[member]
+	if f == nil {
+		panic("compressionFormats has no format for the Compression member " + member)
+	}
+	return f
+}
+
+// deflateMaxRatio is the most bytes one byte of deflate data can
+// decompress to: 2 bits can stand for a copy of 258 bytes.
+const deflateMaxRatio = 1032
+
+// decompressRoomMax is the most room decompress makes for its output from
+// the length that gzip data states, which it does before it decompresses
+// anything. The stated length is checked only at the end, and a file that
+// is cut short or made to mislead can state any length. Past this size
+// the buffer grows as the output arrives.
+const decompressRoomMax = 256 << 20
+
 // compress gives data in the format, at the default compression level.
 func (f *compressionFormat) compress(data []byte) []byte {
 	var out bytes.Buffer
@@ -455,15 +477,23 @@ func (f *compressionFormat) compress(data []byte) []byte {
 	w.Reset(&out)
 	// Write and Close fail only when the buffer they write to does, and a
 	// bytes.Buffer never does.
-	w.Write(data)
-	w.Close()
+	if _, err := w.Write(data); err != nil {
+		panic("compress: writing " + f.name + " data to memory failed: " + err.Error())
+	}
+	if err := w.Close(); err != nil {
+		panic("compress: finishing " + f.name + " data in memory failed: " + err.Error())
+	}
 	f.writers.Put(w)
 	return out.Bytes()
 }
 
-// decompress reverses compress. The error says why data is not one whole
-// stream of the format.
-func (f *compressionFormat) decompress(data []byte) ([]byte, error) {
+// decompress reverses compress, giving at most limit bytes, or any number
+// when limit is 0. The error says why data is not one whole stream of the
+// format, or that it decompresses to more than limit bytes.
+func (f *compressionFormat) decompress(data []byte, limit int64) ([]byte, error) {
+	if limit < 0 {
+		panic(fmt.Sprintf("decompress: the limit is %d, which is less than 0", limit))
+	}
 	src := bytes.NewReader(data)
 	var out bytes.Buffer
 	r, _ := f.readers.Get().(io.ReadCloser)
@@ -473,12 +503,21 @@ func (f *compressionFormat) decompress(data []byte) ([]byte, error) {
 		}
 	}()
 	// The last 4 bytes of gzip data hold the length of what its last
-	// stream decompresses to. Deflate never shrinks data to less than
-	// 1/1032 of its size, which limits what a wrong length can ask for.
-	size := 0
+	// stream decompresses to. Nothing has checked that length yet, so
+	// the room made for it is no more than the data could decompress to,
+	// than decompressRoomMax, and than the limit.
+	var room int64
 	if f.concatenated && len(data) >= 4 {
-		size = min(int(binary.LittleEndian.Uint32(data[len(data)-4:])), len(data)*1032)
+		stated := int64(binary.LittleEndian.Uint32(data[len(data)-4:]))
+		room = min(stated, int64(len(data))*deflateMaxRatio, decompressRoomMax)
+		if limit > 0 {
+			room = min(room, limit)
+		}
 	}
+	// limited stops reading a stream one byte past the limit, which shows
+	// the data is too long without decompressing the rest of it.
+	var limited io.LimitedReader
+	left := src.Len()
 	for {
 		var err error
 		r, err = f.open(r, src)
@@ -489,11 +528,20 @@ func (f *compressionFormat) decompress(data []byte) ([]byte, error) {
 			// twice its length. ReadFrom needs MinRead spare bytes to
 			// find the end without growing again, and starts with that
 			// many, which is enough for a small output.
-			if size > bytes.MinRead {
-				out.Grow(size + bytes.MinRead)
-				size = 0
+			if room > bytes.MinRead {
+				out.Grow(int(room) + bytes.MinRead)
+				room = 0
 			}
-			_, err = out.ReadFrom(r)
+			var from io.Reader = r
+			if limit > 0 {
+				limited.R = r
+				limited.N = min(limit-int64(out.Len()), math.MaxInt64-1) + 1
+				from = &limited
+			}
+			_, err = out.ReadFrom(from)
+			if err == nil && limit > 0 && int64(out.Len()) > limit {
+				return nil, fmt.Errorf("the %s data decompresses to more than the %s of %d bytes", f.name, readLimitEnvVar, limit)
+			}
 		}
 		if err == nil {
 			err = r.Close()
@@ -501,8 +549,16 @@ func (f *compressionFormat) decompress(data []byte) ([]byte, error) {
 		if err != nil {
 			return nil, f.describeError(err)
 		}
-		left := src.Len()
+		// Each stream takes some of the data, so the loop ends.
+		before := left
+		left = src.Len()
+		if left >= before {
+			panic(fmt.Sprintf("decompress: a %s stream ended with %d bytes left, and it started with %d", f.name, left, before))
+		}
 		if left == 0 {
+			if int64(out.Len()) > int64(len(data))*deflateMaxRatio {
+				panic(fmt.Sprintf("decompress: %d bytes of %s data gave %d bytes, more than deflate can", len(data), f.name, out.Len()))
+			}
 			return out.Bytes(), nil
 		}
 		// What follows a gzip stream must be another one, so bytes that
@@ -550,12 +606,13 @@ func (state *EvalState) evalCompress(t *Token, stack *MShellStack) *EvalResult {
 	if r != nil {
 		return r
 	}
-	stack.Push(newBinary(compressionFormats[member].compress(data)))
+	stack.Push(newBinary(compressionFormatOf(member).compress(data)))
 	return nil
 }
 
 // evalDecompress runs decompress:
-// (binary Compression -- Result[binary str]).
+// (binary Compression -- Result[binary str]). MSH_READ_LIMIT is the most
+// bytes it gives.
 func (state *EvalState) evalDecompress(t *Token, stack *MShellStack) *EvalResult {
 	member, r := state.popEnumMember(t, stack, "decompress", "Compression")
 	if r != nil {
@@ -565,7 +622,12 @@ func (state *EvalState) evalDecompress(t *Token, stack *MShellStack) *EvalResult
 	if r != nil {
 		return r
 	}
-	out, err := compressionFormats[member].decompress(data)
+	// Read at each call, so setenv in a script changes it.
+	limit, err := readLimit()
+	if err != nil {
+		return state.checkedPtr(fmt.Sprintf("%d:%d: Cannot decompress: %s\n", t.Line, t.Column, err.Error()))
+	}
+	out, err := compressionFormatOf(member).decompress(data, limit)
 	if err != nil {
 		stack.Push(newResult(false, MShellString{Content: err.Error()}))
 	} else {

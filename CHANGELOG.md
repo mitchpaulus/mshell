@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Functions
   - `compress` and `decompress`: compress binary data and get it back, in the format a `Compression` names: `compressionZlib`, `compressionGzip` or `compressionDeflate`.
     `decompress` gives a `Result`, an `err` saying why for data that is cut short, corrupt, or in another format.
+    Data that decompresses to more than `MSH_READ_LIMIT` bytes (default 104857600, `0` for no limit) is an `err` too.
     `` `notes.txt` readFileBytes compressionGzip compress `notes.txt.gz` writeFile `` writes a file `gunzip` reads.
   - `shl` and `shr`: shift the bits of an integer left or right. `1 4 shl` gives `16`, and `1024 3 shr` gives `128`.
     `shr` keeps the sign, so `-8 1 shr` gives `-4`.
