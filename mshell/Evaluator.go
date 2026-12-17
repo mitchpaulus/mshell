@@ -353,7 +353,10 @@ func quoteLeftMessage(t Token, word string, left int) string {
 
 // maxAllocCount bounds sizes a builtin computes from an int argument, so
 // that an absurd count is a checked failure, not a Go panic.
-const maxAllocCount = 1 << 40
+// It is 1<<40 where int is 64 bits and 1<<28 where int is 32 bits.
+// The 32-bit value is small enough that a list of that many items
+// still fits in a 4 GB address space.
+const maxAllocCount = 1 << (28 + 12*(strconv.IntSize/64))
 
 func containsNullByte(s string) bool {
 	return strings.ContainsRune(s, 0)

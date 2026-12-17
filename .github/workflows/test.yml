@@ -29,6 +29,13 @@ jobs:
     - name: Set Go PATH
       run: realpath ./mshell >> "$GITHUB_PATH"
 
+    # The release builds these 32-bit targets, where int is 32 bits.
+    - name: Compile for 32-bit targets
+      run: |
+        cd mshell
+        GOOS=linux GOARCH=386 go build -o /dev/null
+        GOOS=linux GOARCH=arm go build -o /dev/null
+
     - name: Run Go unit tests
       run: cd mshell && go test -v
 
