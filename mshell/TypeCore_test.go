@@ -19,6 +19,34 @@ func coreCheck(t *testing.T, base *CoreBase, src string) ([]string, bool) {
 	return base.Check(file)
 }
 
+func TestOverloadDiagnostic(t *testing.T) {
+	base := NewCoreBase(nil, nil)
+	for _, tc := range []struct {
+		src, want string
+	}{
+		{`"[]" parseJson parsed! @parsed (p! [@p "WBS1" get? @p "Name" get?] (str) map " " join) map`,
+			`no matching overload for 'map'.
+
+Argument 1 has type Json, but neither overload accepts it:
+
+    ([a] (a -- b))       expected [a], got Json
+    (Maybe[a] (a -- b))  expected Maybe[a], got Json
+
+The quotation in argument 2 has not been type checked.`},
+		{`[] 42 zipPack`, "Argument 2 has type int, but every overload expects str | path."},
+		{`[1 2] 42 map`, `    ([a] (a -- b))       argument 2 expected (int -- b), got int
+    (Maybe[a] (a -- b))  argument 1 expected Maybe[a], got [int]`},
+		{`"[]" parseJson (1 "a" +) map`, "The quotation in argument 2 has not been type checked."},
+		{`"[]" parseJson tryAs [Json]? (:name? str) map`, "'get' needs a dict, got Json"},
+		{`3 map`, "the stack has (int); it takes ([a] (a -- b)) or (Maybe[a] (a -- b))"},
+	} {
+		errs, ok := coreCheck(t, base, tc.src)
+		if ok || len(errs) != 1 || !strings.Contains(errs[0], tc.want) {
+			t.Errorf("%s: want one diagnostic containing %q, got %v", tc.src, tc.want, errs)
+		}
+	}
+}
+
 // TestCoreChecker runs the acceptance rows of ai/type-system-plan.md
 // section 7 that the core checker covers so far.
 func TestCoreChecker(t *testing.T) {
@@ -74,7 +102,7 @@ func TestCoreChecker(t *testing.T) {
 				"so it may read a field that {a: str, b: str} does not declare, which may hold anything; " +
 				"say what undeclared fields hold with `*: T` in the shape: {a: str, b: str, *: str}"},
 		{"def f ({a: int} str -- int) get match just v : @v, none : 0 end end", false, "unknown comes from the `get` at line 1, column 29"},
-		{"def f ({a: int} str -- int) get ? 1 + end", false, "the stack has (unknown int); it takes"},
+		{"def f ({a: int} str -- int) get ? 1 + end", false, "Argument 1 has type unknown"},
 		{"def f ({a: int} str -- int) get ? 1 + end", false, "unknown comes from the `get` at line 1, column 29"},
 		{"def f ({a: int, b: str} str -- int) get ? end", false, "`*: T` in the shape: {a: int, b: str, *: int | str}"},
 		{"def f ({a: int} -- int) :b ? end", false, "unknown comes from the `:b` at line 1, column 26: {a: int} does not declare 'b'"},
@@ -93,9 +121,9 @@ func TestCoreChecker(t *testing.T) {
 		{"def evens (int -- [int]) dup 0 = if drop [] else 1 - odds end end\n" +
 			"def odds (int -- [int]) dup 0 = if drop xs else 1 - evens end end\ndef xs ( -- [int]) [1] l! @l end", true, ""},
 		// A word the walker types itself, with a stack it does not take.
-		{`[| a; 1 |] "a" "b" {} (drop 1) derive`, false, "no matching overload for 'derive': the top of the stack is"},
+		{`[| a; 1 |] "a" "b" {} (drop 1) derive`, false, "no matching overload for 'derive'.\n\nthe top of the stack is"},
 		// A union written in a signature names no arms.
-		{"def f (int -- int | str) drop 1 end  1 f 1 +", false, "it takes (int int)"},
+		{"def f (int -- int | str) drop 1 end  1 f 1 +", false, "argument 1 expected int, got str"},
 		// A grid column of only none cells is Maybe[⊥] in the literal, and
 		// opened at the store, as [none] is.
 		{`[| c; none |] g!  @g "c" 0 5 just gridSetCell drop`, true, ""},
@@ -204,8 +232,8 @@ func TestCoreChecker(t *testing.T) {
 
 		// An overloaded word on a union is a match per member.
 		{`true if 1 else 2.5 end toFloat 1.0 + str wl`, true, ""},
-		{`true if 1 else 2.5 end 1 + drop`, false, "the stack has (float int)"},
-		{`true if 1 else "a" end 1 + drop`, false, "the stack has (str int)"},
+		{`true if 1 else 2.5 end 1 + drop`, false, "argument 2 expected float, got int"},
+		{`true if 1 else "a" end 1 + drop`, false, "argument 2 expected str, got int"},
 
 		// match: kind patterns give the member of a union; arms are joined.
 		{`def f (int | [str] -- int) match int n : @n , list xs : @xs len end end 1 f wl`, true, ""},
@@ -213,7 +241,7 @@ func TestCoreChecker(t *testing.T) {
 		{`def f (int | [str] -- ) match list xs : @xs "a" append drop , _ : end end`, true, ""},
 		{`def f (int | null -- str) match int : "int" end end`, false, "non-exhaustive"},
 		{`def f (int | null -- str) match int : "int" , null : "null" end end`, true, ""},
-		{`true ([1]) (["x"]) iff match [value] : @value 1 + , _ : 0 end drop`, false, "the stack has (str int)"},
+		{`true ([1]) (["x"]) iff match [value] : @value 1 + , _ : 0 end drop`, false, "argument 2 expected str, got int"},
 		{`5 just match just v : @v , none : 0 end wl`, true, ""},
 		{`def k (int | str -- int | str) match int :> 1 + , str :> end end 1 k drop`, true, ""},
 		{`{'a': 1, 'b': "x"} match {'a': v} : @v 1 + wl , _ : end`, true, ""},
@@ -255,10 +283,10 @@ func TestCoreChecker(t *testing.T) {
 		// Dicts: literal keys read a label; runtime keys read above every label.
 		{`{a: 1, b: "x"} d! @d :a? 1 + wl`, true, ""},
 		{`{a: 1, b: "x"} d! @d "b" get ? len wl`, true, ""},
-		{`{a: 1, b: "x"} d! @d :b? 1 + wl`, false, "the stack has (str int)"},
+		{`{a: 1, b: "x"} d! @d :b? 1 + wl`, false, "argument 2 expected str, got int"},
 		{`{a: 1} "a" 0 getDef 1 + wl`, true, ""},
 		{`{a: 1, b: 2} values len wl`, true, ""},
-		{`{a: 1} as {a: int, *: str} k! "a" key! @k @key get ? "x" + drop`, false, "the stack has (int str)"}, // H1
+		{`{a: 1} as {a: int, *: str} k! "a" key! @k @key get ? "x" + drop`, false, "argument 2 expected int, got str"}, // H1
 		{`{a: 1} as {a: int, *: str} k! @k "b" get ? "x" + drop`, true, ""},
 		{`{} "a" 1 set "b" "x" set d! @d :a? 1 + wl @d :b? len wl`, true, ""},
 		{`{a: 1} d! @d "a" "x" set drop`, false, "'set' expected int"},

@@ -1691,13 +1691,13 @@ func (c *coreChecker) call(sigs []coreSig, tok Token) {
 		if (tok.Type == EQUALS || tok.Type == NOTEQUAL) && c.equality(tok) {
 			return
 		}
-		hint := "the stack has " + c.formatSlots(c.topSlots(sigs)) + "; " + c.formatCandidates(sigs)
+		hint := c.overloadHint(sigs)
 		if c.fitsIfNew(sigs) {
-			hint += "; " + storedHint
+			hint += "\n\n" + storedHint
 		}
 		for _, s := range c.topSlots(sigs) {
 			if h := c.originHint(s); h != "" {
-				hint += "; " + h
+				hint += "\n\n" + h
 			}
 		}
 		c.errs = append(c.errs, TypeError{Kind: TErrNoMatchingOverload, Pos: tok, Hint: hint})
@@ -1964,6 +1964,16 @@ func (c *coreChecker) mayFit(sig *coreSig) bool {
 // argsFit reports whether the stack's top fits sig's inputs, unifying as
 // it goes; the caller rolls back.
 func (c *coreChecker) argsFit(sig *coreSig) bool {
+	return c.tryArgs(sig, nil)
+}
+
+// On the error path, remember the first rejected argument of each candidate.
+type overloadMiss struct {
+	arg       int // one-based
+	want, got string
+}
+
+func (c *coreChecker) tryArgs(sig *coreSig, miss *overloadMiss) bool {
 	n := len(sig.ins)
 	if len(c.stack)-c.floor < n {
 		return false
@@ -1976,7 +1986,18 @@ func (c *coreChecker) argsFit(sig *coreSig) bool {
 		if !ok {
 			return
 		}
-		if c.waiting(c.stack[base+i]) != nil {
+		slot := c.stack[base+i]
+		if miss != nil {
+			// Take the expected type before a failed unification can
+			// partially bind it. Keep names for unsolved generics.
+			miss.arg = i + 1
+			miss.want = c.format(c.rel.SubstParams(sig.ins[i], c.namedParams(sig, gens)))
+			miss.got = c.format(slot.t)
+		}
+		if c.waiting(slot) != nil {
+			if miss != nil {
+				miss.got = "quotation"
+			}
 			// A quote literal fits a quote parameter, a union with one
 			// quote member, or a bare generic; its body is checked once a
 			// candidate is chosen. A parameter that only mentions a
@@ -1985,7 +2006,7 @@ func (c *coreChecker) argsFit(sig *coreSig) bool {
 			ok = c.arena.nodes[w].Kind == TKVar || c.literalQuote(w) != TidNothing
 			return
 		}
-		ok = c.check(c.stack[base+i], want)
+		ok = c.check(slot, want)
 	})
 	return ok
 }
@@ -3050,18 +3071,87 @@ func (c *coreChecker) formatSlots(ss []coreSlot) string {
 	return "(" + strings.Join(parts, " ") + ")"
 }
 
+// namedParams keeps generic names in a signature, substituting any types
+// already determined by the other arguments during a trial.
+func (c *coreChecker) namedParams(sig *coreSig, gens []TypeId) []TypeId {
+	named := make([]TypeId, len(sig.gens))
+	for i, name := range sig.gens {
+		if gens != nil && !c.hasVars(gens[i]) {
+			named[i] = c.subst.Apply(c.arena, gens[i])
+		} else {
+			named[i] = c.arena.MakeRigid(name)
+		}
+	}
+	return named
+}
+
+func (c *coreChecker) formatInputs(sig *coreSig) string {
+	named := c.namedParams(sig, nil)
+	ins := make([]TypeId, len(sig.ins))
+	for j, t := range sig.ins {
+		ins[j] = c.rel.SubstParams(t, named)
+	}
+	return c.formatTypes(ins)
+}
+
 func (c *coreChecker) formatCandidates(sigs []coreSig) string {
 	parts := make([]string, len(sigs))
 	for i := range sigs {
-		named := make([]TypeId, len(sigs[i].gens))
-		for g, name := range sigs[i].gens {
-			named[g] = c.arena.MakeRigid(name)
-		}
-		ins := make([]TypeId, len(sigs[i].ins))
-		for j, t := range sigs[i].ins {
-			ins[j] = c.rel.SubstParams(t, named)
-		}
-		parts[i] = c.formatTypes(ins)
+		parts[i] = c.formatInputs(&sigs[i])
 	}
 	return "it takes " + strings.Join(parts, " or ")
+}
+
+// Replay failed trials, including candidates skipped by mayFit. As in
+// overload selection, a waiting quotation is never checked here.
+func (c *coreChecker) overloadHint(sigs []coreSig) string {
+	top := c.topSlots(sigs)
+	misses := make([]overloadMiss, len(sigs))
+	forms := make([]string, len(sigs))
+	width := 0
+	sameArg, sameWant := true, true
+	for i := range sigs {
+		if len(sigs[i].ins) != len(top) {
+			// No common numbering for arguments of different arities.
+			return "the stack has " + c.formatSlots(top) + "; " + c.formatCandidates(sigs)
+		}
+		cp := c.checkpoint()
+		c.tryArgs(&sigs[i], &misses[i])
+		c.rollback(cp)
+		sameArg = sameArg && misses[i].arg == misses[0].arg
+		sameWant = sameWant && misses[i].want == misses[0].want
+		forms[i] = c.formatInputs(&sigs[i])
+		width = max(width, utf8.RuneCountInString(forms[i]))
+	}
+	var b strings.Builder
+	first := misses[0]
+	if sameArg {
+		fmt.Fprintf(&b, "Argument %d has type %s, but ", first.arg, first.got)
+		switch {
+		case sameWant:
+			fmt.Fprintf(&b, "every overload expects %s.", first.want)
+		case len(sigs) == 2:
+			b.WriteString("neither overload accepts it:\n\n")
+		default:
+			b.WriteString("no overload accepts it:\n\n")
+		}
+	}
+	if !sameArg || !sameWant {
+		for i, m := range misses {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(&b, "    %-*s  ", width, forms[i])
+			if !sameArg {
+				fmt.Fprintf(&b, "argument %d ", m.arg)
+			}
+			fmt.Fprintf(&b, "expected %s, got %s", m.want, m.got)
+		}
+	}
+	for i, s := range top {
+		if c.waiting(s) != nil {
+			fmt.Fprintf(&b, "\n\nThe quotation in argument %d has not been type checked.", i+1)
+		}
+	}
+	return b.String()
 }

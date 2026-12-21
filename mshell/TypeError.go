@@ -159,7 +159,7 @@ func (e TypeError) Format(arena *TypeArena, names *NameTable) string {
 	case TErrNonExhaustiveMatch:
 		fmt.Fprintf(&sb, "non-exhaustive match: %s", e.Hint)
 	case TErrNoMatchingOverload:
-		fmt.Fprintf(&sb, "no matching overload for '%s': %s", e.Pos.Lexeme, e.Hint)
+		fmt.Fprintf(&sb, "no matching overload for '%s'.\n\n%s", e.Pos.Lexeme, e.Hint)
 	case TErrAmbiguousTyping:
 		fmt.Fprintf(&sb, "ambiguous typing — add an annotation to disambiguate: %s", e.Hint)
 	case TErrDebugDump:
