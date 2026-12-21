@@ -1,1 +1,4 @@
-type error at line 1, column 7: no matching overload for 'mod': the stack has (int str); it takes (int int) or (float float)
+type error at line 1, column 7: no matching overload for 'mod'.
+
+    (int int)      argument 2 expected int, got str
+    (float float)  argument 1 expected float, got int
