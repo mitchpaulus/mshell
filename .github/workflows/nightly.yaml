@@ -1,0 +1,51 @@
+name: Nightly
+on:
+  push:
+    branches:
+      - main
+
+# Serialize updates to the shared tag and release assets.
+concurrency:
+  group: nightly-release
+  queue: max
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        cache-dependency-path: go.sum
+        go-version-file: 'go.mod'
+
+    - name: Build mshell
+      run: cd mshell && go build -o mshell
+
+    - name: Set Go PATH
+      run: realpath ./mshell >> "$GITHUB_PATH"
+
+    - name: Build release archives
+      run: cd mshell && mshell build_for_release.msh
+
+    - name: Move nightly tag to the built commit
+      run: git push --force origin "$GITHUB_SHA:refs/tags/nightly"
+
+    - name: Update Nightly release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: nightly
+        name: Nightly
+        body: Built from main at ${{ github.sha }}.
+        prerelease: true
+        make_latest: false
+        overwrite_files: true
+        fail_on_unmatched_files: true
+        files: |
+          mshell/bin/*tar.gz
