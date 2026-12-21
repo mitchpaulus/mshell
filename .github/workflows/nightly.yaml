@@ -1,0 +1,53 @@
+name: Nightly
+on:
+  push:
+    branches:
+      - main
+
+# Serialize updates to the shared tag and release assets.
+concurrency:
+  group: nightly-release
+  queue: max
+
+jobs:
+  nightly:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+    - uses: actions/checkout@v6
+
+    - name: Set up Go
+      uses: actions/setup-go@v6
+      with:
+        cache-dependency-path: go.sum
+        go-version-file: 'go.mod'
+
+    - name: Build mshell
+      run: cd mshell && go build -o mshell
+
+    - name: Set Go PATH
+      run: realpath ./mshell >> "$GITHUB_PATH"
+
+    - name: Build release archives
+      run: cd mshell && mshell build_for_release.msh
+
+    - name: Move nightly tag to the built commit
+      run: git push --force origin "$GITHUB_SHA:refs/tags/nightly"
+
+    - name: Update Nightly release
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        shopt -s failglob
+        assets=(mshell/bin/*.tar.gz)
+        notes="Built from main at $GITHUB_SHA."
+        if gh release view nightly > /dev/null; then
+          gh release upload nightly "${assets[@]}" --clobber
+          gh release edit nightly --notes "$notes" --prerelease
+        else
+          gh release create nightly "${assets[@]}" --verify-tag \
+            --title Nightly --notes "$notes" --prerelease
+        fi
