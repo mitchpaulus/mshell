@@ -38,14 +38,16 @@ jobs:
       run: git push --force origin "$GITHUB_SHA:refs/tags/nightly"
 
     - name: Update Nightly release
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: nightly
-        name: Nightly
-        body: Built from main at ${{ github.sha }}.
-        prerelease: true
-        make_latest: false
-        overwrite_files: true
-        fail_on_unmatched_files: true
-        files: |
-          mshell/bin/*tar.gz
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        shopt -s failglob
+        assets=(mshell/bin/*.tar.gz)
+        notes="Built from main at $GITHUB_SHA."
+        if gh release view nightly > /dev/null; then
+          gh release upload nightly "${assets[@]}" --clobber
+          gh release edit nightly --notes "$notes" --prerelease
+        else
+          gh release create nightly "${assets[@]}" --verify-tag \
+            --title Nightly --notes "$notes" --prerelease
+        fi
