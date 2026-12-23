@@ -1535,6 +1535,7 @@ end wl # Output: 11
 ## Binary Functions
 
 Binary values support `len` (byte count), `+` (join), and indexes and slices as on strings, including negative ones (`-16:` is the last 16 bytes).
+`take` and `skip` give the first `n` bytes and the bytes after them.
 Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes so far on each join.
 `str` on a binary gives its bytes as lowercase hexadecimal.
 
@@ -1609,7 +1610,7 @@ Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes s
 - `linearSearchIndex`: Return the zero-based index of the first element that satisfies the predicate, or `none` if nothing matches. `([a] (a -- bool) -- Maybe[int])`
 - `any`: Check if any element in list satisfies a condition, `([a] (a -- bool) -- bool)`
 - `all`: Check if all elements in list satisfy a condition, `([a] (a -- bool) -- bool)`
-- `skip`: Skip first n elements of list, or first n characters of string. `(list int -- list)` / `(str int -- str)`
+- `skip`: Skip first n elements of list, first n characters of string, or first n bytes of binary. `(list int -- list)` / `(str int -- str)` / `(binary int -- binary)`
 - `uniq`: Remove duplicate elements from list. Works for all non-compound types. `([a] -- [a])`
 - `zip`: Zip two lists together. If the two list are different lengths, resulting list will be the same length as the shorter of the two lists. `([a] [b] (a b -- c) -- [c])`
 - `concat`: Flatten list of lists one level. Useful for things like a `flatMap`, which can be defined like `map concat`. `([[a]] -- [a])`
@@ -1619,7 +1620,7 @@ Joining onto a binary in a loop (`@acc @chunk + acc!`) does not copy the bytes s
 - `groupBy`: Groups items of a list into a dictionary based on a key function. The key function should take each item as input and produce a string.
   The output is a dictionary with the unique keys and values that are lists of the corresponding items. `([a] (a -- str) -- dict)`
 - `listToDict`: Transform a list into a dictionary with a key and value selector function. `([a] (a -- b) (a -- c) -- { b: c })`
-- `take`: Take the first `n` number of elements from list, or first n characters of string. `([a] int -- [a])` / `(str int -- str)`
+- `take`: Take the first `n` number of elements from list, first n characters of string, or first n bytes of binary. `([a] int -- [a])` / `(str int -- str)` / `(binary int -- binary)`
 - `repeat`: Build a list by repeating the value the requested number of times. `(a int -- [a])`
 - `chunk`: Group a list into consecutive sublists of size `n`. The final chunk may be shorter if the list length isn't divisible by `n`. A size of 0 or less is an error. `([a] int -- [[a]])`
 - `pop`: Remove the final element from the list in place and return it as a Maybe (`none` for the empty list). The list is mutated, not pushed. `([a] -- Maybe[a])`
