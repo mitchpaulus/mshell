@@ -8,9 +8,9 @@
       "id": "3affc76a",
       "name": "Page 1",
       "view": {
-        "x": 49.042991638183594,
-        "y": 356.59881591796875,
-        "zoom": 0.924077033996582
+        "x": -53.62901306152344,
+        "y": 210.38706970214844,
+        "zoom": 0.763700008392334
       },
       "nodes": [
         {
@@ -84,6 +84,15 @@
           "width": 576.0,
           "height": null,
           "source": "#table(\n  columns: (2fr, 1fr, 1fr),\n  [*File*], [*May import by path?*], [*May import by hash?*],\n  [The script you run], [yes], [yes],\n  [A file reached only through path imports, at any depth], [yes], [yes],\n  [A file reached through a hash, and everything below it], [no], [yes],\n)"
+        },
+        {
+          "id": "9e2cd771",
+          "type": "typst",
+          "x": 304.0,
+          "y": 352.0,
+          "width": 320.0,
+          "height": null,
+          "source": "= Libraries\n\nWant to be a \"single file\" distribution model, even if the author works in multiple.\n\nhttps://www.sqlite.org/sqlar.html"
         }
       ]
     }
