@@ -143,6 +143,26 @@ func TestFmListingWaitsForKeys(t *testing.T) {
 	}
 }
 
+// A read of the directory we left can end between the two keys of yy,
+// after a read of this directory has already been held.
+func TestFmLateReadDuringCopy(t *testing.T) {
+	fm := fmTestManager(t, "", "a", "b", "c")
+	feedInput(fm, "j", "y")
+	old := t.TempDir()
+	fm.listing.reading[old], fm.listing.reading[fm.currentDir] = true, true
+	fm.arriveListing(listingRead{dir: fm.currentDir, entries: fm.entries[1:]})
+	stopped := false
+	fm.arriveListing(listingRead{dir: old, watch: &dirWatch{stopWatch: func() { stopped = true }}})
+	if !stopped || fm.listing.reading[old] {
+		t.Fatal("the old read was not retired")
+	}
+	feedInput(fm, "y")
+	fm.takeHeldListing()
+	if !holds(filepath.Join(fm.currentDir, "b"))(&fm.share.contents) || fm.currentName() != "b" || len(fm.entries) != 2 {
+		t.Fatalf("copied %q, listing %v, cursor on %q", clipboardText(&fm.share.contents), names(fm), fm.currentName())
+	}
+}
+
 // slowReads reads directories as a file manager does, but the reads of those
 // that slow accepts wait until release is called.
 func slowReads(t *testing.T, slow func(dir string) bool) (read func(string) ([]os.DirEntry, error), release func()) {
@@ -264,7 +284,11 @@ func TestFmSharesClipboard(t *testing.T) {
 	if got := fileText(t, shared, bookmarksFileName); got != "b /before\nx "+dir+"\n" {
 		t.Errorf("bookmarks file %q", got)
 	}
-	if _, err := os.Lstat(hubSocketPath(shared)); err == nil {
+	socket, err := hubSocketPath(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(socket); err == nil {
 		t.Error("the socket is left")
 	}
 }

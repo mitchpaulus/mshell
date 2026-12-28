@@ -22,7 +22,7 @@ Init ==
 
 Spoil(listing) == IF listing = "good" THEN "bad" ELSE listing
 
-\* Any program changes a directory. The system reports it if it is watched.
+\* Any program changes a directory. Watcher.tla checks delivery separately.
 Change(d) ==
     /\ reported' = (reported \/ watched = d)
     /\ read' = [read EXCEPT ![d] = Spoil(@)]
@@ -43,7 +43,8 @@ Read ==
     /\ read' = [read EXCEPT ![dir] = "good"]
     /\ UNCHANGED <<dir, shownDir, shown>>
 
-\* A read ends. Show it if the pane is still on that directory.
+\* A read ends. PendingKeys.tla checks deferral until a sequence ends.
+\* Here Done means the result is released, assuming pending keys finish.
 Done(d) ==
     /\ read[d] # "none" /\ read' = [read EXCEPT ![d] = "none"]
     /\ IF d = dir THEN shownDir' = d /\ shown' = read[d]

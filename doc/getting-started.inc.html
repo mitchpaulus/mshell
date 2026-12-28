@@ -826,6 +826,8 @@ The selection lasts while the file manager runs.
 <p>
 Every file manager you have open shows the same file-manager clipboard and the same bookmarks, and a change in one shows in the others at once.
 Both are kept after the last one ends: what was cut until it is pasted, what was copied until you clear the clipboard.
+If a change could not be saved or the file manager is still waiting for confirmation after two seconds when you quit,
+it prints a warning on standard error.
 </p>
 
 <p>

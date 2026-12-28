@@ -6,10 +6,28 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/windows"
 )
+
+// Use the user's temporary directory and its short name when available.
+func shortHubDir() (string, error) {
+	dir := filepath.Join(os.TempDir(), "msh-fm")
+	if err := ensureHistoryDir(dir); err != nil {
+		return "", err
+	}
+	path, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return "", err
+	}
+	var buf [windows.MAX_PATH]uint16
+	if n, err := windows.GetShortPathName(path, &buf[0], uint32(len(buf))); err == nil && n < uint32(len(buf)) {
+		dir = windows.UTF16ToString(buf[:n])
+	}
+	return dir, nil
+}
 
 // lockFile takes the lock that is the file at path, and waits for it if it
 // is taken. The system releases it when the process ends.

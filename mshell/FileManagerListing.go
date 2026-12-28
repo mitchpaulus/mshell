@@ -59,6 +59,9 @@ type listingRead struct {
 
 // stopWatching stops watching the directories shown.
 func (fm *FileManager) stopWatching() {
+	if held := fm.listing.held; held != nil {
+		held.watch.stop()
+	}
 	fm.listing.watch.stop()
 	fm.previewWatch.stop()
 	fm.listing.watcher.close()
@@ -163,8 +166,13 @@ func readFmDirectory(dir string) ([]os.DirEntry, error) {
 
 // arriveListing takes a read that ended while the UI loop waited.
 func (fm *FileManager) arriveListing(read listingRead) {
+	// A held read stays in reading, so only another directory can finish
+	// meanwhile. Retire that read without disturbing the saved cursor.
+	if read.dir != fm.listing.dir {
+		fm.takeListing(read)
+		return
+	}
 	if fm.keys.n > 0 {
-		fm.takeHeldListing()
 		fm.listing.held = &read
 		return
 	}

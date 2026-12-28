@@ -200,8 +200,11 @@ func TestHubCannotSave(t *testing.T) {
 	a.edit(copies("/kept"))
 	b := startSharePane(t, dir)
 	b.wait("copy", holds("/kept"))
-	// In the way of the file that replaces the clipboard's.
-	block := filepath.Join(dir, clipboardFileName+".new")
+	// A directory cannot be replaced by the clipboard file.
+	block := filepath.Join(dir, clipboardFileName)
+	if err := os.Remove(block); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Mkdir(block, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -210,12 +213,110 @@ func TestHubCannotSave(t *testing.T) {
 	if !strings.Contains(b.problems[0], "cannot save") {
 		t.Errorf("problem %q", b.problems[0])
 	}
+	// Quit immediately, without taking the failed answer in the UI.
+	c := startSharePane(t, dir)
+	c.edit(copies("/last"))
+	if c.close() {
+		t.Error("a rejected final edit counted as saved")
+	}
+	<-c.link.done
 	os.Remove(block)
 	b.edit(copies("/works"))
+	if b.close() {
+		t.Error("a later edit hid the earlier rejection at shutdown")
+	}
+	<-b.link.done
 	a.wait("later copy", func(c *fmContents) bool { return holds("/kept", "/works")(c) && !holds("/lost")(c) })
 	a.leave()
-	b.leave()
 	waitHubEnd(t, dir)
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.new")); len(left) != 0 {
+		t.Errorf("failed save left %v", left)
+	}
+}
+
+// The writer may still have the initial snapshot queued when several
+// edits arrive. Its one reply must agree with every edit it acknowledges.
+func TestHubCoalescedAnswer(t *testing.T) {
+	here, there := net.Pipe()
+	defer there.Close()
+	p := &hubPane{conn: here, wake: make(chan struct{}, 1)}
+	h := newHub(t.TempDir(), &fmContents{})
+	h.panes[p] = true
+	p.tell(h.encoded, false, "")
+	h.apply(p, copies("/first"))
+	p.tell(h.encoded, true, "cannot save")
+	h.apply(p, copies("/last"))
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go p.write(stopped)
+	there.SetReadDeadline(time.Now().Add(2 * time.Second))
+	frame, err := readShareFrame(there)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := shareReader{b: frame}
+	n, problem, state := r.number(), r.string(), r.contents()
+	if r.bad || n != 3 || problem != "cannot save" || !holds("/first", "/last")(&state) {
+		t.Fatalf("handled %d, problem %q, clipboard %q", n, problem, clipboardText(&state))
+	}
+}
+
+// Each edit overwrites one bookmark with its sequence number. The writer
+// can skip intermediate replies, but every reply it sends must match.
+func TestHubConcurrentAnswers(t *testing.T) {
+	here, there := net.Pipe()
+	defer there.Close()
+	p := &hubPane{conn: here, wake: make(chan struct{}, 1)}
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go p.write(stopped)
+	const edits = 4096
+	go func() {
+		c := fmContents{bookmarks: map[byte]string{}}
+		for i := 1; i <= edits; i++ {
+			c.bookmarks['a'] = fmt.Sprint(i)
+			p.tell(encodeContents(&c), true, "")
+		}
+	}()
+	there.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		frame, err := readShareFrame(there)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := shareReader{b: frame}
+		n, problem, state := r.number(), r.string(), r.contents()
+		if r.bad || problem != "" || state.bookmarks['a'] != fmt.Sprint(n) {
+			t.Fatalf("acknowledged %d with bookmark %q, problem %q", n, state.bookmarks['a'], problem)
+		}
+		if n == edits {
+			return
+		}
+	}
+}
+
+func TestHubLongHistoryPath(t *testing.T) {
+	root := t.TempDir()
+	open := func(name string) {
+		dir := filepath.Join(root, strings.Repeat(name, 110))
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		p := startSharePane(t, dir)
+		t.Cleanup(func() {
+			p.leave()
+			waitHubEnd(t, dir)
+		})
+		other := startSharePane(t, dir)
+		defer other.leave()
+		p.edit(copies(name))
+		other.wait("copy", holds(name))
+		if got := fileText(t, dir, clipboardFileName); got != "copy\t"+name+"\n" {
+			t.Fatalf("clipboard %q", got)
+		}
+	}
+	open("a")
+	open("b")
 }
 
 // Without a hub a file manager works on its own, says why, and tries again
@@ -306,6 +407,9 @@ func TestHubGoesAway(t *testing.T) {
 func TestReplaceFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file")
+	if err := os.WriteFile(path+".new", []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	for _, text := range []string{"first", "", "third"} {
 		if err := replaceFile(path, text); err != nil {
 			t.Fatal(err)
@@ -326,7 +430,10 @@ func TestReplaceFile(t *testing.T) {
 	if err != nil || info.Mode()&os.ModeSymlink == 0 || fileText(t, dir, "file") != "through" {
 		t.Fatalf("the link was replaced: %v, %v", info, err)
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, "*.new")); len(left) > 0 {
+	if got := fileText(t, dir, "file.new"); got != "unrelated" {
+		t.Errorf("overwrote another file with %q", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".fm-*.new")); len(left) > 0 {
 		t.Errorf("left %v", left)
 	}
 }

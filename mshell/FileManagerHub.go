@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -38,11 +39,23 @@ const (
 // hubSocketPath is where the hub for the files in dir listens. The name has
 // the computer's, since a home directory can be shared between computers
 // and a socket cannot.
-func hubSocketPath(dir string) string {
+func hubSocketPath(dir string) (string, error) {
 	host, _ := os.Hostname()
 	h := fnv.New32a()
 	h.Write([]byte(host))
-	return filepath.Join(dir, fmt.Sprintf("fm-hub-%d-%08x.sock", hubProtocol, h.Sum32()))
+	path := filepath.Join(dir, fmt.Sprintf("fm-hub-%d-%08x.sock", hubProtocol, h.Sum32()))
+	// Leave room for the terminating NUL even on macOS (104 bytes).
+	if len(path) < 104 {
+		return path, nil
+	}
+	// Only the socket moves. Keep the locks beside the data, and give
+	// different history directories different names in the private directory.
+	short, err := shortHubDir()
+	if err != nil {
+		return "", err
+	}
+	id := sha256.Sum256([]byte(path))
+	return filepath.Join(short, fmt.Sprintf("%x", id[:16])), nil
 }
 
 // ----- Joining -----
@@ -50,12 +63,19 @@ func hubSocketPath(dir string) string {
 // joinHub connects to the hub for the files in dir, and starts it if there
 // is none. A lock makes this one step, so two panes do not both start one.
 func joinHub(dir string) (net.Conn, error) {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
 	unlock, err := lockFile(filepath.Join(dir, "fm-join.lock"))
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
-	socket := hubSocketPath(dir)
+	socket, err := hubSocketPath(dir)
+	if err != nil {
+		return nil, err
+	}
 	if conn, err := net.Dial("unix", socket); err == nil {
 		return conn, nil
 	}
@@ -138,7 +158,10 @@ func openHub(dir string) (listener net.Listener, contents *fmContents, unlock fu
 	if contents, err = loadContents(dir); err != nil {
 		return nil, nil, nil, err
 	}
-	socket := hubSocketPath(dir)
+	socket, err := hubSocketPath(dir)
+	if err != nil {
+		return nil, nil, nil, err
+	}
 	// One left by a hub that crashed.
 	if err = os.Remove(socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, nil, err
@@ -204,7 +227,7 @@ func (h *hub) serve(listener net.Listener) {
 				h.apply(e.pane, *e.edit)
 			default:
 				h.panes[e.pane] = true
-				e.pane.tell(h.encoded)
+				e.pane.tell(h.encoded, false, "")
 			}
 		}
 	}
@@ -260,32 +283,27 @@ func (h *hub) apply(from *hubPane, e shareEdit) {
 	if err := saveContents(h.dir, h.contents, e.kind); err != nil {
 		contents := (&shareReader{b: h.encoded}).contents()
 		h.contents = &contents
-		from.answer("cannot save: " + err.Error())
-		from.tell(h.encoded)
+		from.tell(h.encoded, true, "cannot save: " + err.Error())
 		return
 	}
 	h.encoded = encodeContents(h.contents)
-	from.answer("")
 	for p := range h.panes {
-		p.tell(h.encoded)
+		p.tell(h.encoded, p == from, "")
 	}
 }
 
-// answer notes that an edit of the pane was handled.
-func (p *hubPane) answer(problem string) {
+// tell publishes a snapshot and its acknowledgement together. Otherwise a
+// writer already awake can acknowledge an edit with the previous snapshot.
+// Keep a rejection until sent, even if a later snapshot replaces this one.
+func (p *hubPane) tell(encoded []byte, answer bool, problem string) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.handled++
+	p.encoded = encoded
+	if answer {
+		p.handled++
+	}
 	if problem != "" {
 		p.problem = problem
 	}
-}
-
-// tell has the contents sent to the pane, in place of any not sent yet. It
-// does not wait, so a pane that is stuck holds up nothing.
-func (p *hubPane) tell(encoded []byte) {
-	p.mu.Lock()
-	p.encoded = encoded
 	p.mu.Unlock()
 	signalOnce(p.wake)
 }
@@ -396,21 +414,26 @@ func replaceFile(path string, text string) error {
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
 	}
-	next := path + ".new"
-	file, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	file, err := os.CreateTemp(filepath.Dir(path), ".fm-*.new")
 	if err != nil {
 		return err
 	}
+	next := file.Name()
 	_, err = file.WriteString(text)
+	if err == nil {
+		err = file.Chmod(mode)
+	}
 	if err == nil {
 		err = file.Sync()
 	}
 	if closeErr := file.Close(); err == nil {
 		err = closeErr
 	}
-	if err == nil {
-		err = os.Rename(next, path)
+	if err != nil {
+		os.Remove(next)
+		return err
 	}
+	err = os.Rename(next, path)
 	// On Windows a rename fails while another program, such as a virus
 	// scanner, has the file open. They do not keep it open for long.
 	for wait := 20 * time.Millisecond; err != nil && renameMayWork(err) && wait < 400*time.Millisecond; wait *= 2 {

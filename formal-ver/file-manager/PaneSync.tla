@@ -5,7 +5,8 @@
 
 Panes == {"a", "b"}
 
-\* Each pane makes one edit, named after it. Contents are the edits in them.
+\* This model checks hub lifetime with one additive edit per pane.
+\* Replies.tla checks acknowledgements, save errors and graceful shutdown.
 VARIABLES
     alive,  \* the panes still running
     hubs,   \* the hubs running, each named after the pane that started it
@@ -57,7 +58,7 @@ Tell(p) ==
     /\ conn[p] \in hubs /\ view' = [view EXCEPT ![p] = held[conn[p]]]
     /\ UNCHANGED <<alive, hubs, conn, made, held, file>>
 
-\* A pane quits or crashes, at any point. The hub does not notice, except
+\* A pane disappears at any point. The hub does not notice, except
 \* that it may choose to stop after the last one.
 Stop(p) ==
     /\ p \in alive /\ alive' = alive \ {p}

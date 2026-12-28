@@ -69,4 +69,17 @@ mistake ListingMistakes Done ClearLate PROPERTY Convergence & pids="$pids $!"
 mistake ListingMistakes Done ShowAny INVARIANT Matches & pids="$pids $!"
 mistake ListingMistakes Read OneRead PROPERTY Convergence & pids="$pids $!"
 finish
+
+model PendingKeys & pids="$pids $!"
+mistake PendingKeysMistakes Retire FlushOnLateRead INVARIANT SameTarget & pids="$pids $!"
+model Watcher & pids="$pids $!"
+mistake WatcherMistakes Take WaitForMore PROPERTY Delivery & pids="$pids $!"
+finish
+
+model Replies & pids="$pids $!"
+mistake RepliesMistakes Publish SplitAnswer INVARIANT Coherent & pids="$pids $!"
+mistake RepliesMistakes Publish DropProblem INVARIANT Coherent & pids="$pids $!"
+mistake RepliesMistakes Close IgnoreRejection INVARIANT CleanExit & pids="$pids $!"
+mistake RepliesMistakes Receive ForgetFailure INVARIANT CleanExit & pids="$pids $!"
+finish
 exit "$status"

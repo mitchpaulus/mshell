@@ -124,15 +124,14 @@ func (w *dirWatcher) run() {
 			w.end()
 			return
 		}
-		hit = w.take(buf[:n], hit)
-		// A read that fills much of buf may have left more.
-		if n > len(buf)/2 || len(hit) == 0 {
+		// Even a full batch can be the last. Report before blocking again.
+		hit = w.take(buf[:n], hit[:0])
+		if len(hit) == 0 {
 			continue
 		}
 		for _, d := range hit {
 			d.report()
 		}
-		hit = hit[:0]
 		time.Sleep(watchPause)
 	}
 }

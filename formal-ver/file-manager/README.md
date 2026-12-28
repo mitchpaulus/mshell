@@ -2,7 +2,10 @@
 
 - [FileManager.tla](FileManager.tla): the event loop of one file manager.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
+- [Replies.tla](Replies.tla) checks what a pane can infer from a reply and when it may quit without a warning.
 - [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
+- [PendingKeys.tla](PendingKeys.tla) checks that a key sequence acts on the intended entry.
+- [Watcher.tla](Watcher.tla) checks delivery of changes from the Linux directory watcher.
 
 ## Run the checks
 
@@ -10,7 +13,11 @@ Run `./check.sh` with Java and a [TLA+ tools jar](https://github.com/tlaplus/tla
 It uses `~/.local/share/tlaplus/tla2tools.jar`, or the absolute path in `TLA2TOOLS`.
 
 It checks each model.
-Then it swaps in each wrong step from [Mistakes.tla](Mistakes.tla), [PaneSyncMistakes.tla](PaneSyncMistakes.tla) and [ListingMistakes.tla](ListingMistakes.tla), and requires the check to fail.
+Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
+
+TLC checks finite models. It does not run the Go code or establish that the Go code implements each step.
+The tables below pair the new counterexamples with Go regression tests.
+Run those from `mshell/` with `go test -run 'Test(FmLateReadDuringCopy|DirWatchLastLargeBatch|HubConcurrentAnswers|HubCoalescedAnswer|HubCannotSave|HubLongHistoryPath|ReplaceFile)'` on Linux.
 
 ## Event loop
 
@@ -87,11 +94,39 @@ Only the hub uses the file, which is there so that the contents outlive it.
   The hub also holds a lock of its own while it runs, so there is one at most even if someone removes its socket.
   If hubs keep going away, or none can start, the pane says so, works on its own, and tries again at its next edit.
 
-### What is left out
+### Replies and closing a pane
 
-- Removing entries. If a hub crashes after saving an edit but before confirming it, the edit is made twice.
-  That only matters if another pane undid it in between.
-- A hub that hangs without stopping. Panes keep working, but do not see each other's edits.
+`PaneSync` checks hub lifetime with one additive edit per pane.
+Its `Stop` can happen at any point, including a crash.
+`EditProgress` therefore allows an edit to disappear when its pane stops.
+
+In `Replies`, one pane copies a path and clears the clipboard, and another pane can cut that path.
+The hub can reject edits, replace a queued reply while another is in flight, or restart once and receive unconfirmed edits again.
+The model keeps the history behind each snapshot so it can check which edits the snapshot covers, even after an overwrite.
+The actual file and messages hold the current contents.
+
+- `Coherent` checks that a reply covers every edit it retires or reports the rejection.
+  In `hubPane.tell`, the count, snapshot and any outstanding error change under one lock.
+- `CleanExit` requires confirmation of every edit and no rejection when a pane quits without a warning.
+  In `shareLink.receive`, a rejection retires the edit and sets `saveFailed` for the rest of the session.
+- `QuitProgress` checks that closing ends.
+  A timeout can end the wait with a warning. A crash makes no promise about unsaved edits.
+
+| Mistake | What goes wrong | Go test |
+| --- | --- | --- |
+| SplitAnswer | A writer takes a new count with the preceding snapshot. | TestHubConcurrentAnswers |
+| DropProblem | A later snapshot replaces a queued error. | TestHubCoalescedAnswer |
+| IgnoreRejection | The last edit failed but the empty queue allows a silent exit. | TestHubCannotSave |
+| ForgetFailure | A later success hides an earlier failure at shutdown. | TestHubCannotSave |
+
+### Limits
+
+- Replay can still repeat a saved edit after another pane has changed the same path.
+  The checks establish which edits reached disk, with no guarantee of exactly-once delivery.
+- A hub can hang without stopping. Panes keep working, but do not see each other's edits.
+- File replacement and socket addresses depend on the OS.
+  `TestReplaceFile` checks that a save leaves an unrelated sibling file alone.
+  `TestHubLongHistoryPath` checks sharing and isolation when only the socket moves to a shorter path.
 
 ## Listings
 
@@ -121,6 +156,25 @@ A report only says that something changed, and the pane then reads the directory
 - After **Go**, the UI loop waits up to a quarter of a second for the read, so that keys typed ahead find the new listing.
 
 A previewed folder has a watch of its own, and its preview is made again after a report.
+
+### Assumptions behind the listing
+
+`Listing` assumes a watched change reaches the pane and that pending key sequences eventually finish.
+Two smaller models check the steps on either side of the read.
+
+`Watcher` follows events for the listing and preview through the kernel queue, a batch and the UI channels.
+Overflow reports both watches. With a reader that eventually runs and finishes its pause, `Delivery` requires a report after the last change.
+The UI may leave a previous report waiting, in which case that report covers the change too.
+
+`PendingKeys` lets a read of the current directory and one from an earlier directory finish between the two keys of `yy`.
+The current read stays in `reading` while held, so a second result must be from elsewhere.
+`SameTarget` checks the entry at the saved row when the second key runs.
+`ReleaseAfterKeys` checks that the held result is shown once the sequence ends.
+
+| Mistake | What goes wrong | Go test |
+| --- | --- | --- |
+| WaitForMore | A large final batch leaves the reader waiting for another event before reporting. | TestDirWatchLastLargeBatch |
+| FlushOnLateRead | A late read releases the held listing early and the saved row now names another file. | TestFmLateReadDuringCopy |
 
 ### What is left out
 

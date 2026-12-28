@@ -6,10 +6,18 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"syscall"
 
 	"golang.org/x/sys/unix"
 )
+
+// Use a fixed short parent even if TMPDIR is long. ensureHistoryDir checks
+// ownership, refuses symlinks and removes group and other permissions.
+func shortHubDir() (string, error) {
+	dir := "/tmp/msh-fm-" + strconv.Itoa(os.Geteuid())
+	return dir, ensureHistoryDir(dir)
+}
 
 // lockFile takes the lock that is the file at path, and waits for it if it
 // is taken. The system releases it when the process ends.

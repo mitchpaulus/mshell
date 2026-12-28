@@ -234,6 +234,9 @@ type shareLink struct {
 	latest *fmContents // told by the hub and not taken yet, or nil
 	// problem is what went wrong and was not taken yet, or nil.
 	problem error
+	// A rejected edit leaves pending, but must still count at shutdown,
+	// even if the UI took the error or a later edit succeeded.
+	saveFailed bool
 	// failed is set while there is no hub to connect to.
 	failed  bool
 	pending []shareEdit // the edits the hub has not confirmed
@@ -368,6 +371,7 @@ func (l *shareLink) receive(frame []byte) bool {
 	l.confirmed = handled
 	l.latest = &contents
 	if problem != "" {
+		l.saveFailed = true
 		l.problem = errors.New(problem)
 	}
 	signalOnce(l.news)
@@ -417,8 +421,8 @@ func (s *fmShare) take() error {
 	return problem
 }
 
-// close ends the link once the hub confirmed every edit. It reports false
-// if it did not, or not in time.
+// close waits for all answers, even after a rejection. It reports whether
+// every edit was saved in time.
 func (s *fmShare) close() bool {
 	l := s.link
 	if l == nil {
@@ -433,9 +437,10 @@ func (s *fmShare) close() bool {
 	signalOnce(l.wake) // if there was no hub, this tries once more
 	for tried := false; saved; {
 		l.mu.Lock()
-		left, failed := len(l.pending), l.failed
+		left, failed, rejected := len(l.pending), l.failed, l.saveFailed
 		l.mu.Unlock()
 		if left == 0 {
+			saved = !rejected
 			break
 		}
 		if failed && tried {

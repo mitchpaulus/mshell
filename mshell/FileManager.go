@@ -453,7 +453,7 @@ func (fm *FileManager) run() error {
 	fm.startSharing()
 	defer func() {
 		if !fm.share.close() {
-			fmt.Fprintln(os.Stderr, "The last changes to the file manager's clipboard or bookmarks were not saved.")
+			fmt.Fprintln(os.Stderr, "Some changes to the file manager's clipboard or bookmarks may not have been saved.")
 		}
 	}()
 	defer close(fm.ended)
