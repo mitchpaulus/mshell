@@ -15,24 +15,10 @@ var (
 	procReadConsoleInputW             = windows.NewLazySystemDLL("kernel32.dll").NewProc("ReadConsoleInputW")
 )
 
-// consoleInputRecord is INPUT_RECORD with its KEY_EVENT_RECORD part. Other
-// event types use the same 20 bytes differently; only key events are read.
-type consoleInputRecord struct {
-	eventType       uint16
-	_               uint16
-	keyDown         int32
-	repeatCount     uint16
-	virtualKeyCode  uint16
-	virtualScanCode uint16
-	unicodeChar     uint16
-	controlKeyState uint32
-}
-
 // INPUT_RECORD is 20 bytes; this fails to compile if the struct is not.
 var _ [20]byte = [unsafe.Sizeof(consoleInputRecord{})]byte{}
 
 const (
-	consoleKeyEvent  = 0x0001 // KEY_EVENT
 	waitTimedOut     = 0x0102 // WAIT_TIMEOUT
 	maxConsoleEvents = 128    // events read at a time
 )

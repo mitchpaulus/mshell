@@ -37,6 +37,27 @@ type sixelTerminal struct {
 	// 1 unless MSH_CELL_PIXELS says the real cells have a different shape
 	// than the reported ones. Zero also means 1.
 	pixelAspect float64
+	// The cell size found at the start, and the one the window had then,
+	// which is zero if the terminal gives the system no pixel size.
+	startCellW, startCellH   int
+	windowCellW, windowCellH int
+}
+
+// startFollowingWindow notes the window's cell size at the start, w and h.
+func (t *sixelTerminal) startFollowingWindow(w int, h int) {
+	t.startCellW, t.startCellH = t.cellW, t.cellH
+	t.windowCellW, t.windowCellH = w, h
+}
+
+// followWindow scales the cell size when the window's cells change size,
+// which they do when the font is zoomed. w and h are the window's cell size
+// now, or zeros.
+func (t *sixelTerminal) followWindow(w int, h int) {
+	if w <= 0 || h <= 0 || t.windowCellW <= 0 || t.windowCellH <= 0 {
+		return
+	}
+	t.cellW = max(1, t.startCellW*w/t.windowCellW)
+	t.cellH = max(1, t.startCellH*h/t.windowCellH)
 }
 
 // cellPixelsEnvVar names the environment variable that gives the real size

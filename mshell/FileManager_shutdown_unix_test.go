@@ -40,9 +40,7 @@ func TestStopPreviewLoopDoesNotWaitForBlockedPreview(t *testing.T) {
 	fm.ttyOut = out
 	fm.loadDirectory()
 	fm.startPreviewLoop()
-	fm.renderMu.Lock()
 	fm.schedulePreview()
-	fm.renderMu.Unlock()
 	select {
 	case <-started:
 	case <-time.After(2 * time.Second):

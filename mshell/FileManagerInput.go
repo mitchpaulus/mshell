@@ -99,8 +99,6 @@ func (fm *FileManager) handleNextInput() bool {
 // handleToken handles one token: a paste goes to the prompt line, and a
 // key to the bindings. It reports whether the file manager should end.
 func (fm *FileManager) handleToken(token TerminalToken) bool {
-	fm.renderMu.Lock()
-	defer fm.renderMu.Unlock()
 	now := time.Now()
 	switch t := token.(type) {
 	case EofTerminalToken:
@@ -866,14 +864,13 @@ func (fm *FileManager) readQuestionKey() (KeyCode, bool) {
 	}
 }
 
-// ask shows a question in a box over the screen and reads its answer.
-func (fm *FileManager) ask(lines []string) (KeyCode, bool) {
-	fm.asking = true
-	defer func() { fm.asking = false }()
+// ask shows a question in a box over the screen and reads its answer. The
+// screen is kept up to date meanwhile, with the lines the function then
+// gives.
+func (fm *FileManager) ask(lines func() []string) (KeyCode, bool) {
+	fm.question = lines
+	defer func() { fm.question = nil }()
 	fm.render()
-	var buf bytes.Buffer
-	fm.drawOverlayBox(&buf, lines)
-	fm.ttyOut.Write(buf.Bytes())
 	return fm.readQuestionKey()
 }
 
@@ -888,7 +885,7 @@ func answerRune(code KeyCode) rune {
 // askBookmark asks for a bookmark's key, and sets the bookmark to the
 // directory shown, or goes to it.
 func (fm *FileManager) askBookmark(set bool) {
-	code, ok := fm.ask(fm.bookmarkLines(set))
+	code, ok := fm.ask(func() []string { return fm.bookmarkLines(set) })
 	r := answerRune(code)
 	if !ok || r > 127 || !isBookmarkChar(byte(r)) {
 		return
@@ -950,9 +947,8 @@ func (fm *FileManager) takeTerminal() error {
 	fm.setBracketedPaste(true)
 	fm.setKittyKeys(true)
 	fm.hasTerminal = true
-	if cols, rows, err := term.GetSize(int(fm.ttyOut.Fd())); err == nil {
-		fm.rows, fm.cols = rows, cols
-	}
+	askForResizes(fm.stdInFd)
+	fm.updateSize()
 	return nil
 }
 

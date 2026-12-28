@@ -18,7 +18,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -57,6 +56,12 @@ type imagePreview struct {
 type folderStateRequest struct {
 	dir   string
 	names []string
+}
+
+// folderState is the sync status of a folder.
+type folderState struct {
+	path  string
+	state cloudFileState
 }
 
 // folderStateRenderInterval limits how often arriving folder states redraw the screen.
@@ -202,6 +207,7 @@ type FileManager struct {
 	// while rendering, so a background worker fills this map by folder path.
 	folderCloudStates     map[string]cloudFileState
 	folderStateReqCh      chan folderStateRequest
+	folderStateChan       chan []folderState // what the worker found
 	folderStatesRequested bool // the current listing's folders were sent to the worker
 
 	// File sizes in bytes by path, -1 when the size cannot be read. Filled as
@@ -223,9 +229,8 @@ type FileManager struct {
 	previewCache  map[string][]string // cached preview lines per file path
 	previewReqCh  chan previewRequest  // sends requests to the preview worker
 	previewChan   chan previewResult   // receives results from the preview worker
-	previewDone   chan struct{}        // closed, under renderMu, to shut down background goroutines
-	previewWG     sync.WaitGroup       // the preview receiver; the workers are not waited for
-	previewGen    uint64               // bumped on selection change; stale results are dropped
+	previewDone   chan struct{}        // closed to shut down the background workers, which are not waited for
+	previewGen    uint64               // bumped when the selection or the size changes; stale results are dropped
 	previewImages map[string]imagePreview // cached image per file path, for image files
 	// Paths in the order their images were cached, oldest first, and the
 	// total size of the cached images. Used to drop the oldest images once
@@ -253,6 +258,11 @@ type FileManager struct {
 	context     ExecuteContext
 	definitions []MShellDefinition
 
+	// reader reads the terminal for waitInput, and resized gets a report
+	// when the terminal changes size (FileManagerLoop.go).
+	reader  *terminalReader
+	resized chan os.Signal
+
 	// input is what the terminal sent, read with the shell's lexer, and
 	// keys what the key resolver keeps between keys.
 	input *StdinReaderState
@@ -261,8 +271,9 @@ type FileManager struct {
 	// popup is set while the pending keys wait for more, and the bindings
 	// that can follow are listed.
 	popup bool
-	// asking is set while a question's box is up.
-	asking     bool
+	// question gives the lines of the question waiting for an answer, to
+	// fit the screen's size, or is nil.
+	question   func() []string
 	line       fmLine
 	helpOffset int
 
@@ -284,10 +295,6 @@ type FileManager struct {
 	bracketedPaste  bool
 	kittyKeys       bool
 	kittyKeysPushed bool
-
-	// renderMu serializes render() calls between the main loop and the
-	// preview receiver goroutine.
-	renderMu sync.Mutex
 }
 
 // RunFileManager runs as a standalone subcommand (msh fm). It loads the
@@ -391,8 +398,9 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 		definitions: definitions,
 		ttyOut:      ttyOut,
 		stdInFd:     int(os.Stdin.Fd()),
-		input:       &StdinReaderState{array: make([]byte, 1024), read: os.Stdin.Read},
+		resized:     newResizeReports(),
 	}
+	fm.input = &StdinReaderState{array: make([]byte, 1024), read: fm.waitInput}
 	cols, rows, err := term.GetSize(int(ttyOut.Fd()))
 	if err != nil {
 		return nil, fmt.Errorf("Error getting terminal size: %s", err)
@@ -421,6 +429,12 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 
 // run takes the terminal and runs the file manager until it ends.
 func (fm *FileManager) run() error {
+	// Resizes are reported from before takeTerminal asks for the size, so
+	// none is missed.
+	read, stop := watchTerminal(fm.stdInFd, fm.resized)
+	defer stop()
+	fm.reader = startTerminalReader(read)
+	defer close(fm.reader.ask)
 	if err := fm.takeTerminal(); err != nil {
 		return fmt.Errorf("Error entering raw mode: %s", err)
 	}
@@ -447,6 +461,7 @@ func (fm *FileManager) startPreviewLoop() {
 	// Shutdown does not wait for it: a read can block for a long time (a file
 	// being downloaded, a network drive that stopped responding) and Go cannot
 	// cancel it. When the read returns, the worker sees previewDone and exits.
+	// Its results go to the UI loop, in waitInput.
 	go func() {
 		for {
 			select {
@@ -477,28 +492,6 @@ func (fm *FileManager) startPreviewLoop() {
 			}
 		}
 	}()
-
-	// Receiver goroutine: applies results and re-renders.
-	fm.previewWG.Add(1)
-	go func() {
-		defer fm.previewWG.Done()
-		for {
-			select {
-			case <-fm.previewDone:
-				return
-			case result := <-fm.previewChan:
-				fm.renderMu.Lock()
-				if !fm.backgroundStopped() && result.gen == fm.previewGen {
-					fm.previewCache[result.path] = result.lines
-					if result.image.sixel != nil {
-						fm.cacheImagePreview(result.path, result.image)
-					}
-					fm.render()
-				}
-				fm.renderMu.Unlock()
-			}
-		}
-	}()
 }
 
 // makePreview computes the preview for a request. Tests replace it to
@@ -519,13 +512,14 @@ var makePreview = func(req previewRequest) ([]string, imagePreview) {
 var storageProviderStateLookupFactory = newStorageProviderStateLookup
 
 // startFolderStateWorker looks up the sync status of folders in cloud sync
-// folders and re-renders as results arrive. It stops when previewDone is
+// folders and sends what it finds to the UI loop. It stops when previewDone is
 // closed. Shutdown does not wait for it, because a COM call into the sync
 // provider can hang (for example while OneDrive is unresponsive). If that
 // happens, folder markers stop appearing, the file manager keeps working, and
 // the goroutine exits whenever the call returns.
 func (fm *FileManager) startFolderStateWorker() {
 	fm.folderStateReqCh = make(chan folderStateRequest, 1)
+	fm.folderStateChan = make(chan []folderState)
 	newLookup := storageProviderStateLookupFactory
 	go func() {
 		// Folder markers are optional. A panic here turns them off for the rest
@@ -568,37 +562,26 @@ func (fm *FileManager) startFolderStateWorker() {
 				}
 			}
 
-			var lastRender time.Time
-			dirty := false
-			found := func(name string, value uint32) {
-				path := filepath.Join(req.dir, name)
-				state := cloudFileStateFromStorageProvider(value)
-				fm.renderMu.Lock()
-				defer fm.renderMu.Unlock()
-				if fm.backgroundStopped() {
+			var states []folderState
+			var lastSend time.Time
+			send := func() {
+				if len(states) == 0 {
 					return
 				}
-				if old, seen := fm.folderCloudStates[path]; seen && old == state {
-					return
+				select {
+				case <-fm.previewDone:
+				case fm.folderStateChan <- states:
 				}
-				fm.folderCloudStates[path] = state
-				dirty = true
-				if time.Since(lastRender) >= folderStateRenderInterval {
-					fm.render()
-					lastRender = time.Now()
-					dirty = false
-				}
+				states = nil
+				lastSend = time.Now()
 			}
-			lookup(req.dir, req.names, stop, found)
-
-			func() {
-				// Unlock with defer so a panic in render cannot leave the lock held.
-				fm.renderMu.Lock()
-				defer fm.renderMu.Unlock()
-				if dirty && !fm.backgroundStopped() {
-					fm.render()
+			lookup(req.dir, req.names, stop, func(name string, value uint32) {
+				states = append(states, folderState{filepath.Join(req.dir, name), cloudFileStateFromStorageProvider(value)})
+				if time.Since(lastSend) >= folderStateRenderInterval {
+					send()
 				}
-			}()
+			})
+			send()
 		}
 	}()
 }
@@ -642,25 +625,10 @@ func (fm *FileManager) scheduleFolderStates() {
 	}
 }
 
-// stopPreviewLoop shuts down background work. previewDone is closed while
-// holding renderMu, so once this returns no background goroutine will draw on
-// the terminal again, even one that is still stuck in a slow call.
+// stopPreviewLoop shuts down background work. It does not wait for a worker
+// stuck in a slow call. Such a worker cannot draw: only the UI loop does.
 func (fm *FileManager) stopPreviewLoop() {
-	fm.renderMu.Lock()
 	close(fm.previewDone)
-	fm.renderMu.Unlock()
-	fm.previewWG.Wait()
-}
-
-// backgroundStopped reports whether stopPreviewLoop has run. Callers must hold
-// renderMu.
-func (fm *FileManager) backgroundStopped() bool {
-	select {
-	case <-fm.previewDone:
-		return true
-	default:
-		return false
-	}
 }
 
 // schedulePreview sends a preview request for the currently selected entry.
@@ -749,6 +717,15 @@ func (fm *FileManager) cacheImagePreview(path string, image imagePreview) {
 	}
 }
 
+// dropPreviews removes every preview, and those still being made.
+func (fm *FileManager) dropPreviews() {
+	fm.previewGen++
+	fm.previewCache = make(map[string][]string)
+	fm.previewImages = make(map[string]imagePreview)
+	fm.previewImageOrder = nil
+	fm.previewImageBytes = 0
+}
+
 // dropImagePreview removes a cached image and its preview text, so the next
 // time the file is selected the preview is made again.
 func (fm *FileManager) dropImagePreview(path string) {
@@ -786,6 +763,7 @@ func (fm *FileManager) mainLoop() {
 		if message != "" && fm.statusMsg == "" {
 			fm.statusMsg = message
 		}
+		fm.sixel.startFollowingWindow(windowPixelCellSize(fm.stdInFd, fm.cols, fm.rows))
 		fm.kittyKeys = kitty
 		fm.setKittyKeys(true)
 	}
@@ -794,12 +772,7 @@ func (fm *FileManager) mainLoop() {
 	defer fm.stopPreviewLoop()
 
 	for {
-		fm.renderMu.Lock()
-		fm.schedulePreview()
-		fm.scheduleFolderStates()
-		fm.render()
-		fm.renderMu.Unlock()
-
+		fm.refresh()
 		if fm.handleNextInput() {
 			return
 		}
@@ -828,10 +801,7 @@ func (fm *FileManager) loadDirectory() {
 	})
 
 	fm.entries = entries
-	fm.previewCache = make(map[string][]string)
-	fm.previewImages = make(map[string]imagePreview)
-	fm.previewImageOrder = nil
-	fm.previewImageBytes = 0
+	fm.dropPreviews()
 	fm.searchActive = false
 	fm.searchMatches = fm.searchMatches[:0]
 
@@ -1129,6 +1099,7 @@ func sizeColor(size string) string {
 
 // truncateMiddle truncates s to maxRunes by replacing the middle with "..".
 func truncateMiddle(s string, maxRunes int) string {
+	maxRunes = max(maxRunes, 0)
 	runes := []rune(s)
 	if len(runes) <= maxRunes {
 		return s
@@ -1269,9 +1240,7 @@ func (fm *FileManager) render() {
 
 	if fm.mode == fmModeHelp {
 		fm.renderHelp(&buf)
-		if fm.popup {
-			fm.drawOverlayBox(&buf, fm.popupLines())
-		}
+		fm.drawBoxes(&buf)
 		fm.ttyOut.Write(buf.Bytes())
 		return
 	}
@@ -1404,7 +1373,7 @@ func (fm *FileManager) render() {
 
 	// Image preview, drawn over the empty preview rows. Overlays are text
 	// drawn on top of the preview, so the image is left off while one shows.
-	if image := fm.selectedImage(); image != nil && !fm.popup && !fm.asking {
+	if image := fm.selectedImage(); image != nil && !fm.popup && fm.question == nil {
 		buf.WriteString("\0337") // save cursor position
 		fmt.Fprintf(&buf, "\033[%d;%dH", imagePreviewRow, leftW+5)
 		buf.Write(image)
@@ -1435,10 +1404,8 @@ func (fm *FileManager) render() {
 		buf.WriteString("\033[0m")
 	}
 
-	if fm.popup {
-		fm.drawOverlayBox(&buf, fm.popupLines())
-	}
-	if cursorCol > 0 {
+	fm.drawBoxes(&buf)
+	if cursorCol > 0 && fm.question == nil {
 		fmt.Fprintf(&buf, "\033[%d;%dH\033[?25h", fm.rows, cursorCol)
 	}
 
@@ -1456,6 +1423,16 @@ func (fm *FileManager) writeStatus(buf *bytes.Buffer) {
 	buf.WriteString("\033[0m")
 }
 
+// drawBoxes draws the prefix popup or the question, over the screen.
+func (fm *FileManager) drawBoxes(buf *bytes.Buffer) {
+	if fm.popup {
+		fm.drawOverlayBox(buf, fm.popupLines())
+	}
+	if fm.question != nil {
+		fm.drawOverlayBox(buf, fm.question())
+	}
+}
+
 func (fm *FileManager) drawOverlayBox(buf *bytes.Buffer, lines []string) {
 	boxW := 0
 	for _, l := range lines {
@@ -1466,7 +1443,7 @@ func (fm *FileManager) drawOverlayBox(buf *bytes.Buffer, lines []string) {
 	}
 	boxW += 2
 	if boxW > fm.cols-4 {
-		boxW = fm.cols - 4
+		boxW = max(fm.cols-4, 1)
 	}
 
 	startCol := (fm.cols - boxW) / 2
@@ -2318,13 +2295,14 @@ func (fm *FileManager) pasteClipboardPaths(op string, paths []string) bool {
 // promptConflict asks the user how to handle a name conflict.
 // Returns 0=cancel, 1=overwrite, 2=version number.
 func (fm *FileManager) promptConflict(name string) int {
-	key, ok := fm.ask([]string{
+	lines := []string{
 		fmt.Sprintf(" \"%s\" already exists ", name),
 		"",
 		"  o  Overwrite",
 		"  v  Rename with version number",
 		"  Esc  Cancel",
-	})
+	}
+	key, ok := fm.ask(func() []string { return lines })
 	if !ok {
 		return 0
 	}
@@ -2378,15 +2356,25 @@ func (fm *FileManager) deleteEntry() {
 // promptDelete asks before entries go to the trash. Returns true if the
 // user confirms.
 func (fm *FileManager) promptDelete(paths []string) bool {
+	// For non-empty directories, show entry count
+	inside := 0
+	if len(paths) == 1 {
+		if subEntries, err := os.ReadDir(paths[0]); err == nil {
+			inside = len(filterIgnoredFileManagerEntries(subEntries))
+		}
+	}
+	key, ok := fm.ask(func() []string { return fm.deleteLines(paths, inside) })
+	return ok && answerRune(key) == 'y'
+}
+
+// deleteLines are the lines of the question before entries go to the trash.
+// inside is how many entries a single directory holds.
+func (fm *FileManager) deleteLines(paths []string, inside int) []string {
 	var lines []string
 	if len(paths) == 1 {
 		lines = append(lines, fmt.Sprintf(" Delete \"%s\"? ", filepath.Base(paths[0])))
-		// For non-empty directories, show entry count
-		if subEntries, err := os.ReadDir(paths[0]); err == nil {
-			subEntries = filterIgnoredFileManagerEntries(subEntries)
-			if len(subEntries) > 0 {
-				lines = append(lines, fmt.Sprintf(" (directory with %d entries) ", len(subEntries)))
-			}
+		if inside > 0 {
+			lines = append(lines, fmt.Sprintf(" (directory with %d entries) ", inside))
 		}
 	} else {
 		lines = append(lines, fmt.Sprintf(" Delete %d entries? ", len(paths)))
@@ -2403,9 +2391,7 @@ func (fm *FileManager) promptDelete(paths []string) bool {
 	lines = append(lines, "")
 	lines = append(lines, "  y  Confirm")
 	lines = append(lines, "  Esc  Cancel")
-
-	key, ok := fm.ask(lines)
-	return ok && answerRune(key) == 'y'
+	return lines
 }
 
 // Bookmarks

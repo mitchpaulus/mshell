@@ -14,8 +14,8 @@ Then it swaps in each wrong step from [Mistakes.tla](Mistakes.tla), [PaneSyncMis
 
 ## Event loop
 
-[FileManager.tla](FileManager.tla) models a proposed event loop for the file manager, both built in and as `msh fm`.
-The Go code does not implement it yet: it blocks on the keyboard, so it does not notice a resize.
+[FileManager.tla](FileManager.tla) models the event loop of the file manager, both built in and as `msh fm`.
+The Go code is in `mshell/FileManagerLoop.go`.
 
 There is one UI loop, which does all the drawing, one goroutine that reads the terminal, and one preview worker.
 
@@ -38,8 +38,8 @@ There is one UI loop, which does all the drawing, one goroutine that reads the t
 - **Receive, Dispatch**: the reader hands over what it read and waits.
   The UI loop tells it to read again only after handling that, and only if it still has the terminal.
   Leaving always starts from something read, so there is never a read to cancel.
-- **Questions** go through the same loop, with the open question kept as UI state.
-  A nested read would stop redraws until the answer.
+- **Questions** wait in the same place as everything else, with the open question kept as UI state.
+  Reading the terminal directly would stop redraws until the answer.
 - **Dispatch** must not wait for the preview worker, and a stream of other events must not keep a key waiting.
 - **Resume**: query the size and draw a full frame when the terminal comes back.
 - **Request, Deliver**: a preview belongs to a size as well as a path.
@@ -53,6 +53,8 @@ There is one UI loop, which does all the drawing, one goroutine that reads the t
 - How long anything takes, errors from the terminal, and the Go code itself.
 
 ## Pane sync
+
+The Go code does not implement this yet.
 
 One background process, the hub, holds the clipboard and the bookmarks.
 Panes connect to it over a socket, send it edits, and get the new contents back.
@@ -85,6 +87,8 @@ Only the hub uses the file, which is there so that the contents outlive it.
 - A hub that hangs without stopping. Panes keep working, but do not see each other's edits.
 
 ## Listings
+
+The Go code does not implement this yet.
 
 Each file manager watches the directories it shows, with the system's own directory watch.
 The hub has no part in this: a pane's watch also reports what other panes and other programs do.
