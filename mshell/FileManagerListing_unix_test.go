@@ -1,0 +1,266 @@
+//go:build linux || darwin
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func (x *fmTerminal) path(name string) string { return filepath.Join(x.fm.listing.dir, name) }
+
+func (x *fmTerminal) must(err error) {
+	x.t.Helper()
+	if err != nil {
+		x.t.Fatal(err)
+	}
+}
+
+// cursorOn accepts a frame with the cursor on an entry.
+func cursorOn(name string) func(string) bool {
+	return func(frame string) bool {
+		for _, line := range strings.Split(frame, "\r\n")[1:] {
+			if strings.HasPrefix(line, "\x1b[7m") && strings.Contains(strings.SplitN(line, "│", 2)[0], name) {
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func all(accept ...func(string) bool) func(string) bool {
+	return func(frame string) bool {
+		for _, ok := range accept {
+			if !ok(frame) {
+				return false
+			}
+		}
+		return true
+	}
+}
+
+func not(accept func(string) bool) func(string) bool {
+	return func(frame string) bool { return !accept(frame) }
+}
+
+// The listing follows what other programs do, and the cursor stays on its
+// entry.
+func TestFmFollowsDirectory(t *testing.T) {
+	x := startFmTerminal(t, 20, 80, "b", "d", "f")
+	x.send("j")
+	x.waitFrame("the cursor on d", cursorOn("d"))
+	x.must(os.WriteFile(x.path("a"), nil, 0644))
+	x.waitFrame("a", all(has(" a "), cursorOn("d")))
+	x.must(os.Rename(x.path("b"), x.path("e")))
+	x.waitFrame("e", all(has(" e "), not(has(" b ")), cursorOn("d")))
+	x.must(os.Remove(x.path("d")))
+	x.waitFrame("the entry after d", all(not(has(" d ")), cursorOn("e")))
+	x.quit()
+}
+
+// The entry stays on its row while entries come and go above it.
+func TestFmListingKeepsRow(t *testing.T) {
+	x := startFmTerminal(t, 10, 80, manyFiles(30)...)
+	x.send(strings.Repeat("j", 20) + "kk")
+	x.waitFrame("the cursor on file18", cursorOn("file18"))
+	x.must(os.WriteFile(x.path("aaa"), nil, 0644))
+	x.waitFrame("31 files on the same rows", all(has("31 files", "file13", "file20"), not(has("file12")), cursorOn("file18")))
+	x.quit()
+}
+
+// The preview follows the file, and the folder, under the cursor.
+func TestFmPreviewFollows(t *testing.T) {
+	x := startFmTerminal(t, 20, 80, "dir/", "file")
+	x.waitFrame("the cursor on dir", cursorOn("dir"))
+	time.Sleep(20 * time.Millisecond)
+	x.must(os.WriteFile(filepath.Join(x.path("dir"), "inside"), nil, 0644))
+	x.waitFrame("the new entry of dir", has("inside"))
+	if runtime.GOOS == "linux" {
+		x.send("j")
+		x.waitFrame("the file", has("  file"))
+		x.must(os.WriteFile(x.path("file"), []byte("rewritten"), 0644))
+		x.waitFrame("the new content", has("rewritten"))
+		// The preview made before is shown again only if it is still right.
+		x.must(os.WriteFile(filepath.Join(x.path("dir"), "later"), nil, 0644))
+		x.send("k")
+		x.waitFrame("both entries of dir", has("inside", "later"))
+	}
+	x.quit()
+}
+
+// The directory shown can go away and come back.
+func TestFmDirectoryComesBack(t *testing.T) {
+	x := startFmTerminal(t, 20, 80, "dir/", "file")
+	x.must(os.WriteFile(filepath.Join(x.path("dir"), "old"), nil, 0644))
+	dir := x.path("dir")
+	x.send("l")
+	x.waitFrame("old", has("old", "1 file"))
+	x.must(os.RemoveAll(dir))
+	x.waitFrame("that it is gone", has("does not exist"))
+	x.must(os.Mkdir(dir, 0755))
+	x.waitFrame("the empty directory", has("empty directory"))
+	x.must(os.WriteFile(filepath.Join(dir, "new"), nil, 0644))
+	x.waitFrame("new", has("new", "1 file"))
+	x.quit()
+}
+
+// A rename renames the entry it was asked for, though another one is under
+// the cursor by the time it is accepted.
+func TestFmRenameKeepsEntry(t *testing.T) {
+	x := startFmTerminal(t, 20, 80, "a", "b")
+	dir := x.fm.listing.dir
+	x.send("r")
+	x.waitFrame("the prompt", has("rename: a"))
+	x.must(os.Remove(x.path("a")))
+	x.waitFrame("a gone", all(has(" b "), not(has(" a      ")), cursorOn("b")))
+	x.send("z\r")
+	x.waitFrame("the failure", has("Rename: "))
+	if _, err := os.Stat(filepath.Join(dir, "b")); err != nil {
+		t.Fatal("renamed another entry:", err)
+	}
+	x.quit()
+}
+
+// New entries wait for a key sequence to end, since it can put the cursor
+// back by its position.
+func TestFmListingWaitsForKeys(t *testing.T) {
+	fm := fmTestManager(t, "", "b", "c", "d")
+	fm.listing.done = make(chan listingRead)
+	fm.hasTerminal = false
+	feedInput(fm, "j", "g")
+	if fm.keys.n == 0 {
+		t.Fatal("g is not pending")
+	}
+	entries, err := readFmDirectory(fm.currentDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm.arriveListing(listingRead{dir: fm.currentDir, entries: entries[1:]})
+	if len(fm.entries) != 3 || fm.listing.held == nil {
+		t.Fatal("the listing changed in the middle of a sequence")
+	}
+	fm.keys.clear()
+	fm.takeHeldListing()
+	if len(fm.entries) != 2 || fm.currentName() != "c" {
+		t.Fatalf("%v, cursor on %q", names(fm), fm.currentName())
+	}
+}
+
+// slowReads reads directories as a file manager does, but the reads of those
+// that slow accepts wait until release is called.
+func slowReads(t *testing.T, slow func(dir string) bool) (read func(string) ([]os.DirEntry, error), release func()) {
+	gate := make(chan struct{})
+	release = sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	return func(dir string) ([]os.DirEntry, error) {
+		if slow(dir) {
+			<-gate
+		}
+		return readFmDirectory(dir)
+	}, release
+}
+
+// A read that ends after the user left does not replace what is shown, and
+// a change reported during a read causes one more.
+func TestFmLateReads(t *testing.T) {
+	fm := fmTestManager(t, "", "slow/", "there")
+	top := fm.currentDir
+	read, release := slowReads(t, func(dir string) bool { return dir != top })
+	fm.listing.readDir = read
+	feedInput(fm, "l")
+	if !fm.listing.loading || len(fm.entries) != 0 {
+		t.Fatalf("not loading: %v", names(fm))
+	}
+	feedInput(fm, "h")
+	if fm.currentName() != "slow" {
+		t.Fatalf("back on %q", fm.currentName())
+	}
+	release()
+	fm.arriveListing(<-fm.listing.done)
+	if len(fm.entries) != 2 || fm.currentDir != top {
+		t.Fatalf("a late read replaced the listing: %v", names(fm))
+	}
+
+	read, release = slowReads(t, func(string) bool { return true })
+	fm.listing.readDir = read
+	fm.loadDirectory()
+	fm.listing.stale = true // two reports
+	fm.readListing()
+	fm.listing.stale = true
+	fm.readListing()
+	release()
+	fm.arriveListing(<-fm.listing.done)
+	if !fm.listing.reading[top] {
+		t.Fatal("the change during the read was forgotten")
+	}
+	fm.arriveListing(<-fm.listing.done)
+	if fm.listing.reading[top] || fm.listing.stale {
+		t.Fatal("more than one more read")
+	}
+}
+
+// A directory that is slow to read, or hangs, leaves the file manager
+// working. Its entries show when they come.
+func TestFmSlowDirectory(t *testing.T) {
+	var slow atomic.Bool
+	read, release := slowReads(t, func(dir string) bool { return slow.Load() && filepath.Base(dir) == "slow" })
+	x := startFmTerminalReading(t, read, 20, 80, "other/", "slow/", "z")
+	x.must(os.WriteFile(filepath.Join(x.path("slow"), "inside"), nil, 0644))
+	x.must(os.WriteFile(filepath.Join(x.path("other"), "there"), nil, 0644))
+	slow.Store(true)
+	x.send("jl")
+	x.waitFrame("that it is loading", has("loading..."))
+	x.send("h")
+	x.waitFrame("the parent, on slow", all(has("other", "slow", " z "), cursorOn("slow")))
+	x.send("kl")
+	x.waitFrame("another directory", has("there"))
+	x.send("hjl")
+	x.waitFrame("that it is loading again", has("loading..."))
+	release()
+	x.waitFrame("the entries", has("inside", "1 file"))
+	x.quit()
+}
+
+// Leaving does not wait for a read that hangs.
+func TestFmQuitDuringSlowRead(t *testing.T) {
+	var slow atomic.Bool
+	read, _ := slowReads(t, func(string) bool { return slow.Load() })
+	x := startFmTerminalReading(t, read, 20, 80, "dir/")
+	x.waitFrame("dir", has("dir"))
+	slow.Store(true)
+	x.send("l")
+	x.waitFrame("that it is loading", has("loading..."))
+	x.quit()
+}
+
+// A directory that changes all the time is read a few times a second, and
+// is right once it stops.
+func TestFmBusyDirectory(t *testing.T) {
+	var reads atomic.Int32
+	read, _ := slowReads(t, func(string) bool { reads.Add(1); return false })
+	x := startFmTerminalReading(t, read, 20, 80, "log")
+	x.waitFrame("log", has("log"))
+	reads.Store(0)
+	log, err := os.Create(x.path("log"))
+	x.must(err)
+	start := time.Now()
+	for time.Since(start) < 1500*time.Millisecond {
+		log.WriteString("0123456789")
+	}
+	n, span := int(reads.Load()), time.Since(start)
+	if n > int(span/watchPause)+5 {
+		t.Errorf("%d reads in %v", n, span)
+	}
+	x.must(log.Truncate(0))
+	x.must(log.Close())
+	x.must(os.WriteFile(x.path("log"), []byte("done"), 0644))
+	x.must(os.WriteFile(x.path("after"), nil, 0644))
+	x.waitFrame("the end", has("after", "done", "2 files"))
+	x.quit()
+}

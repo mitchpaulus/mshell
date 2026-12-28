@@ -44,6 +44,13 @@ func (x *fmTerminal) collect() {
 // startFmTerminal runs a file manager's loop in this process.
 func startFmTerminal(t *testing.T, rows, cols uint16, files ...string) *fmTerminal {
 	t.Helper()
+	return startFmTerminalReading(t, nil, rows, cols, files...)
+}
+
+// startFmTerminalReading is startFmTerminal with another way to read
+// directories.
+func startFmTerminalReading(t *testing.T, readDir func(string) ([]os.DirEntry, error), rows, cols uint16, files ...string) *fmTerminal {
+	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	terminal, tty, err := pty.Open()
 	if err != nil {
@@ -58,10 +65,21 @@ func startFmTerminal(t *testing.T, rows, cols uint16, files ...string) *fmTermin
 	fm.resized = newResizeReports()
 	fm.input = &StdinReaderState{array: make([]byte, 1024), read: fm.waitInput}
 	fm.reader = startTerminalReader(tty.Read)
+	fm.ended = make(chan struct{})
+	fm.previewChanged = make(chan struct{}, 1)
+	watcher, err := newDirWatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fm.listing.watcher = watcher
+	fm.listing.readDir = readDir
+	fm.loadDirectory()
 	x := &fmTerminal{t: t, fm: fm, terminal: terminal, ended: make(chan struct{})}
 	go x.collect()
 	go func() {
 		defer close(x.ended)
+		defer close(fm.ended)
+		defer fm.stopWatching()
 		defer close(fm.reader.ask)
 		if err := fm.takeTerminal(); err != nil {
 			t.Error(err)
@@ -70,12 +88,7 @@ func startFmTerminal(t *testing.T, rows, cols uint16, files ...string) *fmTermin
 		defer fm.releaseTerminal()
 		fm.startPreviewLoop()
 		defer fm.stopPreviewLoop()
-		for {
-			fm.refresh()
-			if fm.handleNextInput() {
-				return
-			}
-		}
+		fm.loop()
 	}()
 	t.Cleanup(func() {
 		terminal.Close()

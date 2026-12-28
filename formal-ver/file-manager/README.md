@@ -88,7 +88,7 @@ Only the hub uses the file, which is there so that the contents outlive it.
 
 ## Listings
 
-The Go code does not implement this yet.
+The Go code is in `mshell/FileManagerListing.go` and `mshell/DirWatch.go`.
 
 Each file manager watches the directories it shows, with the system's own directory watch.
 The hub has no part in this: a pane's watch also reports what other panes and other programs do.
@@ -108,10 +108,17 @@ A report only says that something changed, and the pane then reads the directory
   Keep showing the old listing meanwhile, and keep the cursor on the same name after.
 - **Change**: treat an error, lost events, or the end of a watch as a report, and start the watch again.
   Read once more after any number of reports, so a busy directory causes no queue.
+  A watch rests for a tenth of a second after a report.
 - **Done**: drop a read of a directory that the pane has left.
+  While a key sequence is pending, wait for it to end: it can put the cursor back by its position.
+- After **Go**, the UI loop waits up to a quarter of a second for the read, so that keys typed ahead find the new listing.
+
+A previewed folder has a watch of its own, and its preview is made again after a report.
 
 ### What is left out
 
 - Changes the system does not report, such as those made by another machine on a network drive.
   Nothing polls, so these show at the next read.
-- A pause between reads of a directory that keeps changing.
+- On macOS, a file that is written to. Only entries that come, go or change names are reported.
+- A directory that is removed while another program still uses it, or, except on Linux and macOS, that gets another name.
+  Neither is reported on every system, and the pane follows it only at the next read.

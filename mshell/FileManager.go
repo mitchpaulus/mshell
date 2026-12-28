@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -36,6 +37,11 @@ type previewRequest struct {
 	imageH int
 	// Width over height of one image pixel on screen.
 	pixelAspect float64
+	// known is the stamp of the preview shown already, if there is one.
+	known previewStamp
+	// watcher is set to have a folder watched. The watch reports to changed.
+	watcher *dirWatcher
+	changed chan<- struct{}
 }
 
 type previewResult struct {
@@ -43,6 +49,9 @@ type previewResult struct {
 	lines []string
 	image imagePreview // drawn below the lines, if the file is an image
 	gen   uint64
+	stamp previewStamp
+	same  bool      // the preview shown is still right, and there are no lines
+	watch *dirWatch // of a folder, or nil
 }
 
 // imagePreview is an image preview encoded as sixel data.
@@ -197,6 +206,7 @@ type FileManager struct {
 	oldState   term.State
 
 	currentDir string
+	listing    fmListing // how entries follows currentDir (FileManagerListing.go)
 	entries    []os.DirEntry
 	cursor     int
 	offset     int
@@ -230,7 +240,12 @@ type FileManager struct {
 	previewReqCh  chan previewRequest  // sends requests to the preview worker
 	previewChan   chan previewResult   // receives results from the preview worker
 	previewDone   chan struct{}        // closed to shut down the background workers, which are not waited for
-	previewGen    uint64               // bumped when the selection or the size changes; stale results are dropped
+	previewGen    uint64               // bumped when the directory or the size changes; older results are dropped
+	previewStamps map[string]previewStamp // of the previews in previewCache
+	previewFor     string        // the path of the last request, or ""
+	previewUnsure  bool          // what is previewed may have changed since
+	previewWatch   *dirWatch     // of the previewed folder, or nil
+	previewChanged chan struct{} // holds one report of that watch
 	previewImages map[string]imagePreview // cached image per file path, for image files
 	// Paths in the order their images were cached, oldest first, and the
 	// total size of the cached images. Used to drop the oldest images once
@@ -262,6 +277,8 @@ type FileManager struct {
 	// when the terminal changes size (FileManagerLoop.go).
 	reader  *terminalReader
 	resized chan os.Signal
+	// ended is closed when the file manager ends.
+	ended chan struct{}
 
 	// input is what the terminal sent, read with the shell's lexer, and
 	// keys what the key resolver keeps between keys.
@@ -399,6 +416,9 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 		ttyOut:      ttyOut,
 		stdInFd:     int(os.Stdin.Fd()),
 		resized:     newResizeReports(),
+		ended:       make(chan struct{}),
+
+		previewChanged: make(chan struct{}, 1),
 	}
 	fm.input = &StdinReaderState{array: make([]byte, 1024), read: fm.waitInput}
 	cols, rows, err := term.GetSize(int(ttyOut.Fd()))
@@ -417,18 +437,22 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 	}
 	fm.currentDir = fm.startedIn
 	if startDir != "" {
-		if info, err := os.Stat(startDir); err == nil && info.IsDir() {
+		if isDirectory(startDir) {
 			fm.currentDir, _ = filepath.Abs(startDir)
 		} else {
 			fm.statusMsg = fmt.Sprintf("Directory not found: %s", startDir)
 		}
 	}
+	// Without a watcher, a directory is read again when the user asks.
+	fm.listing.watcher, _ = newDirWatcher()
 	fm.loadDirectory()
 	return fm, nil
 }
 
 // run takes the terminal and runs the file manager until it ends.
 func (fm *FileManager) run() error {
+	defer close(fm.ended)
+	defer fm.stopWatching()
 	// Resizes are reported from before takeTerminal asks for the size, so
 	// none is missed.
 	read, stop := watchTerminal(fm.stdInFd, fm.resized)
@@ -478,16 +502,12 @@ func (fm *FileManager) startPreviewLoop() {
 					}
 				}
 			COMPUTE:
-				lines, image := makePreview(req)
+				result := answerPreview(req)
 				select {
 				case <-fm.previewDone:
+					result.watch.stop()
 					return
-				case fm.previewChan <- previewResult{
-					path:  req.path,
-					lines: lines,
-					image: image,
-					gen:   req.gen,
-				}:
+				case fm.previewChan <- result:
 				}
 			}
 		}
@@ -633,25 +653,27 @@ func (fm *FileManager) stopPreviewLoop() {
 
 // schedulePreview sends a preview request for the currently selected entry.
 // Safe to call on every cursor/directory change; the worker coalesces rapid
-// requests and stale results are dropped via the generation number.
+// requests. A preview already there is shown meanwhile, and only checked.
 func (fm *FileManager) schedulePreview() {
 	if len(fm.entries) == 0 || fm.cursor >= len(fm.entries) {
+		fm.followPreview("")
 		return
 	}
 	entry := fm.entries[fm.cursor]
 	path := fm.selectedEntryPath(entry)
+	fm.followPreview(path)
 
 	imageW, imageH := fm.imagePreviewSize()
 	if image, ok := fm.previewImages[path]; ok && image.imageW != imageW {
 		// The preview pane changed width since the image was made.
 		fm.dropImagePreview(path)
+		fm.previewFor = ""
 	}
 
-	if _, ok := fm.previewCache[path]; ok {
-		return // already cached
+	if fm.previewFor == path && !fm.previewUnsure {
+		return // shown, or being made
 	}
-
-	fm.previewGen++
+	fm.previewFor, fm.previewUnsure = path, false
 
 	req := previewRequest{
 		path:        path,
@@ -662,6 +684,12 @@ func (fm *FileManager) schedulePreview() {
 		imageW:      imageW,
 		imageH:      imageH,
 		pixelAspect: fm.sixel.pixelAspect,
+	}
+	if _, ok := fm.previewCache[path]; ok {
+		req.known = fm.previewStamps[path]
+	}
+	if entry.IsDir() && !fm.showingWindowsVolumes && !fm.previewWatch.live(path) {
+		req.watcher, req.changed = fm.listing.watcher, fm.previewChanged
 	}
 
 	// Non-blocking send; if the channel is full the worker will drain
@@ -720,6 +748,8 @@ func (fm *FileManager) cacheImagePreview(path string, image imagePreview) {
 // dropPreviews removes every preview, and those still being made.
 func (fm *FileManager) dropPreviews() {
 	fm.previewGen++
+	fm.previewFor = ""
+	fm.previewStamps = make(map[string]previewStamp)
 	fm.previewCache = make(map[string][]string)
 	fm.previewImages = make(map[string]imagePreview)
 	fm.previewImageOrder = nil
@@ -770,52 +800,18 @@ func (fm *FileManager) mainLoop() {
 	fm.startPreviewLoop()
 	fm.startFolderStateWorker()
 	defer fm.stopPreviewLoop()
+	fm.loop()
+}
 
+// loop draws and handles input until the file manager ends.
+func (fm *FileManager) loop() {
 	for {
+		if fm.keys.n == 0 {
+			fm.takeHeldListing()
+		}
 		fm.refresh()
 		if fm.handleNextInput() {
 			return
-		}
-	}
-}
-
-func (fm *FileManager) loadDirectory() {
-	fm.showingWindowsVolumes = false
-	fm.inCloudSyncRoot = isCloudSyncRoot(fm.currentDir)
-	fm.folderStatesRequested = false
-	fm.resetEntrySizes()
-	entries, err := os.ReadDir(fm.currentDir)
-	if err != nil {
-		fm.entries = nil
-		return
-	}
-	entries = filterIgnoredFileManagerEntries(entries)
-
-	sort.SliceStable(entries, func(i, j int) bool {
-		iDir := entries[i].IsDir()
-		jDir := entries[j].IsDir()
-		if iDir != jDir {
-			return iDir
-		}
-		return VersionSortComparer(strings.ToLower(entries[i].Name()), strings.ToLower(entries[j].Name())) < 0
-	})
-
-	fm.entries = entries
-	fm.dropPreviews()
-	fm.searchActive = false
-	fm.searchMatches = fm.searchMatches[:0]
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			fm.dirCount++
-			continue
-		}
-		fm.fileCount++
-		// On Windows a file's size comes with the directory listing, so the
-		// total costs nothing. A symbolic link shows its target's size, which
-		// needs a stat call, so links wait until they are drawn.
-		if runtime.GOOS == "windows" && entry.Type()&fs.ModeSymlink == 0 {
-			fm.entryBytes(entry)
 		}
 	}
 }
@@ -860,14 +856,9 @@ func (fm *FileManager) selectedEntryPath(entry os.DirEntry) string {
 }
 
 func (fm *FileManager) showWindowsVolumes() {
+	fm.leaveListing()
 	fm.entries = mountedWindowsVolumes()
-	fm.previewCache = make(map[string][]string)
-	fm.previewImages = make(map[string]imagePreview)
-	fm.previewImageOrder = nil
-	fm.previewImageBytes = 0
-	fm.resetEntrySizes()
-	fm.searchActive = false
-	fm.searchMatches = fm.searchMatches[:0]
+	fm.dropPreviews()
 	fm.showingWindowsVolumes = true
 	fm.cursor = 0
 	fm.offset = 0
@@ -1038,7 +1029,14 @@ func (fm *FileManager) directorySummary() string {
 	if fm.showingWindowsVolumes {
 		return ""
 	}
-	if fm.dirCount == 0 && fm.fileCount == 0 {
+	switch {
+	case fm.listing.loading:
+		return "loading..."
+	case errors.Is(fm.listing.err, fs.ErrNotExist):
+		return "this directory does not exist"
+	case fm.listing.err != nil:
+		return "cannot read this directory"
+	case fm.dirCount == 0 && fm.fileCount == 0:
 		return "empty directory"
 	}
 	dirNoun := "directories"
@@ -1968,18 +1966,14 @@ func (fm *FileManager) searchPrev() {
 	fm.adjustScroll()
 }
 
-// commitRename renames the current entry, and puts the cursor on it.
-func (fm *FileManager) commitRename(newName string) {
-	if len(fm.entries) == 0 || fm.cursor >= len(fm.entries) {
-		return
-	}
-	oldName := fm.entries[fm.cursor].Name()
-	if newName == "" || newName == oldName {
+// commitRename renames an entry, and puts the cursor on it.
+func (fm *FileManager) commitRename(oldPath string, newName string) {
+	if newName == "" || newName == filepath.Base(oldPath) {
 		return
 	}
 
-	oldPath := filepath.Join(fm.currentDir, oldName)
-	newPath := filepath.Join(fm.currentDir, newName)
+	fm.releasePreviewWatch()
+	newPath := filepath.Join(filepath.Dir(oldPath), newName)
 	err := os.Rename(oldPath, newPath)
 	if err != nil {
 		fm.statusMsg = "Rename: " + err.Error()
@@ -1987,14 +1981,7 @@ func (fm *FileManager) commitRename(newName string) {
 	}
 
 	fm.loadDirectory()
-	// Try to select the renamed entry
-	for i, e := range fm.entries {
-		if e.Name() == newName {
-			fm.cursor = i
-			fm.adjustScroll()
-			break
-		}
-	}
+	fm.cursorTo(newName)
 }
 
 func (fm *FileManager) enterSelected() {
@@ -2043,14 +2030,7 @@ func (fm *FileManager) goParent() {
 	fm.offset = 0
 	fm.loadDirectory()
 
-	// Try to restore cursor to previous directory
-	for i, e := range fm.entries {
-		if e.Name() == oldName {
-			fm.cursor = i
-			fm.adjustScroll()
-			break
-		}
-	}
+	fm.cursorTo(oldName)
 }
 
 // openEditor opens the selected files, or the current one, in $EDITOR.
@@ -2240,6 +2220,7 @@ func (fm *FileManager) clipboardPaste() {
 		return
 	}
 
+	fm.releasePreviewWatch()
 	if !fm.pasteClipboardPaths("cut", cutPaths) {
 		return
 	}
@@ -2342,6 +2323,7 @@ func (fm *FileManager) deleteEntry() {
 	if len(paths) == 0 || !fm.promptDelete(paths) {
 		return
 	}
+	fm.releasePreviewWatch()
 	for _, p := range paths {
 		if err := TrashFile(p); err != nil {
 			fm.statusMsg = fmt.Sprintf("Trash: %s", err.Error())

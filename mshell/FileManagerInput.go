@@ -29,6 +29,8 @@ type fmLine struct {
 	prompt fmPrompt
 	text   SourceText
 	index  ByteOffset
+	// renames is the path of the entry that a rename renames.
+	renames string
 	// scroll is where the part of the text shown starts, when the line is
 	// wider than the terminal.
 	scroll ByteOffset
@@ -414,7 +416,8 @@ func (fm *FileManager) distanceRows(d fmDistance) int {
 	return d.rows
 }
 
-// cursorTo puts the cursor on the entry with this name, if there is one.
+// cursorTo puts the cursor on the entry with this name, if there is one, or
+// else once the directory being read turns out to have one.
 func (fm *FileManager) cursorTo(name string) {
 	for i, e := range fm.entries {
 		if e.Name() == name {
@@ -422,6 +425,9 @@ func (fm *FileManager) cursorTo(name string) {
 			fm.adjustScroll()
 			return
 		}
+	}
+	if fm.listing.reading[fm.listing.dir] {
+		fm.listing.want = name
 	}
 }
 
@@ -438,7 +444,7 @@ func (fm *FileManager) cd(dir string) {
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(fm.currentDir, dir)
 	}
-	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+	if !isDirectory(dir) {
 		fm.statusMsg = "Not a directory: " + dir
 		return
 	}
@@ -550,6 +556,7 @@ func (fm *FileManager) openPrompt(p fmPrompt) {
 			return
 		}
 		name := fm.entries[fm.cursor].Name()
+		line.renames = filepath.Join(fm.currentDir, name)
 		line.text = SourceText(name)
 		line.index = ByteOffset(len(name))
 		// The cursor goes before the extension.
@@ -582,7 +589,7 @@ func (fm *FileManager) acceptLine() fmOpResult {
 	case fmLineSearch:
 		fm.commitSearch(string(line.text))
 	case fmLineRename:
-		fm.commitRename(string(line.text))
+		fm.commitRename(line.renames, string(line.text))
 	case fmLineAsk:
 		stack := MShellStack{MShellString{string(line.text)}, fm.stateValue(fm.snapshot(), nil)}
 		program, ok := fm.runLimitedQuote(line.prompt.quote, &stack, "The quote of the prompt "+strconv.Quote(line.prompt.label))

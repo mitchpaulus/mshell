@@ -158,6 +158,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A position, or a dict value, can be a quoted string, number, bool, path, rune, `none`, `null`,
   an enum member without payload values, or another list or dict pattern:
   `['cp' from to]`, `[...rest '--help']`, `[["num" a] ["op" "+"] ["num" b]]`, `{ 'cmd': 'move', 'to': [x y] }`.
+- The file manager follows changes to the directory shown, and to the folder previewed, as they happen. A directory that is slow to read no longer blocks it.
 
 ### Changed
 

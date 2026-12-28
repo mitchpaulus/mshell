@@ -8,7 +8,9 @@ package main
 // that in waitInput, the one place where it waits.
 
 import (
+	"bytes"
 	"os"
+	"slices"
 
 	"golang.org/x/term"
 )
@@ -54,6 +56,14 @@ func (fm *FileManager) waitInput(buf []byte) (int, error) {
 			fm.takePreview(result)
 		case states := <-fm.folderStateChan:
 			fm.takeFolderStates(states)
+		case read := <-fm.listing.done:
+			fm.arriveListing(read)
+		case <-fm.listing.changed:
+			fm.listing.stale = fm.listing.dir != ""
+			fm.readListing()
+		case <-fm.previewChanged:
+			fm.previewUnsure = true
+			fm.schedulePreview()
 		}
 	}
 }
@@ -92,17 +102,29 @@ func (fm *FileManager) updateSize() {
 	fm.adjustScroll()
 }
 
-// takePreview keeps a preview, unless the selection or the size changed
+// takePreview keeps a preview, unless the directory or the size changed
 // since it was asked for.
 func (fm *FileManager) takePreview(result previewResult) {
-	if result.gen != fm.previewGen {
+	path := result.path
+	current := result.gen == fm.previewGen
+	if current && path == fm.previewFor && result.watch != nil {
+		fm.previewWatch.stop()
+		fm.previewWatch = result.watch
+	} else {
+		result.watch.stop()
+	}
+	if !current || result.same {
 		return
 	}
-	fm.previewCache[result.path] = result.lines
+	lines, shown := fm.previewCache[path]
+	unchanged := shown && slices.Equal(lines, result.lines) && bytes.Equal(fm.previewImages[path].sixel, result.image.sixel)
+	fm.dropImagePreview(path)
+	fm.previewCache[path] = result.lines
+	fm.previewStamps[path] = result.stamp
 	if result.image.sixel != nil {
-		fm.cacheImagePreview(result.path, result.image)
+		fm.cacheImagePreview(path, result.image)
 	}
-	if fm.hasTerminal {
+	if fm.hasTerminal && !unchanged {
 		fm.render()
 	}
 }
