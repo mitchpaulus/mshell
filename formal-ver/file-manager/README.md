@@ -54,7 +54,7 @@ There is one UI loop, which does all the drawing, one goroutine that reads the t
 
 ## Pane sync
 
-The Go code does not implement this yet.
+The Go code is in `mshell/FileManagerShare.go`, the pane's side, and `mshell/FileManagerHub.go`.
 
 One background process, the hub, holds the clipboard and the bookmarks.
 Panes connect to it over a socket, send it edits, and get the new contents back.
@@ -71,14 +71,21 @@ Only the hub uses the file, which is there so that the contents outlive it.
 ### What the Go code must do
 
 - **Join**: take a lock that the system releases when the process ends, and connect.
-  If nothing answers, remove the old socket, start a hub, wait for it to say that it is listening, and connect.
+  If nothing answers, start a hub, wait for it to say that it is listening, and connect.
+  The hub removes the old socket.
   Then release the lock. Nothing holds it at any other time.
 - **Edit**: the UI loop never waits for the hub.
+  A pane draws its own unconfirmed edits on top of what it was told, so a paste right after a cut works.
+  The model's `view` is only what it was told.
+  A pane that quits waits up to two seconds for its edits to be confirmed.
 - **Apply**: save, then tell the panes.
 - **Tell**: send the full contents, and keep only the newest for a pane that is slow to read.
   A stuck pane then holds up nothing.
+  An edit that cannot be saved is not made, and its pane is told so.
 - **StopHub**: the hub finishes saving before it closes its socket, so two hubs never use the file at once.
   When a pane's connection closes, it joins again and sends the edits that were not confirmed.
+  The hub also holds a lock of its own while it runs, so there is one at most even if someone removes its socket.
+  If hubs keep going away, or none can start, the pane says so, works on its own, and tries again at its next edit.
 
 ### What is left out
 

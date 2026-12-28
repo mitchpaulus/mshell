@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -44,12 +45,12 @@ func (x *fmTerminal) collect() {
 // startFmTerminal runs a file manager's loop in this process.
 func startFmTerminal(t *testing.T, rows, cols uint16, files ...string) *fmTerminal {
 	t.Helper()
-	return startFmTerminalReading(t, nil, rows, cols, files...)
+	return startFmTerminalWith(t, nil, "", rows, cols, files...)
 }
 
-// startFmTerminalReading is startFmTerminal with another way to read
-// directories.
-func startFmTerminalReading(t *testing.T, readDir func(string) ([]os.DirEntry, error), rows, cols uint16, files ...string) *fmTerminal {
+// startFmTerminalWith is startFmTerminal with another way to read
+// directories, or sharing with the hub for the files in shareDir.
+func startFmTerminalWith(t *testing.T, readDir func(string) ([]os.DirEntry, error), shareDir string, rows, cols uint16, files ...string) *fmTerminal {
 	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	terminal, tty, err := pty.Open()
@@ -74,10 +75,18 @@ func startFmTerminalReading(t *testing.T, readDir func(string) ([]os.DirEntry, e
 	fm.listing.watcher = watcher
 	fm.listing.readDir = readDir
 	fm.loadDirectory()
+	if shareDir != "" {
+		fm.share.link = startShareLink(func() (net.Conn, error) { return joinHub(shareDir) })
+	}
 	x := &fmTerminal{t: t, fm: fm, terminal: terminal, ended: make(chan struct{})}
 	go x.collect()
 	go func() {
 		defer close(x.ended)
+		defer func() {
+			if !fm.share.close() {
+				t.Error("edits were not saved")
+			}
+		}()
 		defer close(fm.ended)
 		defer fm.stopWatching()
 		defer close(fm.reader.ask)

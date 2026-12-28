@@ -61,6 +61,11 @@ func (fm *FileManager) waitInput(buf []byte) (int, error) {
 		case <-fm.listing.changed:
 			fm.listing.stale = fm.listing.dir != ""
 			fm.readListing()
+		case <-fm.share.newsChan():
+			fm.takeShare()
+			if fm.hasTerminal {
+				fm.refresh()
+			}
 		case <-fm.previewChanged:
 			fm.previewUnsure = true
 			fm.schedulePreview()

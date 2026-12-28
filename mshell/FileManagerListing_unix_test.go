@@ -210,7 +210,7 @@ func TestFmLateReads(t *testing.T) {
 func TestFmSlowDirectory(t *testing.T) {
 	var slow atomic.Bool
 	read, release := slowReads(t, func(dir string) bool { return slow.Load() && filepath.Base(dir) == "slow" })
-	x := startFmTerminalReading(t, read, 20, 80, "other/", "slow/", "z")
+	x := startFmTerminalWith(t, read, "", 20, 80, "other/", "slow/", "z")
 	x.must(os.WriteFile(filepath.Join(x.path("slow"), "inside"), nil, 0644))
 	x.must(os.WriteFile(filepath.Join(x.path("other"), "there"), nil, 0644))
 	slow.Store(true)
@@ -231,7 +231,7 @@ func TestFmSlowDirectory(t *testing.T) {
 func TestFmQuitDuringSlowRead(t *testing.T) {
 	var slow atomic.Bool
 	read, _ := slowReads(t, func(string) bool { return slow.Load() })
-	x := startFmTerminalReading(t, read, 20, 80, "dir/")
+	x := startFmTerminalWith(t, read, "", 20, 80, "dir/")
 	x.waitFrame("dir", has("dir"))
 	slow.Store(true)
 	x.send("l")
@@ -244,7 +244,7 @@ func TestFmQuitDuringSlowRead(t *testing.T) {
 func TestFmBusyDirectory(t *testing.T) {
 	var reads atomic.Int32
 	read, _ := slowReads(t, func(string) bool { reads.Add(1); return false })
-	x := startFmTerminalReading(t, read, 20, 80, "log")
+	x := startFmTerminalWith(t, read, "", 20, 80, "log")
 	x.waitFrame("log", has("log"))
 	reads.Store(0)
 	log, err := os.Create(x.path("log"))
@@ -263,4 +263,35 @@ func TestFmBusyDirectory(t *testing.T) {
 	x.must(os.WriteFile(x.path("after"), nil, 0644))
 	x.waitFrame("the end", has("after", "done", "2 files"))
 	x.quit()
+}
+
+// What is cut in one file manager shows in another at once, and can be
+// pasted there. The other's directory shows that the entry left.
+func TestFmSharesClipboard(t *testing.T) {
+	shared := t.TempDir()
+	a := startFmTerminalWith(t, nil, shared, 20, 80, "moved", "stays")
+	b := startFmTerminalWith(t, nil, shared, 20, 80, "other")
+	a.send("d")
+	b.waitFrame("the cut", has("CUT 1 file"))
+	b.send("p")
+	b.waitFrame("the pasted entry", all(has("moved", "other"), not(has("CUT"))))
+	a.waitFrame("the entry gone", all(has("stays", "1 file"), not(has("moved")), not(has("CUT"))))
+
+	// A bookmark set in one, while the other shows the list.
+	b.send(";")
+	b.waitFrame("the question", has("no bookmarks"))
+	a.send("mx")
+	b.waitFrame("the bookmark", has("  x  "+a.fm.listing.dir))
+	b.send("x")
+	b.waitFrame("the bookmarked directory", has("stays"))
+
+	// Quitting right after an edit saves it.
+	a.send("yyq")
+	<-a.ended
+	b.waitFrame("the copy", has("COPY 1 file"))
+	b.quit()
+	waitHubEnd(t, shared)
+	if got := fileText(t, shared, clipboardFileName); !strings.HasPrefix(got, "copy\t") {
+		t.Errorf("clipboard file %q", got)
+	}
 }

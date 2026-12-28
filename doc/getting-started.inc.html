@@ -821,7 +821,17 @@ Entries stay selected when you change directory, so entries from several directo
 or else on the entry under the cursor, and then clear the selection.
 A selected entry that no longer exists is left out, and the message after says how many were.
 The selection lasts while the file manager runs.
-The file-manager clipboard is a file, shared by every file manager you open, until it is pasted or cleared.
+</p>
+
+<p>
+Every file manager you have open shows the same file-manager clipboard and the same bookmarks, and a change in one shows in the others at once.
+Both are kept after the last one ends: what was cut until it is pasted, what was copied until you clear the clipboard.
+</p>
+
+<p>
+The entries, and the preview of a folder, follow what other programs do.
+On some network drives, changes made by another computer are not reported.
+<code>fmReload</code> reads the directory again.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>

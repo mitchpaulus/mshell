@@ -1,0 +1,424 @@
+package main
+
+// The hub: a background process that holds the clipboard and the bookmarks
+// for the file managers of all panes (FileManagerShare.go). The first pane
+// starts it, and it ends after the last one left. Only the hub uses the
+// files, which are there so that the contents outlive it.
+
+import (
+	"bufio"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// hubArgument is the first argument of msh that makes it a hub. The second
+// is the directory of the files. It is not for users.
+const hubArgument = "__fm-hub"
+
+// hubProtocol is the version of what is sent. Change it with the frames, or
+// panes of different versions of msh misunderstand each other.
+const hubProtocol = 1
+
+const (
+	hubStartTimeout = 5 * time.Second  // for a hub to say that it listens
+	hubFirstPane    = 10 * time.Second // for the first pane to connect
+	hubReady        = "ready"
+)
+
+// hubSocketPath is where the hub for the files in dir listens. The name has
+// the computer's, since a home directory can be shared between computers
+// and a socket cannot.
+func hubSocketPath(dir string) string {
+	host, _ := os.Hostname()
+	h := fnv.New32a()
+	h.Write([]byte(host))
+	return filepath.Join(dir, fmt.Sprintf("fm-hub-%d-%08x.sock", hubProtocol, h.Sum32()))
+}
+
+// ----- Joining -----
+
+// joinHub connects to the hub for the files in dir, and starts it if there
+// is none. A lock makes this one step, so two panes do not both start one.
+func joinHub(dir string) (net.Conn, error) {
+	unlock, err := lockFile(filepath.Join(dir, "fm-join.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	socket := hubSocketPath(dir)
+	if conn, err := net.Dial("unix", socket); err == nil {
+		return conn, nil
+	}
+	if err := startHub(dir); err != nil {
+		return nil, fmt.Errorf("cannot start the process that shares them between panes: %w", err)
+	}
+	return net.Dial("unix", socket)
+}
+
+// startHub starts a hub process, and waits until it listens.
+func startHub(dir string) error {
+	exe, err := hubExecutable()
+	if err != nil {
+		return err
+	}
+	out, hubOut, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	command := func() *exec.Cmd {
+		return &exec.Cmd{Path: exe, Args: []string{"msh", hubArgument, dir}, Dir: dir, Stdout: hubOut}
+	}
+	hub, err := startDetached(command)
+	hubOut.Close()
+	if err != nil {
+		return err
+	}
+	go hub.Wait()
+	answer := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(out).ReadString('\n')
+		answer <- strings.TrimSpace(line)
+	}()
+	select {
+	case line := <-answer:
+		switch line {
+		case hubReady:
+			return nil
+		case "":
+			return errors.New("it stopped")
+		}
+		return errors.New(line)
+	case <-time.After(hubStartTimeout):
+		hub.Process.Kill()
+		return errors.New("it does not answer")
+	}
+}
+
+// ----- The process -----
+
+// RunFileManagerHub is the hub process. It tells the pane that started it
+// on standard output that it is ready, or what is wrong.
+func RunFileManagerHub(dir string) int {
+	listener, contents, unlock, err := openHub(dir)
+	if err != nil {
+		fmt.Fprintln(os.Stdout, firstLine(err.Error()))
+		return 1
+	}
+	fmt.Fprintln(os.Stdout, hubReady)
+	os.Stdout.Close()
+	defer unlock()
+	newHub(dir, contents).serve(listener)
+	return 0
+}
+
+// openHub reads the files and listens for panes. It holds a lock until
+// unlock is called or the process ends, so that only one hub uses the files,
+// whatever happened to the socket.
+func openHub(dir string) (listener net.Listener, contents *fmContents, unlock func(), err error) {
+	release, err := lockFile(filepath.Join(dir, "fm-hub.lock"))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
+	if contents, err = loadContents(dir); err != nil {
+		return nil, nil, nil, err
+	}
+	socket := hubSocketPath(dir)
+	// One left by a hub that crashed.
+	if err = os.Remove(socket); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil, err
+	}
+	listener, err = net.Listen("unix", socket)
+	return listener, contents, release, err
+}
+
+// hub is the state of the hub process. Only serve uses it.
+type hub struct {
+	dir      string
+	contents *fmContents
+	encoded  []byte // contents, as sent
+	panes    map[*hubPane]bool
+	events   chan hubEvent
+	stopped  chan struct{}
+}
+
+// hubPane is the hub's side of a connection.
+type hubPane struct {
+	conn net.Conn
+	wake chan struct{} // holds one report that there is something to send
+
+	mu      sync.Mutex
+	encoded []byte // the newest contents, or nil when they were sent
+	handled uint64 // how many of the pane's edits were handled
+	problem string // why the last edit failed, if it was not sent yet
+}
+
+// hubEvent is what a connection's reader passes to serve: a new pane, an
+// edit, or a pane that left.
+type hubEvent struct {
+	pane *hubPane
+	edit *shareEdit
+	left bool
+}
+
+func newHub(dir string, contents *fmContents) *hub {
+	return &hub{dir: dir, contents: contents, encoded: encodeContents(contents),
+		panes: map[*hubPane]bool{}, events: make(chan hubEvent), stopped: make(chan struct{})}
+}
+
+// serve handles the panes until the last one leaves. Edits are made one at a
+// time, and each is saved before any pane is told.
+func (h *hub) serve(listener net.Listener) {
+	defer close(h.stopped)
+	defer listener.Close()
+	go h.accept(listener)
+	unused := time.After(hubFirstPane)
+	for {
+		select {
+		case <-unused:
+			if unused = nil; len(h.panes) == 0 {
+				return
+			}
+		case e := <-h.events:
+			switch {
+			case e.left:
+				if delete(h.panes, e.pane); len(h.panes) == 0 {
+					return
+				}
+			case e.edit != nil:
+				h.apply(e.pane, *e.edit)
+			default:
+				h.panes[e.pane] = true
+				e.pane.tell(h.encoded)
+			}
+		}
+	}
+}
+
+func (h *hub) accept(listener net.Listener) {
+	for {
+		conn, err := listener.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
+		if err != nil {
+			// Such as too many open files.
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		p := &hubPane{conn: conn, wake: make(chan struct{}, 1)}
+		go p.write(h.stopped)
+		go h.read(p)
+	}
+}
+
+func (h *hub) send(e hubEvent) {
+	select {
+	case h.events <- e:
+	case <-h.stopped:
+	}
+}
+
+// read passes on a pane's edits until its connection ends.
+func (h *hub) read(p *hubPane) {
+	h.send(hubEvent{pane: p})
+	in := bufio.NewReader(p.conn)
+	for {
+		frame, err := readShareFrame(in)
+		if err != nil {
+			break
+		}
+		edit, err := decodeEdit(frame)
+		if err != nil {
+			break
+		}
+		h.send(hubEvent{pane: p, edit: &edit})
+	}
+	p.conn.Close()
+	h.send(hubEvent{pane: p, left: true})
+}
+
+// apply makes an edit, saves it, and tells every pane. An edit that cannot
+// be saved is not made, and its pane is told why.
+func (h *hub) apply(from *hubPane, e shareEdit) {
+	h.contents.apply(e)
+	if err := saveContents(h.dir, h.contents, e.kind); err != nil {
+		contents := (&shareReader{b: h.encoded}).contents()
+		h.contents = &contents
+		from.answer("cannot save: " + err.Error())
+		from.tell(h.encoded)
+		return
+	}
+	h.encoded = encodeContents(h.contents)
+	from.answer("")
+	for p := range h.panes {
+		p.tell(h.encoded)
+	}
+}
+
+// answer notes that an edit of the pane was handled.
+func (p *hubPane) answer(problem string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.handled++
+	if problem != "" {
+		p.problem = problem
+	}
+}
+
+// tell has the contents sent to the pane, in place of any not sent yet. It
+// does not wait, so a pane that is stuck holds up nothing.
+func (p *hubPane) tell(encoded []byte) {
+	p.mu.Lock()
+	p.encoded = encoded
+	p.mu.Unlock()
+	signalOnce(p.wake)
+}
+
+// write sends the pane what it is told.
+func (p *hubPane) write(stopped chan struct{}) {
+	defer p.conn.Close()
+	for {
+		select {
+		case <-stopped:
+			return
+		case <-p.wake:
+		}
+		p.mu.Lock()
+		encoded := p.encoded
+		head := appendString(binary.AppendUvarint(nil, p.handled), p.problem)
+		p.encoded, p.problem = nil, ""
+		p.mu.Unlock()
+		if encoded != nil && writeShareFrame(p.conn, head, encoded) != nil {
+			return
+		}
+	}
+}
+
+// ----- The files -----
+
+const (
+	clipboardFileName = "fm_clipboard"
+	bookmarksFileName = "fm_bookmarks"
+)
+
+// loadContents reads the files in dir. One that is not there is empty. If
+// one cannot be read, the hub must not start, or it would replace it.
+func loadContents(dir string) (*fmContents, error) {
+	clipboard, err := os.ReadFile(filepath.Join(dir, clipboardFileName))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	bookmarks, err := os.ReadFile(filepath.Join(dir, bookmarksFileName))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	contents := &fmContents{}
+	parseClipboard(contents, string(clipboard))
+	parseBookmarks(contents, string(bookmarks))
+	return contents, nil
+}
+
+// parseClipboard adds the paths of the clipboard's file: lines of cut or
+// copy, a tab, and a path. Other lines are left out.
+func parseClipboard(c *fmContents, text string) {
+	for line := range strings.SplitSeq(text, "\n") {
+		op, path, _ := strings.Cut(line, "\t")
+		if path != "" && (op == "cut" || op == "copy") {
+			c.clipboard.add(op, path)
+		}
+	}
+}
+
+func clipboardText(c *fmContents) string {
+	var sb strings.Builder
+	cut, copied := c.clipboard.lists()
+	for _, p := range cut {
+		sb.WriteString("cut\t" + p + "\n")
+	}
+	for _, p := range copied {
+		sb.WriteString("copy\t" + p + "\n")
+	}
+	return sb.String()
+}
+
+// parseBookmarks adds the bookmarks of their file: lines of a key, a space,
+// and a directory.
+func parseBookmarks(c *fmContents, text string) {
+	for line := range strings.SplitSeq(text, "\n") {
+		if len(line) >= 3 && line[1] == ' ' && isBookmarkChar(line[0]) {
+			c.apply(shareEdit{shareEditBookmark, line[0], []string{line[2:]}})
+		}
+	}
+}
+
+func bookmarksText(c *fmContents) string {
+	var sb strings.Builder
+	for _, key := range bookmarkKeys {
+		if dir, ok := c.bookmarks[byte(key)]; ok {
+			sb.WriteString(string(key) + " " + dir + "\n")
+		}
+	}
+	return sb.String()
+}
+
+// saveContents writes the file that an edit of this kind changes.
+func saveContents(dir string, c *fmContents, kind shareEditKind) error {
+	if kind == shareEditBookmark {
+		return replaceFile(filepath.Join(dir, bookmarksFileName), bookmarksText(c))
+	}
+	return replaceFile(filepath.Join(dir, clipboardFileName), clipboardText(c))
+}
+
+// replaceFile replaces what a file holds in one step, so that a crash
+// leaves the old text or the new. If the file is a link, what it links to is
+// replaced.
+func replaceFile(path string, text string) error {
+	mode := fs.FileMode(0600)
+	if target, err := filepath.EvalSymlinks(path); err == nil {
+		path = target
+	}
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	}
+	next := path + ".new"
+	file, err := os.OpenFile(next, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(text)
+	if err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Rename(next, path)
+	}
+	// On Windows a rename fails while another program, such as a virus
+	// scanner, has the file open. They do not keep it open for long.
+	for wait := 20 * time.Millisecond; err != nil && renameMayWork(err) && wait < 400*time.Millisecond; wait *= 2 {
+		time.Sleep(wait)
+		err = os.Rename(next, path)
+	}
+	if err != nil {
+		os.Remove(next)
+	}
+	return err
+}

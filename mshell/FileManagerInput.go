@@ -358,7 +358,7 @@ func (fm *FileManager) runOp(op fmOp, key KeyCode) fmOpResult {
 			fm.clipboardPaste()
 		}
 	case fmOpClipboardClear:
-		clearClipboard()
+		fm.share.edit(shareEdit{kind: shareEditClear})
 	case fmOpYankName:
 		fm.yankSystemClipboard(yankFileName)
 	case fmOpYankPath:
@@ -540,7 +540,13 @@ func (fm *FileManager) noteMissing(missing int) {
 // or copied.
 func (fm *FileManager) clipboardAdd(op string) {
 	paths, missing := fm.targets()
-	_ = addClipboardPaths(op, paths)
+	kind := shareEditCut
+	if op == "copy" {
+		kind = shareEditCopy
+	}
+	if paths = fm.clipboardPaths(paths); len(paths) > 0 {
+		fm.share.edit(shareEdit{kind: kind, paths: paths})
+	}
 	fm.noteMissing(missing)
 }
 
@@ -892,6 +898,7 @@ func answerRune(code KeyCode) rune {
 // askBookmark asks for a bookmark's key, and sets the bookmark to the
 // directory shown, or goes to it.
 func (fm *FileManager) askBookmark(set bool) {
+	fm.awaitShare()
 	code, ok := fm.ask(func() []string { return fm.bookmarkLines(set) })
 	r := answerRune(code)
 	if !ok || r > 127 || !isBookmarkChar(byte(r)) {
@@ -899,14 +906,10 @@ func (fm *FileManager) askBookmark(set bool) {
 	}
 	c := byte(r)
 	if set {
-		if fm.bookmarks == nil {
-			fm.bookmarks = make(map[byte]string)
-		}
-		fm.bookmarks[c] = fm.currentDir
-		saveBookmarks(fm.bookmarks)
+		fm.share.edit(shareEdit{shareEditBookmark, c, []string{fm.currentDir}})
 		return
 	}
-	if dir, ok := fm.bookmarks[c]; ok {
+	if dir, ok := fm.share.contents.bookmarks[c]; ok {
 		fm.currentDir = dir
 		fm.cursor, fm.offset = 0, 0
 		fm.loadDirectory()

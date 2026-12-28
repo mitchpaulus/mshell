@@ -63,27 +63,16 @@ func TestPathSetRemove(t *testing.T) {
 	}
 }
 
-// Reading the clipboard drops lines that are not an op and a path, and
-// writes the file back without them.
-func TestLoadClipboardDropsBadLines(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	path, err := clipboardFilePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(path, []byte("cut\t/a\n\nbad\t/b\ncopy\t/a\nno tab\ncut\t\ncopy\t/c\ncut\t/d\ncut\t/d\n"), 0644)
-	cut, copied := loadClipboard()
-	if !reflect.DeepEqual(cut, []string{"/d"}) || !reflect.DeepEqual(copied, []string{"/a", "/c"}) {
-		t.Fatalf("cut %v, copy %v", cut, copied)
-	}
-	data, _ := os.ReadFile(path)
-	if want := "cut\t/d\ncopy\t/a\ncopy\t/c\n"; string(data) != want {
-		t.Errorf("file %q, want %q", data, want)
+// The clipboard's file is read without the lines that are not an op and a
+// path.
+func TestParseClipboard(t *testing.T) {
+	c := &fmContents{}
+	parseClipboard(c, "cut\t/a\n\nbad\t/b\ncopy\t/a\nno tab\ncut\t\ncopy\t/c\ncut\t/d\ncut\t/d\n")
+	if got, want := clipboardText(c), "cut\t/d\ncopy\t/a\ncopy\t/c\n"; got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 
-// Cutting a large selection reads and writes the clipboard once, not once
-// for each entry.
 func BenchmarkClipboardAddSelection(b *testing.B) {
 	b.Setenv("XDG_DATA_HOME", b.TempDir())
 	dir := b.TempDir()
@@ -93,7 +82,7 @@ func BenchmarkClipboardAddSelection(b *testing.B) {
 	fm := &FileManager{rows: 20, cols: 80, currentDir: dir}
 	fm.loadDirectory()
 	for b.Loop() {
-		clearClipboard()
+		fm.share.edit(shareEdit{kind: shareEditClear})
 		fm.invertSelection()
 		fm.clipboardAdd("cut")
 	}
@@ -353,21 +342,13 @@ func feedInput(fm *FileManager, chunks ...string) bool {
 }
 
 func TestHandleInputIgnoresLateTerminalReplies(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	clipboard, err := clipboardFilePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(clipboard, []byte("copy\t/some/file\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
 	fm := &FileManager{
 		rows:      20,
 		cols:      80,
 		entries:   []os.DirEntry{testDirEntry{name: "a"}, testDirEntry{name: "b"}, testDirEntry{name: "c"}},
 		statusMsg: "keep me",
 	}
+	fm.share.edit(shareEdit{kind: shareEditCopy, paths: []string{"/some/file"}})
 
 	// The replies to the startup queries, as Windows Terminal sends them,
 	// arriving after startup stopped waiting.
@@ -379,8 +360,8 @@ func TestHandleInputIgnoresLateTerminalReplies(t *testing.T) {
 	if fm.statusMsg != "keep me" {
 		t.Fatalf("status message changed to %q", fm.statusMsg)
 	}
-	if _, err := os.Stat(clipboard); err != nil {
-		t.Fatalf("clipboard was cleared: %v", err)
+	if fm.share.contents.clipboard.copy.len() != 1 {
+		t.Fatal("clipboard was cleared")
 	}
 
 	// Keys after the replies still work.

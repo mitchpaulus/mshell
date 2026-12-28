@@ -262,7 +262,7 @@ type FileManager struct {
 
 	ttyOut *os.File // where TUI output goes (may differ from stdout)
 
-	bookmarks map[byte]string
+	share fmShare // the clipboard and the bookmarks (FileManagerShare.go)
 
 	// Status message (shown once at bottom, cleared on first keypress)
 	statusMsg string
@@ -429,7 +429,6 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 	fm.cols = cols
 
 	fm.initUserInfo()
-	fm.bookmarks = loadBookmarks()
 
 	fm.startedIn, err = os.Getwd()
 	if err != nil {
@@ -451,6 +450,12 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 
 // run takes the terminal and runs the file manager until it ends.
 func (fm *FileManager) run() error {
+	fm.startSharing()
+	defer func() {
+		if !fm.share.close() {
+			fmt.Fprintln(os.Stderr, "The last changes to the file manager's clipboard or bookmarks were not saved.")
+		}
+	}()
 	defer close(fm.ended)
 	defer fm.stopWatching()
 	// Resizes are reported from before takeTerminal asks for the size, so
@@ -923,14 +928,7 @@ func (fm *FileManager) adjustScroll() {
 }
 
 func (fm *FileManager) leftPaneWidth() int {
-	cutPaths, copyPaths := loadClipboard()
-	clipSet := make(map[string]bool)
-	for _, p := range cutPaths {
-		clipSet[p] = true
-	}
-	for _, p := range copyPaths {
-		clipSet[p] = true
-	}
+	clipboard := &fm.share.contents.clipboard
 
 	maxLen := 0
 	visible := fm.visibleRows()
@@ -945,7 +943,7 @@ func (fm *FileManager) leftPaneWidth() int {
 			nameLen++ // for '/'
 		}
 		entryPath := fm.selectedEntryPath(fm.entries[i])
-		if clipSet[entryPath] {
+		if clipboard.cut.has(entryPath) || clipboard.copy.has(entryPath) {
 			nameLen += 2 // indent for clipboard entries
 		}
 		if nameLen > maxLen {
@@ -1177,16 +1175,7 @@ func (fm *FileManager) render() {
 		rightW = 0
 	}
 
-	// Load clipboard for display
-	cutPaths, copyPaths := loadClipboard()
-	cutSet := make(map[string]bool)
-	copySet := make(map[string]bool)
-	for _, p := range cutPaths {
-		cutSet[p] = true
-	}
-	for _, p := range copyPaths {
-		copySet[p] = true
-	}
+	clipboard := &fm.share.contents.clipboard
 
 	// Header row
 	headerDir := fm.currentDir
@@ -1197,19 +1186,19 @@ func (fm *FileManager) render() {
 
 	// Clipboard status suffix
 	clipStatus := ""
-	if len(cutPaths) > 0 {
+	if n := clipboard.cut.len(); n > 0 {
 		noun := "file"
-		if len(cutPaths) != 1 {
+		if n != 1 {
 			noun = "files"
 		}
-		clipStatus = fmt.Sprintf(" CUT %d %s", len(cutPaths), noun)
+		clipStatus = fmt.Sprintf(" CUT %d %s", n, noun)
 	}
-	if len(copyPaths) > 0 {
+	if n := clipboard.copy.len(); n > 0 {
 		noun := "file"
-		if len(copyPaths) != 1 {
+		if n != 1 {
 			noun = "files"
 		}
-		clipStatus += fmt.Sprintf(" COPY %d %s", len(copyPaths), noun)
+		clipStatus += fmt.Sprintf(" COPY %d %s", n, noun)
 	}
 	if fm.selected.len() > 0 {
 		clipStatus += fmt.Sprintf(" SELECTED %d", fm.selected.len())
@@ -1260,8 +1249,8 @@ func (fm *FileManager) render() {
 			}
 
 			entryPath := fm.selectedEntryPath(entry)
-			inCut := cutSet[entryPath]
-			inCopy := copySet[entryPath]
+			inCut := clipboard.cut.has(entryPath)
+			inCopy := clipboard.copy.has(entryPath)
 			inClip := inCut || inCopy
 			indent := 0
 			if inClip {
@@ -1483,18 +1472,8 @@ func (fm *FileManager) bookmarkLines(set bool) []string {
 	} else {
 		lines = append(lines, " Go to bookmark: ")
 	}
-	for c := byte('0'); c <= '9'; c++ {
-		if dir, ok := fm.bookmarks[c]; ok {
-			lines = append(lines, fmt.Sprintf("  %c  %s", c, dir))
-		}
-	}
-	for c := byte('a'); c <= 'z'; c++ {
-		if dir, ok := fm.bookmarks[c]; ok {
-			lines = append(lines, fmt.Sprintf("  %c  %s", c, dir))
-		}
-	}
-	for c := byte('A'); c <= 'Z'; c++ {
-		if dir, ok := fm.bookmarks[c]; ok {
+	for _, c := range bookmarkKeys {
+		if dir, ok := fm.share.contents.bookmarks[byte(c)]; ok {
 			lines = append(lines, fmt.Sprintf("  %c  %s", c, dir))
 		}
 	}
@@ -2215,7 +2194,8 @@ func gitRelativePath(absPath string) (string, error) {
 }
 
 func (fm *FileManager) clipboardPaste() {
-	cutPaths, copyPaths := loadClipboard()
+	fm.awaitShare()
+	cutPaths, copyPaths := fm.share.contents.clipboard.lists()
 	if len(cutPaths) == 0 && len(copyPaths) == 0 {
 		return
 	}
@@ -2229,7 +2209,7 @@ func (fm *FileManager) clipboardPaste() {
 	}
 
 	if len(cutPaths) > 0 {
-		_ = saveClipboard(nil, copyPaths)
+		fm.share.edit(shareEdit{kind: shareEditUncut, paths: cutPaths})
 	}
 	fm.loadDirectory()
 	fm.clampCursor()
@@ -2378,109 +2358,15 @@ func (fm *FileManager) deleteLines(paths []string, inside int) []string {
 
 // Bookmarks
 
-const bookmarksFileName = "fm_bookmarks"
-
-func bookmarksFilePath() (string, error) {
-	dir, err := GetHistoryDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, bookmarksFileName), nil
-}
-
-func loadBookmarks() map[byte]string {
-	bookmarks := make(map[byte]string)
-	path, err := bookmarksFilePath()
-	if err != nil {
-		return bookmarks
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return bookmarks
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if len(line) >= 3 && line[1] == ' ' {
-			bookmarks[line[0]] = line[2:]
-		}
-	}
-	return bookmarks
-}
+// bookmarkKeys are the keys a bookmark can have, in the order they are
+// listed.
+const bookmarkKeys = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 func isBookmarkChar(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // Clipboard
-
-const clipboardFileName = "fm_clipboard"
-
-func clipboardFilePath() (string, error) {
-	dir, err := GetHistoryDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, clipboardFileName), nil
-}
-
-func loadClipboard() ([]string, []string) {
-	path, err := clipboardFilePath()
-	if err != nil {
-		return nil, nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil
-	}
-	trimmed := strings.TrimRight(string(data), "\n")
-	if trimmed == "" {
-		return nil, nil
-	}
-	clipboard := newClipboardLists(nil, nil)
-	dirty := false
-	for line := range strings.SplitSeq(trimmed, "\n") {
-		op, path, found := strings.Cut(line, "\t")
-		if !found || path == "" || (op != "cut" && op != "copy") {
-			dirty = true
-			continue
-		}
-		clipboard.add(op, path)
-	}
-	cutPaths, copyPaths := clipboard.lists()
-	if dirty {
-		_ = saveClipboard(cutPaths, copyPaths)
-	}
-	return cutPaths, copyPaths
-}
-
-func saveClipboard(cutPaths []string, copyPaths []string) error {
-	if len(cutPaths) == 0 && len(copyPaths) == 0 {
-		return clearClipboard()
-	}
-	path, err := clipboardFilePath()
-	if err != nil {
-		return err
-	}
-	var sb strings.Builder
-	for _, p := range cutPaths {
-		sb.WriteString("cut\t")
-		sb.WriteString(p)
-		sb.WriteByte('\n')
-	}
-	for _, p := range copyPaths {
-		sb.WriteString("copy\t")
-		sb.WriteString(p)
-		sb.WriteByte('\n')
-	}
-	return os.WriteFile(path, []byte(sb.String()), 0644)
-}
-
-func clearClipboard() error {
-	path, err := clipboardFilePath()
-	if err != nil {
-		return err
-	}
-	return os.Remove(path)
-}
 
 // pathSet is a set of paths that keeps the order they were added in.
 // Adding, taking out and looking up a path take no scan of the set.
@@ -2567,50 +2453,4 @@ func (c *clipboardLists) add(op string, path string) {
 // lists gives the cut and copy lists, in the order their paths were added.
 func (c *clipboardLists) lists() ([]string, []string) {
 	return c.cut.list(), c.copy.list()
-}
-
-// addClipboardPaths adds paths to the cut or the copy list, reading and
-// writing the clipboard once.
-func addClipboardPaths(op string, paths []string) error {
-	if len(paths) == 0 {
-		return nil
-	}
-	clipboard := newClipboardLists(loadClipboard())
-	for _, p := range paths {
-		clipboard.add(op, p)
-	}
-	return saveClipboard(clipboard.lists())
-}
-
-func saveBookmarks(bookmarks map[byte]string) error {
-	path, err := bookmarksFilePath()
-	if err != nil {
-		return err
-	}
-	var sb strings.Builder
-	for c := byte('0'); c <= '9'; c++ {
-		if dir, ok := bookmarks[c]; ok {
-			sb.WriteByte(c)
-			sb.WriteByte(' ')
-			sb.WriteString(dir)
-			sb.WriteByte('\n')
-		}
-	}
-	for c := byte('a'); c <= 'z'; c++ {
-		if dir, ok := bookmarks[c]; ok {
-			sb.WriteByte(c)
-			sb.WriteByte(' ')
-			sb.WriteString(dir)
-			sb.WriteByte('\n')
-		}
-	}
-	for c := byte('A'); c <= 'Z'; c++ {
-		if dir, ok := bookmarks[c]; ok {
-			sb.WriteByte(c)
-			sb.WriteByte(' ')
-			sb.WriteString(dir)
-			sb.WriteByte('\n')
-		}
-	}
-	return os.WriteFile(path, []byte(sb.String()), 0644)
 }
