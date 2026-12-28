@@ -277,33 +277,24 @@ func diagKeys(diags []TypeError) []string {
 // replRun runs lines as the REPL does, with the REPL's replChecker: each is
 // checked, run only if it checks, and after a runtime error the stack is
 // restored. It returns why the run is a soundness failure, or "": a type
-// mismatch, a panic, or the checker's stack out of step with the runtime's.
-// report, if not nil, is told what happened to each line.
-func replRun(s *CoreSession, lines []*MShellFile, report func(i int, what string)) (why string, ran, failed int) {
+// mismatch, a panic, or the checker's stack out of step with the runtime's;
+// and how many lines ran, and of those how many stopped with a runtime error.
+func replRun(s *CoreSession, lines []*MShellFile) (why string, ran, failed int) {
 	r := &replChecker{session: s}
 	state := EvalState{CallStack: make([]CallStackItem, 0, 10)}
 	stack := MShellStack{}
 	context := ExecuteContext{Variables: map[string]MShellObject{}, Pbm: testPbm(), StandardOutput: io.Discard, StandardError: io.Discard}
 	callStackItem := CallStackItem{Name: "main", CallStackType: CALLSTACKFILE}
 	var defs []MShellDefinition
-	say := func(i int, what string) {
-		if report != nil {
-			report(i, what)
-		}
-	}
-	for i, ln := range lines {
+	for _, ln := range lines {
 		if err := state.CheckDefinitionNames(defs, ln.Definitions); err != nil {
-			say(i, "refused by the name check: "+err.Error())
 			continue
 		}
-		msgs, ok := r.check(ln)
-		if !ok {
-			say(i, "refused: "+strings.Join(msgs, "; "))
+		if _, ok := r.check(ln); !ok {
 			continue
 		}
 		if err := state.RegisterDeclarations(ln.Items, append(slices.Clone(defs), ln.Definitions...)); err != nil {
 			r.abort()
-			say(i, "refused by the runtime's declarations: "+err.Error())
 			continue
 		}
 		diverges := s.Diverges()
@@ -314,8 +305,7 @@ func replRun(s *CoreSession, lines []*MShellFile, report func(i int, what string
 			// REPL would see it again only if it stopped with an error.
 			ran++
 			failed++
-			dropped := r.failed(&stack)
-			say(i, fmt.Sprintf("diverges: not run, taken as stopped with a checked error; %d value(s) dropped", dropped))
+			r.failed(&stack)
 			continue
 		}
 		var result EvalResult
@@ -331,69 +321,20 @@ func replRun(s *CoreSession, lines []*MShellFile, report func(i int, what string
 		ran++
 		switch {
 		case panicked != "":
-			say(i, "PANIC: "+panicked)
 			return "panic: " + panicked, ran, failed
 		case result.ExitCalled:
-			say(i, "exit")
 			return "", ran, failed
 		case !result.Success && state.FailureKind == TypeMismatch:
-			say(i, "TYPE MISMATCH")
 			return "type mismatch", ran, failed
 		case !result.Success:
 			failed++
-			dropped := r.failed(&stack)
-			say(i, fmt.Sprintf("stopped with a checked error; %d value(s) dropped, stack %d", dropped, len(stack)))
-		default:
-			say(i, fmt.Sprintf("ran, stack %d", len(stack)))
+			r.failed(&stack)
 		}
 		if !r.inSync(stack) {
-			say(i, "OUT OF SYNC")
 			return fmt.Sprintf("the checker has %d values on the stack, the runtime %d", s.Len(), len(stack)), ran, failed
 		}
 	}
 	return "", ran, failed
-}
-
-// TestSessionScript runs MSH_SESSION_FILE as a REPL session, one line of
-// the file per REPL line (blank lines and lines starting with # skipped),
-// and prints what happened to each: refused, ran, or stopped with a runtime
-// error. It fails on a type mismatch at run time. For reviewing the REPL's
-// checking by hand.
-func TestSessionScript(t *testing.T) {
-	path := os.Getenv("MSH_SESSION_FILE")
-	if path == "" {
-		t.Skip("MSH_SESSION_FILE is not set")
-	}
-	src, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var lines []*MShellFile
-	var texts []string
-	for _, text := range strings.Split(string(src), "\n") {
-		if strings.TrimSpace(text) == "" || strings.HasPrefix(strings.TrimSpace(text), "#") {
-			continue
-		}
-		f, err := NewMShellParser(NewLexer(text, nil)).ParseFile()
-		if err != nil {
-			t.Logf("%-40s  does not parse: %v", text, err)
-			continue
-		}
-		lines = append(lines, f)
-		texts = append(texts, text)
-	}
-	devnull, _ := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	saved := os.Stderr
-	os.Stderr = devnull
-	why, _, _ := replRun(NewCoreBase(nil, nil).NewSession(0), lines, func(i int, what string) {
-		os.Stderr = saved
-		t.Logf("%-40s  %s", texts[i], what)
-		os.Stderr = devnull
-	})
-	os.Stderr = saved
-	if why != "" {
-		t.Errorf("%s", why)
-	}
 }
 
 // replLines splits a file into REPL lines at random item boundaries, so
@@ -408,52 +349,6 @@ func replLines(file *MShellFile, rng *rand.Rand) []*MShellFile {
 		}
 	}
 	return lines
-}
-
-// TestSessionProgramsSound runs generated programs (TypeSoundGen_test.go)
-// line by line through a session and the runtime, as the REPL would, and
-// fails on a type mismatch at run time. MSH_SESSION_PROGRAMS sets how many
-// (default 60) and MSH_GEN_SEED the first seed.
-func TestSessionProgramsSound(t *testing.T) {
-	programs := envTrials("MSH_SESSION_PROGRAMS", 60)
-	seed0 := int64(envTrials("MSH_GEN_SEED", 1))
-	base := NewCoreBase(nil, nil)
-	devnull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer devnull.Close()
-	saved := os.Stderr
-	os.Stderr = devnull
-	defer func() { os.Stderr = saved }()
-	slots := make([]genSlot, 1)
-	stop := make(chan struct{})
-	done := make(chan uint64)
-	go genWatchdog(slots, saved, stop, done)
-	defer func() { close(stop); <-done }()
-	ran, failed, lines := 0, 0, 0
-	for i := range programs {
-		seed := seed0 + int64(i)
-		p := &progGen{rng: rand.New(rand.NewSource(seed)), base: base}
-		p.risk = p.rng.Float64() * 0.3
-		slots[0].begin(seed, genGenerating)
-		src := p.generate()
-		file, err := parseMShellInput(src, &TokenFile{"gen.msh"})
-		if err != nil {
-			continue
-		}
-		ls := replLines(file, rand.New(rand.NewSource(seed)))
-		lines += len(ls)
-		slots[0].begin(seed, genRunning)
-		why, r, f := replRun(base.NewSession(0), ls, nil)
-		slots[0].begin(0, genIdle)
-		ran, failed = ran+r, failed+f
-		if why != "" {
-			os.Stderr = saved
-			t.Fatalf("seed %d: %s\n--- lines\n%s", seed, why, renderLines(ls))
-		}
-	}
-	t.Logf("%d programs, %d lines, %d ran, %d stopped with a runtime error", programs, lines, ran, failed)
 }
 
 func renderLines(lines []*MShellFile) string {
@@ -699,23 +594,6 @@ func TestCoreSessionPartsPastCap(t *testing.T) {
 	run(`drop`)
 	if d, keep := s.RuntimeError(); d != 1 || keep[0] {
 		t.Fatalf("depth %d keep %v", d, keep)
-	}
-}
-
-// TestCoreSessionEarlierCheck: an earlier line's check that this line's
-// types make fail says it is from an earlier line (found by review).
-func TestCoreSessionEarlierCheck(t *testing.T) {
-	s := NewCoreBase(nil, nil).NewSession(0)
-	if errs, ok := sessionLine(t, s, `[none] dup a! b!`); !ok {
-		t.Fatalf("%q", errs)
-	}
-	s.Commit()
-	errs, ok := sessionLine(t, s, `@a 5 just append drop`)
-	if ok {
-		t.Fatal("accepted")
-	}
-	if !strings.Contains(strings.Join(errs, "\n"), "of an earlier line") {
-		t.Fatalf("%q", errs)
 	}
 }
 

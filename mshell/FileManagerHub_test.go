@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -133,36 +132,6 @@ func TestShareEncoding(t *testing.T) {
 	}
 	if _, err := decodeEdit(whole[:len(whole)-1]); err == nil {
 		t.Fatal("a short edit was taken")
-	}
-}
-
-// What one pane does, the others see, and it outlives them.
-func TestHubShares(t *testing.T) {
-	dir := t.TempDir()
-	os.WriteFile(filepath.Join(dir, bookmarksFileName), []byte("a /before\n"), 0644)
-	a, b := startSharePane(t, dir), startSharePane(t, dir)
-	for _, p := range []*sharePane{a, b} {
-		p.wait("bookmark of before", func(c *fmContents) bool { return c.bookmarks['a'] == "/before" })
-	}
-	a.edit(copies("/x", "/y"))
-	b.wait("copy", holds("/x", "/y"))
-	b.edit(shareEdit{kind: shareEditCut, paths: []string{"/y", "/z"}})
-	b.edit(shareEdit{shareEditBookmark, 'B', []string{"/marked"}})
-	a.wait("cut and bookmark", func(c *fmContents) bool {
-		return clipboardText(c) == "cut\t/y\ncut\t/z\ncopy\t/x\n" && c.bookmarks['B'] == "/marked"
-	})
-	a.leave()
-	b.edit(shareEdit{kind: shareEditUncut, paths: []string{"/y"}})
-	b.leave()
-	waitHubEnd(t, dir)
-	if got := fileText(t, dir, clipboardFileName); got != "cut\t/z\ncopy\t/x\n" {
-		t.Errorf("clipboard file %q", got)
-	}
-	if got := fileText(t, dir, bookmarksFileName); got != "a /before\nB /marked\n" {
-		t.Errorf("bookmarks file %q", got)
-	}
-	if _, err := os.Lstat(hubSocketPath(dir)); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the socket is left: %v", err)
 	}
 }
 

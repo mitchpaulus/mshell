@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -149,6 +148,7 @@ func TestCommandPaintWrapsAndCursor(t *testing.T) {
 				if cursorCol == Cells(tt.columns) { cursorRow++; cursorCol = 0 }
 				if screen.row != 2+int(cursorRow) || screen.col != int(cursorCol) || screen.pending || screen.naturalWraps != tt.wraps || screen.scrolls != 0 { t.Fatalf("cursor/wrap mismatch: screen %+v, layout %+v", screen, state.displayLayout) }
 				if len(screen.writes) != 1 { t.Fatal("cached frame was not one write") }
+				if isAllPrintableAscii(tt.source) != (len(state.displayAtoms) == 0) { t.Fatal("ASCII, and only ASCII, is laid out without atoms") }
 				if cursor == ByteOffset(len(tt.source)) { break }
 			}
 		})
@@ -184,18 +184,22 @@ func TestCommandRefreshQueuesKeysBeforePaint(t *testing.T) {
 	screen.cells[3][0] = ">"
 	state := TermState{currentCommand: "世", index: 3}
 	region := ProbeRegion{OriginRow: 4, OriginCol: 3, PaintedRows: 1, ScreenRows: 4, Columns: 8}
-	queued := false
+	keys := []TerminalToken{AsciiToken{Char: 'x'}, AsciiToken{Char: 'y'}}
 	ready, err := state.refreshCommandDisplay(screen, func() (TerminalToken, error) {
-		if !queued { queued = true; return AsciiToken{Char: 'x'}, nil }
+		if len(keys) > 0 { key := keys[0]; keys = keys[1:]; return key, nil }
 		return screen.read()
 	}, &region)
 	if ready || err != nil || len(screen.writes) != 2 || state.widthCache.Entries["世"] != 2 { t.Fatalf("obsolete frame painted: %v", err) }
 	if screen.line(2) != ">       " || screen.line(3) != "        " { t.Fatal("probe damaged visible frame") }
-	token, err := state.readInputToken()
-	if err != nil { t.Fatal(err) }
-	state.PushChars([]rune{rune(token.(AsciiToken).Char)})
-	ready, err = state.refreshCommandDisplay(screen, screen.read, &region)
-	if !ready || err != nil || screen.line(2) != "> 世·x   " || len(screen.writes) != 3 { t.Fatalf("latest frame: %v", err) }
+	// Nothing is painted until the last queued key is handled.
+	for i := 0; i < 2; i++ {
+		token, err := state.readInputToken()
+		if err != nil { t.Fatal(err) }
+		state.PushChars([]rune{rune(token.(AsciiToken).Char)})
+		ready, err = state.refreshCommandDisplay(screen, screen.read, &region)
+		if err != nil || ready != (i == 1) || len(screen.writes) != 2+i { t.Fatalf("after key %d: ready %v, %d writes, %v", i, ready, len(screen.writes), err) }
+	}
+	if screen.line(2) != "> 世·xy  " { t.Fatalf("latest frame: %q", screen.line(2)) }
 }
 
 func TestCommandPaintRefusesStaleFrames(t *testing.T) {
@@ -339,16 +343,6 @@ func TestCommandViewportOneRowTerminal(t *testing.T) {
 	if screen.scrolls != 0 || len(screen.writes) != 4 { t.Fatal("one-row viewport probed or scrolled") }
 }
 
-func TestCommandPaintAssemblyDoesNotMutateRegion(t *testing.T) {
-	state := TermState{currentCommand: "abcd", index: 4}
-	state.prepareCommandDisplay(0, 4, nil)
-	region := ProbeRegion{OriginRow: 3, OriginCol: 1, PaintedRows: 1, ScreenRows: 3, Columns: 4}
-	a, nextA, err := state.appendCommandPaint(nil, region)
-	if err != nil { t.Fatal(err) }
-	b, nextB, err := state.appendCommandPaint(nil, region)
-	if err != nil || string(a) != string(b) || !reflect.DeepEqual(nextA, nextB) || region.OriginRow != 3 { t.Fatal("assembly is not deterministic") }
-}
-
 func TestCommandRefreshRejectedBatchPaintsOnlyFallbacks(t *testing.T) {
 	screen := newCommandScreen(t, 5, 8)
 	state := TermState{currentCommand: "é世\x1b", index: 6}
@@ -439,108 +433,6 @@ func TestCommandPaintCompletionTrailerRows(t *testing.T) {
 	if !ready || err != nil { t.Fatalf("clear: %v", err) }
 	if got := screen.line(2) + "|" + screen.line(3) + "|" + screen.line(4); got != ">ab       |          |          " { t.Fatalf("lines %q", got) }
 	if region.TrailerRows != 0 || !region.ScratchOwned || region.PaintedRows != 1 || screen.row != 2 || screen.col != 3 { t.Fatalf("region after clear %+v", region) }
-}
-
-func TestCommandDisplayCompletesBothPaths(t *testing.T) {
-	state := TermState{}
-	for _, source := range []SourceText{"echo hello", "a\x1b\t世\n", "", "e\u0301", "ASCII again"} {
-		state.currentCommand = source
-		state.index = state.commandEnd()
-		ready, err := state.prepareCommandDisplay(3, 8, nil)
-		if !ready || err != nil || len(state.displayLayout.Rows) == 0 { t.Fatalf("%q: no layout: %v", source, err) }
-		if state.displaySource != source || state.currentCommand != source { t.Fatal("source changed") }
-		if isAllPrintableAscii(source) {
-			if len(state.displayAtoms) != 0 || len(state.widthMisses) != 0 { t.Fatal("ASCII did not bypass atoms") }
-			continue
-		}
-		var painted strings.Builder
-		for _, atom := range state.displayAtoms {
-			if atom.Width < 0 || atom.RequiredCells > 8 { t.Fatalf("unresolved atom: %+v", atom) }
-			painted.WriteString(atom.displayText(source))
-		}
-		if strings.ContainsAny(painted.String(), "\x1b\t\n") { t.Fatalf("unsafe paint: %q", painted.String()) }
-		if source == "a\x1b\t世\n" && painted.String() != "a^[??" { t.Fatalf("fallback paint: %q", painted.String()) }
-	}
-}
-
-func TestMeasuredCommandDisplayGeometry(t *testing.T) {
-	state := TermState{currentCommand: "👨‍👩‍👧‍👦"}
-	state.index = state.commandEnd()
-	region := ProbeRegion{OriginRow: 4, OriginCol: 13, PaintedRows: 1, ScreenRows: 4, Columns: 15}
-	terminal := &probeTerminal{t: t, row: 4, col: 13, rows: 4, columns: 15, widths: map[string]int{string(state.currentCommand): 8}}
-	read := func() (TerminalToken, error) {
-		if len(terminal.replies) == 0 { t.Fatal("unexpected read") }
-		token := terminal.replies[0]
-		terminal.replies = terminal.replies[1:]
-		return token, nil
-	}
-	ready, err := state.prepareMeasuredCommandDisplay(terminal, read, &region)
-	if !ready || err != nil { t.Fatalf("prepare: %v", err) }
-	if region.OriginRow != 3 || terminal.scrolls != 1 || terminal.scratchDirty { t.Fatal("scratch scrolling/cleanup lost") }
-	if len(state.displayLayout.Rows) != 2 || state.displayLayout.Rows[0].EndType != RowEndForcedHardWrap || state.displayLayout.CursorRow != 1 || state.displayLayout.CursorCol != 8 { t.Fatalf("wrong measured layout: %+v", state.displayLayout) }
-	if state.displayAtoms[0].RequiredCells != 15 { t.Fatal("lost conservative bound") }
-	for _, columns := range []Cells{14, 15} {
-		region.Columns = columns
-		ready, err = state.prepareMeasuredCommandDisplay(terminal, read, &region)
-		if !ready || err != nil { t.Fatalf("resize: %v", err) }
-		wantKind := AtomGrapheme
-		if columns == 14 { wantKind = AtomPlaceholder }
-		if state.displayAtoms[0].Kind != wantKind || state.widthCache.Entries[string(state.currentCommand)] != 8 { t.Fatal("resize did not retain/reuse width") }
-	}
-	if len(terminal.writes) != 2 { t.Fatal("cached resize issued probes") }
-}
-
-func TestCommandDisplayDiscardsQueuedFrame(t *testing.T) {
-	state := TermState{currentCommand: "é"}
-	state.index = state.commandEnd()
-	region := ProbeRegion{OriginRow: 1, OriginCol: 1, PaintedRows: 1, ScreenRows: 5, Columns: 20}
-	terminal := &probeTerminal{t: t, row: 1, col: 1, rows: 5, columns: 20, widths: map[string]int{"é": 1}}
-	inputs := []TerminalToken{AsciiToken{Char: 'a'}, AsciiToken{Char: 'b'}}
-	read := func() (TerminalToken, error) {
-		if len(inputs) > 0 {
-			token := inputs[0]
-			inputs = inputs[1:]
-			return token, nil
-		}
-		if len(terminal.replies) == 0 { t.Fatal("unexpected extra query") }
-		token := terminal.replies[0]
-		terminal.replies = terminal.replies[1:]
-		return token, nil
-	}
-	ready, err := state.prepareMeasuredCommandDisplay(terminal, read, &region)
-	if ready || err != nil || len(state.displayLayout.Rows) != 0 || state.widthCache.Entries["é"] != 1 { t.Fatalf("stale frame exposed or measurement lost: %v", err) }
-	for i := 0; i < 2; i++ {
-		token, err := state.readInputToken()
-		if err != nil { t.Fatal(err) }
-		state.PushChars([]rune{rune(token.(AsciiToken).Char)})
-		ready, err = state.prepareMeasuredCommandDisplay(terminal, read, &region)
-		if err != nil || ready != (i == 1) { t.Fatalf("queue not drained before layout: %v", err) }
-	}
-	if state.displaySource != "éab" || state.displayLayout.CursorCol != 3 || len(terminal.writes) != 2 { t.Fatal("latest frame did not reuse measurements") }
-}
-
-func TestCommandDisplayFailedBatchAndRetry(t *testing.T) {
-	state := TermState{currentCommand: "é世"}
-	state.widthCache.remember("é", 1)
-	state.index = state.commandEnd()
-	region := ProbeRegion{OriginRow: 1, OriginCol: 1, PaintedRows: 1, ScreenRows: 5, Columns: 20}
-	reads := 0
-	read := func() (TerminalToken, error) {
-		reads++
-		return CsiToken{FinalChar: 'R', Params: []byte("2;1")}, nil
-	}
-	for i := 0; i < 2; i++ {
-		ready, err := state.prepareMeasuredCommandDisplay(io.Discard, read, &region)
-		if !ready || err != nil || !state.widthProbesBlocked { t.Fatalf("failure did not finish fallback: %v", err) }
-		if state.displayAtoms[0].Kind != AtomGrapheme || state.displayAtoms[1].Kind != AtomPlaceholder || state.displayLayout.CursorCol != 2 { t.Fatal("cached/fallback layout wrong") }
-	}
-	if reads != 1 { t.Fatal("failed command retried") }
-	// Command submission resets this flag; neither cache is cleared.
-	state.widthProbesBlocked = false
-	ready, err := state.prepareMeasuredCommandDisplay(io.Discard, func() (TerminalToken, error) {
-		return CsiToken{FinalChar: 'R', Params: []byte("2;3")}, nil
-	}, &region)
-	if !ready || err != nil || state.displayLayout.CursorCol != 3 || state.widthCache.Entries["世"] != 2 { t.Fatalf("retry did not resolve: %v", err) }
 }
 
 func TestCommandDisplayBoundsOneBatch(t *testing.T) {

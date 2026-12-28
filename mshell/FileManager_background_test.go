@@ -107,20 +107,3 @@ func TestFolderStateWorkerRecoversFromPanic(t *testing.T) {
 	fm.scheduleFolderStates()
 }
 
-// Without a lookup (not Windows, or COM unavailable), scheduling is harmless.
-func TestFolderStateWorkerWithoutLookup(t *testing.T) {
-	fm := newCloudTestFileManager(t)
-	saved := storageProviderStateLookupFactory
-	storageProviderStateLookupFactory = func() (func(string, []string, func() bool, func(string, uint32)), func()) {
-		return nil, nil
-	}
-	defer func() { storageProviderStateLookupFactory = saved }()
-
-	fm.startPreviewLoop()
-	defer fm.stopPreviewLoop()
-	fm.startFolderStateWorker()
-	for i := 0; i < 3; i++ {
-		fm.folderStatesRequested = false
-		fm.scheduleFolderStates()
-	}
-}

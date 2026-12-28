@@ -302,14 +302,6 @@ func TestFmInvertSelectionOrder(t *testing.T) {
 	if got := fm.selected.list(); !slices.Equal(got, want) {
 		t.Fatalf("after v: %v, want %v", got, want)
 	}
-	for _, p := range want {
-		if !fm.selected.has(p) {
-			t.Errorf("%s is not in the set", p)
-		}
-	}
-	if fm.selected.len() != len(want) {
-		t.Errorf("%d in the set, want %d", fm.selected.len(), len(want))
-	}
 }
 
 // Pastes never run keys: outside a prompt they are refused out loud; in

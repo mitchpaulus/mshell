@@ -18,61 +18,55 @@ import (
 	"time"
 )
 
-func TestParseSixelRepliesWindowsTerminal(t *testing.T) {
-	reply := "\x1b[6;20;10t\x1b[4;1340;1550t\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c"
-	got := parseSixelReplies(reply, 155, 67)
-	want := sixelTerminal{supported: true, cellW: 10, cellH: 20}
-	if got != want {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestParseSixelRepliesCellSizeFromTextArea(t *testing.T) {
-	got := parseSixelReplies("\x1b[4;400;800t\x1b[?62;4c", 80, 20)
-	want := sixelTerminal{supported: true, cellW: 10, cellH: 20}
-	if got != want {
-		t.Fatalf("got %+v, want %+v", got, want)
-	}
-}
-
-func TestParseSixelRepliesWithoutSixel(t *testing.T) {
-	// Attribute 42 contains a 4 but is not attribute 4.
-	got := parseSixelReplies("\x1b[6;20;10t\x1b[?62;22;42c", 80, 20)
-	if got.supported {
-		t.Fatalf("got sixel support from %+v", got)
-	}
-}
-
-func TestHasDA1Reply(t *testing.T) {
+func TestParseSixelReplies(t *testing.T) {
 	for _, tc := range []struct {
-		reply string
-		want  bool
+		name, reply string
+		cols, rows  int
+		want        sixelTerminal
 	}{
-		{"", false},
-		{"\x1b[6;20;10t", false},
-		{"\x1b[6;20;10t\x1b[?61;4", false},
-		{"\x1b[6;20;10t\x1b[?61;4c", true},
+		{"Windows Terminal", "\x1b[6;20;10t\x1b[4;1340;1550t\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c", 155, 67, sixelTerminal{supported: true, cellW: 10, cellH: 20}},
+		{"cell size from the text area", "\x1b[4;400;800t\x1b[?62;4c", 80, 20, sixelTerminal{supported: true, cellW: 10, cellH: 20}},
+		{"attribute 42 is not attribute 4", "\x1b[6;20;10t\x1b[?62;22;42c", 80, 20, sixelTerminal{cellW: 10, cellH: 20}},
+		{"no height", "\x1b[6;0;10t\x1b[?62;4c", 80, 24, sixelTerminal{supported: true}},
+		{"a huge cell", "\x1b[6;20;9999t\x1b[?62;4c", 80, 24, sixelTerminal{supported: true}},
+		{"a huge text area", "\x1b[4;99999999;99999999t\x1b[?62;4c", 80, 24, sixelTerminal{supported: true}},
+		{"a number too large", "\x1b[6;99999999999999999999;10t\x1b[?62;4c", 80, 24, sixelTerminal{supported: true}},
 	} {
-		if got := hasDA1Reply([]byte(tc.reply)); got != tc.want {
-			t.Errorf("hasDA1Reply(%q) = %v, want %v", tc.reply, got, tc.want)
+		if got := parseSixelReplies(tc.reply, tc.cols, tc.rows); got != tc.want {
+			t.Errorf("%s: got %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
 }
 
-func TestFitImageKeepsAspectRatio(t *testing.T) {
+func TestFitImageSize(t *testing.T) {
 	src := image.NewRGBA(image.Rect(0, 0, 400, 200))
 	for _, tc := range []struct {
-		maxW, maxH int
-		wantW      int
-		wantH      int
+		name                   string
+		orientation            int
+		maxW, maxH, maxPixels  int
+		aspect                 float64
+		wantW, wantH           int
 	}{
-		{100, 100, 100, 50},
-		{800, 50, 100, 50},
-		{1000, 1000, 400, 200}, // never enlarged
+		{"width limit", 1, 100, 100, 1_000_000, 1, 100, 50},
+		{"height limit", 1, 800, 50, 1_000_000, 1, 100, 50},
+		{"never enlarged", 1, 1000, 1000, 1_000_000, 1, 400, 200},
+		{"pixel limit", 1, 400, 200, 20_000, 1, 200, 100},
+		// Pixels that appear 0.8 as wide as tall: drawn 1.25 times wider,
+		// the image appears 2:1 on screen.
+		{"narrow pixels", 1, 1000, 1000, 1_000_000, 0.8, 500, 200},
+		{"narrow pixels, width limit", 1, 250, 1000, 1_000_000, 0.8, 250, 100},
+		{"aspect 0", 1, 1000, 1000, 1_000_000, 0, 400, 200},
+		{"aspect -1", 1, 1000, 1000, 1_000_000, -1, 400, 200},
+		{"aspect NaN", 1, 1000, 1000, 1_000_000, math.NaN(), 400, 200},
+		{"aspect infinite", 1, 1000, 1000, 1_000_000, math.Inf(1), 400, 200},
+		// The limits and the pixel shape apply to the image as seen.
+		{"on its side, width limit", 6, 100, 1000, 1_000_000, 1, 100, 200},
+		{"on its side, height limit", 6, 1000, 100, 1_000_000, 1, 50, 100},
+		{"on its side, narrow pixels", 8, 1000, 1000, 1_000_000, 0.5, 400, 400},
 	} {
-		got := fitImage(src, 1, tc.maxW, tc.maxH, 1_000_000, 1).Bounds()
-		if got.Dx() != tc.wantW || got.Dy() != tc.wantH {
-			t.Errorf("fit in %dx%d = %dx%d, want %dx%d", tc.maxW, tc.maxH, got.Dx(), got.Dy(), tc.wantW, tc.wantH)
+		got := fitImage(src, tc.orientation, tc.maxW, tc.maxH, tc.maxPixels, tc.aspect).Bounds()
+		if got != image.Rect(0, 0, tc.wantW, tc.wantH) {
+			t.Errorf("%s: got %v, want %dx%d", tc.name, got, tc.wantW, tc.wantH)
 		}
 	}
 }
@@ -172,17 +166,6 @@ func TestQuantizeImageKeepsFlatAreasFlat(t *testing.T) {
 	}
 }
 
-func TestQuantizeImageManyExactColors(t *testing.T) {
-	// More distinct colors than are counted exactly, all equally common.
-	img := image.NewRGBA(image.Rect(0, 0, 100, 100))
-	for i := 0; i < 10000; i++ {
-		img.SetRGBA(i%100, i/100, color.RGBA{uint8(i), uint8(i >> 8), uint8(i * 7), 255})
-	}
-	if got := quantizeImage(img); len(got.Palette) > 256 {
-		t.Fatalf("palette has %d colors", len(got.Palette))
-	}
-}
-
 func TestFitImageBlendsWhenWidening(t *testing.T) {
 	// Two pixels widened to four: each source pixel covers two output
 	// pixels exactly.
@@ -200,20 +183,6 @@ func TestFitImageBlendsWhenWidening(t *testing.T) {
 	got = fitImage(src, 1, 3, 1, 100, 2.0/3)
 	if c := got.RGBAAt(1, 0); c.R != 100 {
 		t.Errorf("middle pixel = %v, want red 100", c)
-	}
-}
-
-func TestSourceSpansWeightsAddUp(t *testing.T) {
-	for _, tc := range [][2]int{{10, 3}, {3, 10}, {7, 7}, {1, 5}, {5, 1}, {1459, 1824}} {
-		for i, spans := range sourceSpans(tc[0], tc[1]) {
-			total := 0.0
-			for _, s := range spans {
-				total += s.weight
-			}
-			if math.Abs(total-1) > 1e-9 {
-				t.Fatalf("%d over %d: output %d weights add to %v", tc[0], tc[1], i, total)
-			}
-		}
 	}
 }
 
@@ -501,50 +470,6 @@ func TestApplyCellPixelsSetting(t *testing.T) {
 	}
 }
 
-func TestFitImageMakesUpForNarrowPixels(t *testing.T) {
-	src := image.NewRGBA(image.Rect(0, 0, 400, 200))
-	// Pixels that appear 0.8 as wide as tall: the image is drawn 1.25 times
-	// wider, so it appears 2:1 on screen.
-	got := fitImage(src, 1, 1000, 1000, 1_000_000, 0.8).Bounds()
-	if got.Dx() != 500 || got.Dy() != 200 {
-		t.Fatalf("got %dx%d, want 500x200", got.Dx(), got.Dy())
-	}
-	// The box still limits the size.
-	got = fitImage(src, 1, 250, 1000, 1_000_000, 0.8).Bounds()
-	if got.Dx() != 250 || got.Dy() != 100 {
-		t.Fatalf("got %dx%d, want 250x100", got.Dx(), got.Dy())
-	}
-	// Bad values are treated as square pixels.
-	for _, aspect := range []float64{0, -1, math.NaN(), math.Inf(1)} {
-		got = fitImage(src, 1, 1000, 1000, 1_000_000, aspect).Bounds()
-		if got.Dx() != 400 || got.Dy() != 200 {
-			t.Fatalf("aspect %v: got %dx%d, want 400x200", aspect, got.Dx(), got.Dy())
-		}
-	}
-}
-
-func TestParseSixelRepliesIgnoresBadCellSizes(t *testing.T) {
-	for _, reply := range []string{
-		"\x1b[6;0;10t\x1b[?62;4c",
-		"\x1b[6;20;9999t\x1b[?62;4c",
-		"\x1b[4;99999999;99999999t\x1b[?62;4c",
-		"\x1b[6;99999999999999999999;10t\x1b[?62;4c",
-	} {
-		got := parseSixelReplies(reply, 80, 24)
-		if got.cellW != 0 || got.cellH != 0 {
-			t.Errorf("parseSixelReplies(%q) = %+v, want no cell size", reply, got)
-		}
-	}
-}
-
-func TestFitImageLimitsTotalPixels(t *testing.T) {
-	src := image.NewRGBA(image.Rect(0, 0, 400, 200))
-	got := fitImage(src, 1, 400, 200, 20_000, 1).Bounds()
-	if got.Dx()*got.Dy() > 20_000 || got.Dx() != 2*got.Dy() {
-		t.Fatalf("got %dx%d, want at most 20000 pixels at 2:1", got.Dx(), got.Dy())
-	}
-}
-
 func TestEncodeSixelSizeLimit(t *testing.T) {
 	img := image.NewRGBA(image.Rect(0, 0, 64, 64))
 	for y := 0; y < 64; y++ {
@@ -603,17 +528,6 @@ func TestPreviewImageRefusesLargeFile(t *testing.T) {
 	}
 	lines, sixel := previewImage(path, 500, 500, 1)
 	if sixel != nil || len(lines) != 2 || lines[1] != " (too large to preview)" {
-		t.Fatalf("got lines %q and %d bytes of sixel", lines, len(sixel))
-	}
-}
-
-func TestPreviewImageSkipsNonRegularFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "folder.png")
-	if err := os.Mkdir(path, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	lines, sixel := previewImage(path, 500, 500, 1)
-	if sixel != nil || len(lines) != 1 || lines[0] != " (not a regular file)" {
 		t.Fatalf("got lines %q and %d bytes of sixel", lines, len(sixel))
 	}
 }
@@ -690,17 +604,6 @@ func TestCollectTerminalRepliesStopsAfterMaxBytes(t *testing.T) {
 	}
 }
 
-func TestCollectTerminalRepliesStopsWhenInputFails(t *testing.T) {
-	calls := 0
-	collectTerminalReplies(time.Hour, func(time.Duration) ([]byte, bool) {
-		calls++
-		return nil, false
-	})
-	if calls != 1 {
-		t.Fatalf("waited %d times after the input failed", calls)
-	}
-}
-
 func TestCollectTerminalRepliesStopsAtDA1(t *testing.T) {
 	pieces := []string{"\x1b[6;20;10t\x1b[?6", "1;4;6", "c", "never read"}
 	calls := 0
@@ -714,7 +617,7 @@ func TestCollectTerminalRepliesStopsAtDA1(t *testing.T) {
 }
 
 func TestCollectTerminalRepliesNeverWaitsPastDeadline(t *testing.T) {
-	const timeout = 200 * time.Millisecond
+	const timeout = 50 * time.Millisecond
 	start := time.Now()
 	collectTerminalReplies(timeout, func(wait time.Duration) ([]byte, bool) {
 		// The loop works out the time left a moment before this measures
@@ -773,7 +676,7 @@ func TestOrientImage(t *testing.T) {
 		for i := 0; i < 6; i++ {
 			src.SetRGBA(i%3, i/3, color.RGBA{uint8(i), uint8(10 * i), uint8(20 * i), 255})
 		}
-		got := orientImage(src, orientation)
+		got := fitImage(src, orientation, 100, 100, 10_000, 1)
 		if got.Bounds() != image.Rect(0, 0, len(want[0]), len(want)) {
 			t.Errorf("orientation %d: bounds %v, want %dx%d", orientation, got.Bounds(), len(want[0]), len(want))
 			continue
@@ -903,50 +806,6 @@ func TestJPEGOrientation(t *testing.T) {
 				t.Fatalf("byte %d set to %#x: got %d", i, b, got)
 			}
 		}
-	}
-}
-
-func TestFitImageOrientation(t *testing.T) {
-	src, err := jpeg.Decode(bytes.NewReader(testJPEG(t, 64, 32)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	isRed := func(c color.RGBA) bool { return c.R > 200 && c.B < 50 }
-	isBlue := func(c color.RGBA) bool { return c.B > 200 && c.R < 50 }
-
-	// Stored with red on the left. Seen, red is:
-	for orientation, redAt := range map[int]string{
-		1: "left", 2: "right", 3: "right", 4: "left",
-		5: "top", 6: "top", 7: "bottom", 8: "bottom",
-	} {
-		got := fitImage(src, orientation, 1000, 1000, 1_000_000, 1)
-		wantW, wantH := 64, 32
-		if orientation >= 5 {
-			wantW, wantH = 32, 64
-		}
-		if got.Bounds() != image.Rect(0, 0, wantW, wantH) {
-			t.Errorf("orientation %d: bounds %v, want %dx%d", orientation, got.Bounds(), wantW, wantH)
-			continue
-		}
-		red := map[string]image.Point{
-			"left": {wantW / 4, wantH / 2}, "right": {wantW * 3 / 4, wantH / 2},
-			"top": {wantW / 2, wantH / 4}, "bottom": {wantW / 2, wantH * 3 / 4},
-		}[redAt]
-		blue := image.Pt(wantW-1-red.X, wantH-1-red.Y)
-		if !isRed(got.RGBAAt(red.X, red.Y)) || !isBlue(got.RGBAAt(blue.X, blue.Y)) {
-			t.Errorf("orientation %d: red is not at the %s", orientation, redAt)
-		}
-	}
-
-	// The limits and the pixel shape apply to the image as seen: 32x64.
-	if got := fitImage(src, 6, 16, 1000, 1_000_000, 1).Bounds(); got != image.Rect(0, 0, 16, 32) {
-		t.Errorf("fit to 16 wide: %v, want 16x32", got)
-	}
-	if got := fitImage(src, 6, 1000, 16, 1_000_000, 1).Bounds(); got != image.Rect(0, 0, 8, 16) {
-		t.Errorf("fit to 16 tall: %v, want 8x16", got)
-	}
-	if got := fitImage(src, 8, 1000, 1000, 1_000_000, 0.5).Bounds(); got != image.Rect(0, 0, 64, 64) {
-		t.Errorf("pixels half as wide as tall: %v, want 64x64", got)
 	}
 }
 

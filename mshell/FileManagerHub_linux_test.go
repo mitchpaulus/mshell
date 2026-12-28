@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // hubProcesses finds the hubs for the files in dir.
@@ -26,7 +28,8 @@ func hubProcesses(dir string) (pids []int) {
 }
 
 // Hubs that are killed at any moment lose no edit, and the panes go on with
-// the next hub.
+// the next hub. The end of the terminal a hub was started from does not end
+// it, and it keeps no directory of a pane in use.
 func TestHubKilled(t *testing.T) {
 	dir := t.TempDir()
 	a, b := startSharePane(t, dir), startSharePane(t, dir)
@@ -54,8 +57,15 @@ func TestHubKilled(t *testing.T) {
 	}
 	a.wait("every edit", holds(want...))
 	b.wait("every edit", holds(want...))
-	if pids := hubProcesses(dir); len(pids) != 1 {
-		t.Errorf("hubs %v", pids)
+	pids := hubProcesses(dir)
+	if len(pids) != 1 {
+		t.Fatalf("hubs %v", pids)
+	}
+	if sid, err := unix.Getsid(pids[0]); err != nil || sid != pids[0] {
+		t.Errorf("session %d of process %d, %v", sid, pids[0], err)
+	}
+	if cwd, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pids[0])); cwd != dir {
+		t.Errorf("working directory %q", cwd)
 	}
 	a.leave()
 	b.leave()
@@ -65,30 +75,3 @@ func TestHubKilled(t *testing.T) {
 	}
 }
 
-// The hub survives the end of the terminal it was started from, and a pane
-// that is killed.
-func TestHubIsDetached(t *testing.T) {
-	dir := t.TempDir()
-	a := startSharePane(t, dir)
-	a.wait("contents", holds())
-	pids := hubProcesses(dir)
-	if len(pids) != 1 {
-		t.Fatalf("hubs %v", pids)
-	}
-	if sid, err := getsid(pids[0]); err != nil || sid != pids[0] {
-		t.Errorf("session %d of process %d, %v", sid, pids[0], err)
-	}
-	if cwd, _ := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pids[0])); cwd != dir {
-		t.Errorf("working directory %q", cwd)
-	}
-	a.leave()
-	waitHubEnd(t, dir)
-}
-
-func getsid(pid int) (int, error) {
-	sid, _, errno := syscall.Syscall(syscall.SYS_GETSID, uintptr(pid), 0, 0)
-	if errno != 0 {
-		return 0, errno
-	}
-	return int(sid), nil
-}

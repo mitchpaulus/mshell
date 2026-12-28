@@ -48,197 +48,65 @@ func TestAddPreviousDirectoryDedupesAndMovesToEnd(t *testing.T) {
 	}
 }
 
-func TestRunCdhChangesToSelectedDirectory(t *testing.T) {
-	originalCwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chdir(originalCwd)
-	})
-
-	baseDir := t.TempDir()
-	dir1 := filepath.Join(baseDir, "dir1")
-	dir2 := filepath.Join(baseDir, "dir2")
-	currentDir := filepath.Join(baseDir, "current")
-	for _, d := range []string{dir1, dir2, currentDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatalf("mkdir failed for %s: %v", d, err)
+// cdhTestDirs makes the directories current, dir1 and dir2, and changes to
+// current for the test.
+func cdhTestDirs(t *testing.T) (current, dir1, dir2 string) {
+	t.Helper()
+	base := t.TempDir()
+	current, dir1, dir2 = filepath.Join(base, "current"), filepath.Join(base, "dir1"), filepath.Join(base, "dir2")
+	for _, d := range []string{current, dir1, dir2} {
+		if err := os.Mkdir(d, 0755); err != nil {
+			t.Fatal(err)
 		}
 	}
+	t.Chdir(current)
+	return current, dir1, dir2
+}
 
-	if err := os.Chdir(currentDir); err != nil {
-		t.Fatalf("chdir failed for %s: %v", currentDir, err)
-	}
-
-	state := &EvalState{PreviousDirectories: []string{dir1, dir2}}
-	var output bytes.Buffer
-	context := ExecuteContext{
-		StandardInput:  strings.NewReader("a\n"),
-		StandardOutput: &output,
-	}
-
-	result, err := state.RunCdh(context)
-	if err != nil {
-		t.Fatalf("RunCdh returned error: %v", err)
-	}
-	if !result.Success {
-		t.Fatalf("RunCdh returned failure")
-	}
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed after cdh: %v", err)
-	}
-	if cwd != dir2 {
-		t.Fatalf("cwd mismatch: got %s want %s", cwd, dir2)
-	}
-
-	menuOutput := output.String()
-	if !strings.Contains(menuOutput, " b  2)") || !strings.Contains(menuOutput, " a  1)") {
-		t.Fatalf("menu output missing expected entries: %q", menuOutput)
+func expectCwd(t *testing.T, want string) {
+	t.Helper()
+	if got, err := os.Getwd(); err != nil || got != want {
+		t.Fatalf("cwd: got %s, %v, want %s", got, err, want)
 	}
 }
 
-func TestRunCdhCtrlCCancelsPrompt(t *testing.T) {
-	originalCwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chdir(originalCwd)
-	})
-
-	baseDir := t.TempDir()
-	currentDir := filepath.Join(baseDir, "current")
-	previousDir := filepath.Join(baseDir, "previous")
-	for _, d := range []string{currentDir, previousDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatalf("mkdir failed for %s: %v", d, err)
+func TestRunCdh(t *testing.T) {
+	current, dir1, dir2 := cdhTestDirs(t)
+	run := func(input string) string {
+		t.Helper()
+		state := &EvalState{PreviousDirectories: []string{dir1, current, dir2}}
+		var output bytes.Buffer
+		result, err := state.RunCdh(ExecuteContext{StandardInput: strings.NewReader(input), StandardOutput: &output})
+		if err != nil || !result.Success {
+			t.Fatalf("RunCdh on %q: success %v, error %v", input, result.Success, err)
 		}
+		return output.String()
 	}
 
-	if err := os.Chdir(currentDir); err != nil {
-		t.Fatalf("chdir failed for %s: %v", currentDir, err)
-	}
+	run("\x03")
+	expectCwd(t, current)
 
-	state := &EvalState{PreviousDirectories: []string{previousDir}}
-	var output bytes.Buffer
-	context := ExecuteContext{
-		StandardInput:  strings.NewReader("\x03"),
-		StandardOutput: &output,
-	}
-
-	result, err := state.RunCdh(context)
-	if err != nil {
-		t.Fatalf("RunCdh returned error: %v", err)
-	}
-	if !result.Success {
-		t.Fatalf("RunCdh should succeed when cancelled")
-	}
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed after cdh cancel: %v", err)
-	}
-	if cwd != currentDir {
-		t.Fatalf("cwd should be unchanged on cancel: got %s want %s", cwd, currentDir)
+	// The newest directory is the first choice, and the current one is none.
+	menu := run("a\n")
+	expectCwd(t, dir2)
+	if !strings.Contains(menu, " b  2)  "+dir1) || !strings.Contains(menu, " a  1)  "+dir2) || strings.Contains(menu, current) {
+		t.Fatalf("menu: %q", menu)
 	}
 }
 
-func TestRunCdhExcludesCurrentDirectoryFromMenu(t *testing.T) {
-	originalCwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chdir(originalCwd)
-	})
-
-	baseDir := t.TempDir()
-	currentDir := filepath.Join(baseDir, "current")
-	previousDir := filepath.Join(baseDir, "previous")
-	for _, d := range []string{currentDir, previousDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatalf("mkdir failed for %s: %v", d, err)
+func TestRunCdp(t *testing.T) {
+	current, dir1, dir2 := cdhTestDirs(t)
+	for _, tc := range []struct {
+		previous []string
+		want     string
+	}{
+		{nil, current},
+		{[]string{dir1, dir2}, dir2},
+	} {
+		state := &EvalState{PreviousDirectories: tc.previous}
+		if result, err := state.RunCdp(); err != nil || !result.Success {
+			t.Fatalf("RunCdp with %v: success %v, error %v", tc.previous, result.Success, err)
 		}
-	}
-
-	if err := os.Chdir(currentDir); err != nil {
-		t.Fatalf("chdir failed for %s: %v", currentDir, err)
-	}
-
-	state := &EvalState{PreviousDirectories: []string{currentDir, previousDir}}
-	var output bytes.Buffer
-	context := ExecuteContext{
-		StandardInput:  strings.NewReader("a\n"),
-		StandardOutput: &output,
-	}
-
-	result, err := state.RunCdh(context)
-	if err != nil {
-		t.Fatalf("RunCdh returned error: %v", err)
-	}
-	if !result.Success {
-		t.Fatalf("RunCdh returned failure")
-	}
-
-	menuOutput := output.String()
-	if strings.Contains(menuOutput, currentDir) {
-		t.Fatalf("menu output should not include current directory: %q", menuOutput)
-	}
-	if !strings.Contains(menuOutput, previousDir) {
-		t.Fatalf("menu output should include previous directory: %q", menuOutput)
-	}
-}
-
-func TestRunCdpChangesToMostRecentPreviousDirectory(t *testing.T) {
-	originalCwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chdir(originalCwd)
-	})
-
-	baseDir := t.TempDir()
-	currentDir := filepath.Join(baseDir, "current")
-	previousDir := filepath.Join(baseDir, "previous")
-	for _, d := range []string{currentDir, previousDir} {
-		if err := os.MkdirAll(d, 0755); err != nil {
-			t.Fatalf("mkdir failed for %s: %v", d, err)
-		}
-	}
-
-	if err := os.Chdir(currentDir); err != nil {
-		t.Fatalf("chdir failed for %s: %v", currentDir, err)
-	}
-
-	state := &EvalState{PreviousDirectories: []string{previousDir}}
-	result, err := state.RunCdp()
-	if err != nil {
-		t.Fatalf("RunCdp returned error: %v", err)
-	}
-	if !result.Success {
-		t.Fatalf("RunCdp returned failure")
-	}
-
-	cwd, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("getwd failed after cdp: %v", err)
-	}
-	if cwd != previousDir {
-		t.Fatalf("cwd mismatch: got %s want %s", cwd, previousDir)
-	}
-}
-
-func TestRunCdpFailsWithoutHistory(t *testing.T) {
-	state := &EvalState{}
-	result, err := state.RunCdp()
-	if err != nil {
-		t.Fatalf("expected no error when history is empty, got: %v", err)
-	}
-	if !result.Success {
-		t.Fatalf("expected success when history is empty")
+		expectCwd(t, tc.want)
 	}
 }

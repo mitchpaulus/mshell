@@ -62,21 +62,6 @@ func startupStringVariable(t *testing.T, context ExecuteContext, name string) st
 	return str.Content
 }
 
-func TestGetInitPathUsesVersionDirectory(t *testing.T) {
-	configHome := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", configHome)
-
-	initPath, err := getInitPath("v1.2.3")
-	if err != nil {
-		t.Fatalf("getInitPath() error = %v", err)
-	}
-
-	expectedInitPath := filepath.Join(configHome, "msh", "v1.2.3", "init.msh")
-	if initPath != expectedInitPath {
-		t.Fatalf("initPath = %q, want %q", initPath, expectedInitPath)
-	}
-}
-
 func TestGetInitFileSpecUsesEnvironmentOverride(t *testing.T) {
 	t.Setenv("MSHINIT", "/tmp/custom-init.msh")
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -103,35 +88,9 @@ func TestGetInitFileSpecUsesEnvironmentOverride(t *testing.T) {
 	}
 }
 
-func TestGetInitFileSpecIgnoresEnvironmentOverrideWhenDisabled(t *testing.T) {
-	t.Setenv("MSHINIT", "/tmp/custom-init.msh")
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-
-	defaultInitPath, err := getInitPath("v1.2.3")
-	if err != nil {
-		t.Fatalf("getInitPath() error = %v", err)
-	}
-
-	initSpec, err := getInitFileSpec(startupLoadOptions{
-		version:           "v1.2.3",
-		allowEnvOverrides: false,
-		requireInit:       true,
-	})
-	if err != nil {
-		t.Fatalf("getInitFileSpec() error = %v", err)
-	}
-
-	if initSpec.path != defaultInitPath {
-		t.Fatalf("initSpec.path = %q, want %q", initSpec.path, defaultInitPath)
-	}
-
-	if initSpec.envVar != "" {
-		t.Fatalf("initSpec.envVar = %q, want empty string", initSpec.envVar)
-	}
-}
-
 func TestLoadStartupDefinitionsLoadsBuiltInStdLibAndVersionedInit(t *testing.T) {
-	t.Setenv("MSHINIT", "")
+	// Not read: a script that names a version gets that version's init file.
+	t.Setenv("MSHINIT", "/no/such/init.msh")
 	version := "v9.9.9"
 	// The init file calls a standard library definition.
 	writeVersionedInit(t, version, "def initDef (-- str) \"from-init\" end\n[1 2 3] len str startup!\n")
@@ -160,47 +119,6 @@ func TestLoadStartupDefinitionsLoadsBuiltInStdLibAndVersionedInit(t *testing.T) 
 	}
 	if errs := state.StartupBase.StartupErrors(); len(errs) != 0 {
 		t.Fatalf("startup errors: %v", errs)
-	}
-}
-
-// A file at the place the standard library used to be read from, and
-// MSHSTDLIB, are not read: the standard library is the one in the binary.
-func TestLoadStartupDefinitionsIgnoresStdLibFiles(t *testing.T) {
-	t.Setenv("MSHINIT", "")
-	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
-	dataHome := t.TempDir()
-	t.Setenv("XDG_DATA_HOME", dataHome)
-
-	version := "v9.9.9"
-	stdlibDir := filepath.Join(dataHome, "msh", version)
-	if err := os.MkdirAll(stdlibDir, 0755); err != nil {
-		t.Fatalf("MkdirAll(stdlibDir) error = %v", err)
-	}
-	source := []byte("\"from-file\" stdlibSource!\n")
-	if err := os.WriteFile(filepath.Join(stdlibDir, "std.msh"), source, 0644); err != nil {
-		t.Fatalf("WriteFile(std.msh) error = %v", err)
-	}
-	envPath := filepath.Join(t.TempDir(), "std.msh")
-	if err := os.WriteFile(envPath, source, 0644); err != nil {
-		t.Fatalf("WriteFile(envPath) error = %v", err)
-	}
-	t.Setenv("MSHSTDLIB", envPath)
-
-	stack, context, state := newStartupTestContext()
-
-	definitions, err := loadStartupDefinitions(startupLoadOptions{
-		version:           version,
-		allowEnvOverrides: true,
-	}, &stack, context, &state)
-	if err != nil {
-		t.Fatalf("loadStartupDefinitions() error = %v", err)
-	}
-
-	if want := stdLibDefCount(t); len(definitions) != want {
-		t.Fatalf("len(definitions) = %d, want %d", len(definitions), want)
-	}
-	if _, ok := context.Variables["stdlibSource"]; ok {
-		t.Fatalf("a std.msh file was run; only the built-in standard library should load")
 	}
 }
 

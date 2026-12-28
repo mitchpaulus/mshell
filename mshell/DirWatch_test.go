@@ -19,6 +19,7 @@ type watchTest struct {
 
 func newWatchTest(t *testing.T) *watchTest {
 	t.Helper()
+	t.Parallel() // these tests mostly wait
 	watcher, err := newDirWatcher()
 	if err != nil {
 		t.Fatal(err)

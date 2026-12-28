@@ -115,14 +115,22 @@ func TestAtomLayoutMixedProperties(t *testing.T) {
 	pieces := []string{"a", " ", "\n", "\r\n", "\r", "\t", "\x00", "\x1b", "\x7f", "\u0085", "\xff", "世", "é", "e\u0301", "\u0301", "👨‍👩‍👧‍👦", "❤️", "🇺🇸", "🇨", "±"}
 	rng := rand.New(rand.NewSource(17))
 	var dst []LayoutRow
+	var command SourceText
+	var model int
+	var columns, startCol Cells
+	defer func() {
+		if t.Failed() {
+			t.Logf("source %q, width model %d, %d columns, start column %d", command, model, columns, startCol)
+		}
+	}()
 	for sample := 0; sample < 120; sample++ {
 		var text strings.Builder
 		for n := rng.Intn(25); n > 0; n-- {
 			text.WriteString(pieces[rng.Intn(len(pieces))])
 		}
-		command := SourceText(text.String())
-		for model := 0; model < 2; model++ {
-			for _, columns := range []Cells{2, 3, 4, 5, 10, 15, 20} {
+		command = SourceText(text.String())
+		for model = 0; model < 2; model++ {
+			for _, columns = range []Cells{2, 3, 4, 5, 10, 15, 20} {
 				atoms := segmentAtomsInto(nil, command)
 				cache := &WidthCache{}
 				for _, atom := range atoms {
@@ -142,14 +150,12 @@ func TestAtomLayoutMixedProperties(t *testing.T) {
 				for _, atom := range atoms {
 					boundaries = append(boundaries, atom.SourceEnd)
 				}
-				for startCol := Cells(0); startCol < columns; startCol++ {
-					t.Run(fmt.Sprintf("sample%d/widths%d/columns%d/start%d", sample, model, columns, startCol), func(t *testing.T) {
-						for _, cursor := range boundaries {
-							got := layoutAtomsInto(dst, atoms, cursor, startCol, columns)
-							dst = got.Rows
-							checkAtomLayout(t, atoms, cursor, startCol, columns, got)
-						}
-					})
+				for startCol = 0; startCol < columns; startCol++ {
+					for _, cursor := range boundaries {
+						got := layoutAtomsInto(dst, atoms, cursor, startCol, columns)
+						dst = got.Rows
+						checkAtomLayout(t, atoms, cursor, startCol, columns, got)
+					}
 				}
 				if !slices.Equal(atoms, original) {
 					t.Fatalf("layout mutated atoms for source %q", command)
@@ -268,38 +274,12 @@ func TestWidthBatchCandidateBounds(t *testing.T) {
 	}
 	for bound := Cells(2); bound <= 14; bound += 2 {
 		for width := Cells(0); width <= bound+1; width++ {
-			t.Run(fmt.Sprintf("bound%d/width%d", bound, width), func(t *testing.T) {
-				got, err := widthFromCursorReport(CursorReport{Row: 5, Column: OneBasedTerminalCoord(width+1)}, 5, bound)
-				if width >= 1 && width <= bound {
-					if err != nil || got != width {
-						t.Fatalf("valid observation rejected: %d, %v", got, err)
-					}
-				} else if err == nil {
-					t.Fatal("out-of-bound observation accepted")
-				}
-			})
+			got, err := widthFromCursorReport(CursorReport{Row: 5, Column: OneBasedTerminalCoord(width+1)}, 5, bound)
+			if valid := width >= 1 && width <= bound; valid != (err == nil) || valid && got != width {
+				t.Errorf("width %d with bound %d: got %d, %v", width, bound, got, err)
+			}
 		}
 	}
-}
-
-func TestAtomLayoutConsecutiveHardBreaks(t *testing.T) {
-	atoms := segmentAtomsInto(nil, "\r\n\n")
-	want := []LayoutRow{
-		{AtomStart: 0, AtomEnd: 0, EndType: RowEndHard},
-		{AtomStart: 1, AtomEnd: 1, EndType: RowEndHard},
-		{AtomStart: 2, AtomEnd: 2, EndType: RowEndFinal},
-	}
-	for i, cursor := range []ByteOffset{0, 2, 3} {
-		got := layoutAtomsInto(nil, atoms, cursor, 4, 5)
-		col := Cells(0)
-		if i == 0 {
-			col = 4
-		}
-		if !slices.Equal(got.Rows, want) || got.CursorRow != RowIndex(i) || got.CursorCol != col || got.PendingWrap {
-			t.Fatalf("cursor %d: got %+v, want rows %+v and cursor (%d, %d)", cursor, got, want, i, col)
-		}
-	}
-	requireLayoutPanic(t, func() { layoutAtomsInto(nil, atoms, 1, 4, 5) })
 }
 
 func requireLayoutPanic(t *testing.T, f func()) {
@@ -326,6 +306,12 @@ func TestAtomLayoutInvalidInputs(t *testing.T) {
 	for _, cursor := range []ByteOffset{-1, 1} {
 		requireLayoutPanic(t, func() { layoutAtomsInto(nil, nil, cursor, 0, 5) })
 	}
+	// Before the start, inside a grapheme, inside a codepoint, and past the end.
+	for _, cursor := range []ByteOffset{-1, 1, 2, 4} {
+		atoms := []DisplayAtom{{SourceEnd: 3, Width: 1, RequiredCells: 3, Kind: AtomGrapheme}}
+		requireLayoutPanic(t, func() { layoutAtomsInto(nil, atoms, cursor, 0, 5) })
+	}
+	requireLayoutPanic(t, func() { layoutAtomsInto(nil, segmentAtomsInto(nil, "\r\n"), 1, 4, 5) })
 	for _, width := range []Cells{-2, UnresolvedWidth, 0, 3} {
 		atoms := []DisplayAtom{{SourceEnd: 1, Width: width, Kind: AtomGrapheme}}
 		requireLayoutPanic(t, func() { layoutAtomsInto(nil, atoms, 0, 0, 5) })

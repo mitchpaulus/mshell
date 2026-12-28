@@ -52,7 +52,11 @@ func TestLookupAgreesWithScan(t *testing.T) {
 	}
 	// The full scan, then the same lookups answered from it.
 	scanned := NewPathBinManager()
-	scanned.DebugList()
+	listed := map[string]string{}
+	for _, item := range scanned.DebugList().Items {
+		pair := item.(*MShellList).Items
+		listed[pair[0].(MShellString).Content] = pair[1].(MShellString).Content
+	}
 	for _, n := range names {
 		p, ok := scanned.Lookup(n)
 		if q, had := got[n]; ok != had || p != q {
@@ -65,6 +69,9 @@ func TestLookupAgreesWithScan(t *testing.T) {
 	}
 	if !maps.Equal(got, want) {
 		t.Errorf("lookups %v, want %v", got, want)
+	}
+	if !maps.Equal(listed, want) {
+		t.Errorf("binPaths lists %v, want %v", listed, want)
 	}
 	// An answer is kept until Update, which forgets it.
 	if _, ok := lazy.Lookup("later"); ok {

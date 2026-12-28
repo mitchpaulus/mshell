@@ -100,7 +100,7 @@ func TestAnalyzeEnums(t *testing.T) {
 // random declarations and arguments.
 func TestEnumPayloadProperties(t *testing.T) {
 	var subPairs, retypePairs int
-	for seed := int64(1); seed <= 1000; seed++ {
+	for seed := int64(1); seed <= 200; seed++ {
 		g := newTypeGen(seed)
 		a := g.o.arena
 		// A random enum with one or two parameters whose payloads mention

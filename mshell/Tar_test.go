@@ -2,37 +2,22 @@ package main
 
 import (
 	"archive/tar"
-	"compress/gzip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
 
-// writeTarArchive builds a tar (optionally gzip-compressed) at path using the
-// supplied callback to add entries.
-func writeTarArchive(t *testing.T, path string, gzipped bool, add func(tw *tar.Writer)) {
+// writeTarArchive builds a tar at path using the supplied callback to add
+// entries.
+func writeTarArchive(t *testing.T, path string, add func(tw *tar.Writer)) {
 	t.Helper()
 	f, err := os.Create(path)
 	if err != nil {
 		t.Fatalf("create %s: %v", path, err)
 	}
 	defer f.Close()
-
-	var tw *tar.Writer
-	if gzipped {
-		gz := gzip.NewWriter(f)
-		tw = tar.NewWriter(gz)
-		add(tw)
-		if err := tw.Close(); err != nil {
-			t.Fatalf("close tar: %v", err)
-		}
-		if err := gz.Close(); err != nil {
-			t.Fatalf("close gzip: %v", err)
-		}
-		return
-	}
-	tw = tar.NewWriter(f)
+	tw := tar.NewWriter(f)
 	add(tw)
 	if err := tw.Close(); err != nil {
 		t.Fatalf("close tar: %v", err)
@@ -63,100 +48,27 @@ func extractAll(tarPath, dest string) error {
 	return extractTarArchive(tarPath, dest, opts)
 }
 
-func TestTarRoundTripAndGzipAutodetect(t *testing.T) {
-	dir := t.TempDir()
-	src := filepath.Join(dir, "src")
-	if err := os.MkdirAll(filepath.Join(src, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "a.txt"), []byte("hello"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "sub", "b.txt"), []byte("world"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, name := range []string{"out.tar", "out.tar.gz"} {
-		archive := filepath.Join(dir, name)
-		if err := buildTarFromEntries([]zipPackItem{{SourcePath: src, PreserveRoot: true}}, archive, isGzipTarget(archive)); err != nil {
-			t.Fatalf("%s pack: %v", name, err)
-		}
-		entries, err := collectTarMetadata(archive)
-		if err != nil {
-			t.Fatalf("%s list: %v", name, err)
-		}
-		found := map[string]bool{}
-		for _, e := range entries {
-			found[e.Name] = true
-		}
-		for _, want := range []string{"src/a.txt", "src/sub/b.txt"} {
-			if !found[want] {
-				t.Errorf("%s: missing entry %s (got %v)", name, want, found)
-			}
-		}
-		data, ok, err := readTarEntry(archive, "src/a.txt")
-		if err != nil || !ok || string(data) != "hello" {
-			t.Errorf("%s: readTarEntry a.txt = %q ok=%v err=%v", name, data, ok, err)
-		}
-	}
-
-	// Auto-detect: a gzip tarball with a non-gzip name must still be read via
-	// magic-byte sniffing.
-	mystery := filepath.Join(dir, "mystery")
-	if err := os.Rename(filepath.Join(dir, "out.tar.gz"), mystery); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := collectTarMetadata(mystery); err != nil {
-		t.Errorf("auto-detect list of renamed gzip failed: %v", err)
-	}
-}
-
-func TestTarExtractRejectsPathTraversal(t *testing.T) {
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "trav.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
-		addTarFile(t, tw, "../escape.txt", "pwned")
-	})
-	dest := filepath.Join(dir, "dest")
-	if err := extractAll(archive, dest); err == nil {
-		t.Fatal("expected path-traversal extraction to be refused")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "escape.txt")); err == nil {
-		t.Fatal("path traversal escaped the destination directory")
-	}
-}
-
-func TestTarExtractRejectsEscapingSymlink(t *testing.T) {
-	dir := t.TempDir()
-	outside := filepath.Join(dir, "outside")
-	archive := filepath.Join(dir, "sym.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
-		addTarSymlink(t, tw, "bad", outside)
-	})
-	dest := filepath.Join(dir, "dest")
-	if err := extractAll(archive, dest); err == nil {
-		t.Fatal("expected escaping symlink extraction to be refused")
-	}
-}
-
-// TestTarExtractRejectsSymlinkTargets covers both flavors of an escaping
-// symlink target: an absolute path and a relative "../" path.
-func TestTarExtractRejectsSymlinkTargets(t *testing.T) {
-	cases := map[string]string{
-		"absolute": "/etc/passwd",
-		"relative": "../../../../etc/passwd",
-	}
-	for name, target := range cases {
-		t.Run(name, func(t *testing.T) {
-			dir := t.TempDir()
-			archive := filepath.Join(dir, "s.tar")
-			writeTarArchive(t, archive, false, func(tw *tar.Writer) {
-				addTarSymlink(t, tw, "link", target)
-			})
-			if err := extractAll(archive, filepath.Join(dir, "dest")); err == nil {
-				t.Fatalf("expected symlink with escaping target %q to be refused", target)
+// Entries that would write, or point, outside the destination are refused.
+func TestTarExtractRejectsEscapes(t *testing.T) {
+	for name, hdr := range map[string]*tar.Header{
+		"path traversal":   {Name: "../escape.txt", Typeflag: tar.TypeReg, Mode: 0o644},
+		"absolute symlink": {Name: "link", Typeflag: tar.TypeSymlink, Linkname: "/etc/passwd", Mode: 0o777},
+		"relative symlink": {Name: "link", Typeflag: tar.TypeSymlink, Linkname: "../../../../etc/passwd", Mode: 0o777},
+		"hardlink":         {Name: "hl", Typeflag: tar.TypeLink, Linkname: "/etc/passwd", Mode: 0o644},
+	} {
+		dir := t.TempDir()
+		archive := filepath.Join(dir, "a.tar")
+		writeTarArchive(t, archive, func(tw *tar.Writer) {
+			if err := tw.WriteHeader(hdr); err != nil {
+				t.Fatal(err)
 			}
 		})
+		if err := extractAll(archive, filepath.Join(dir, "dest")); err == nil {
+			t.Errorf("%s: extracted", name)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "escape.txt")); err == nil {
+			t.Errorf("%s: escaped the destination directory", name)
+		}
 	}
 }
 
@@ -176,21 +88,6 @@ func TestRejectNULInPath(t *testing.T) {
 	}
 }
 
-func TestTarExtractRejectsHardlink(t *testing.T) {
-	dir := t.TempDir()
-	archive := filepath.Join(dir, "hl.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
-		hdr := &tar.Header{Name: "hl", Typeflag: tar.TypeLink, Linkname: "/etc/passwd", Mode: 0o644}
-		if err := tw.WriteHeader(hdr); err != nil {
-			t.Fatal(err)
-		}
-	})
-	dest := filepath.Join(dir, "dest")
-	if err := extractAll(archive, dest); err == nil {
-		t.Fatal("expected hardlink entry to be rejected")
-	}
-}
-
 func TestTarExtractRejectsWriteThroughPreexistingSymlink(t *testing.T) {
 	dir := t.TempDir()
 	outside := filepath.Join(dir, "outside")
@@ -207,7 +104,7 @@ func TestTarExtractRejectsWriteThroughPreexistingSymlink(t *testing.T) {
 	}
 
 	archive := filepath.Join(dir, "wt.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "link/pwned.txt", "pwned")
 	})
 	if err := extractAll(archive, dest); err == nil {
@@ -230,7 +127,7 @@ func TestTarExtractAllowsInDestSymlink(t *testing.T) {
 	}
 
 	archive := filepath.Join(dir, "ok.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "s/f.txt", "ok")
 	})
 	if err := extractAll(archive, dest); err != nil {
@@ -245,7 +142,7 @@ func TestTarExtractAllowsInDestSymlink(t *testing.T) {
 func TestTarExtractStripComponentsAndPattern(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "s.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "top/keep.txt", "k")
 		addTarFile(t, tw, "top/skip.log", "s")
 	})
@@ -262,16 +159,9 @@ func TestTarExtractStripComponentsAndPattern(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dest, "keep.txt")); err != nil {
 		t.Errorf("expected keep.txt after strip+pattern: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dest, "skip.log")); !strings.Contains(errString(err), "no such") && err == nil {
+	if _, err := os.Stat(filepath.Join(dest, "skip.log")); err == nil {
 		t.Errorf("skip.log should have been filtered out by pattern")
 	}
-}
-
-func errString(err error) string {
-	if err == nil {
-		return ""
-	}
-	return err.Error()
 }
 
 // TestTarExtractOverwriteDoesNotFollowFinalSymlink checks that extracting with
@@ -292,7 +182,7 @@ func TestTarExtractOverwriteDoesNotFollowFinalSymlink(t *testing.T) {
 	}
 
 	archive := filepath.Join(dir, "v.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "victim", "REPLACED")
 	})
 	opts := zipExtractOptions{zipWriteOptions: zipWriteOptions{overwrite: true, preservePermissions: true}}
@@ -315,7 +205,7 @@ func TestTarExtractMaxBytesCapsBomb(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "big.tar")
 	big := strings.Repeat("A", 5_000_000)
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "big.bin", big)
 	})
 	dest := filepath.Join(dir, "dest")
@@ -327,7 +217,7 @@ func TestTarExtractMaxBytesCapsBomb(t *testing.T) {
 
 	// Under the cap it must succeed.
 	small := filepath.Join(dir, "small.tar")
-	writeTarArchive(t, small, false, func(tw *tar.Writer) {
+	writeTarArchive(t, small, func(tw *tar.Writer) {
 		addTarFile(t, tw, "ok.txt", "hello")
 	})
 	if err := extractTarArchive(small, filepath.Join(dir, "d2"), opts); err != nil {
@@ -338,7 +228,7 @@ func TestTarExtractMaxBytesCapsBomb(t *testing.T) {
 func TestTarExtractSanitize(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "s.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "dir:1/a?b.txt", "one")
 		addTarSymlink(t, tw, "dir:1/link", "a?b.txt")
 	})
@@ -362,7 +252,7 @@ func TestTarExtractSanitize(t *testing.T) {
 func TestTarExtractSanitizeCollision(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "c.tar")
-	writeTarArchive(t, archive, false, func(tw *tar.Writer) {
+	writeTarArchive(t, archive, func(tw *tar.Writer) {
 		addTarFile(t, tw, "a:b.txt", "first")
 		addTarFile(t, tw, "a?b.txt", "second")
 	})

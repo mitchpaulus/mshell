@@ -50,27 +50,18 @@ func not(accept func(string) bool) func(string) bool {
 }
 
 // The listing follows what other programs do, and the cursor stays on its
-// entry.
+// entry and the entry on its row.
 func TestFmFollowsDirectory(t *testing.T) {
-	x := startFmTerminal(t, 20, 80, "b", "d", "f")
-	x.send("j")
-	x.waitFrame("the cursor on d", cursorOn("d"))
-	x.must(os.WriteFile(x.path("a"), nil, 0644))
-	x.waitFrame("a", all(has(" a "), cursorOn("d")))
-	x.must(os.Rename(x.path("b"), x.path("e")))
-	x.waitFrame("e", all(has(" e "), not(has(" b ")), cursorOn("d")))
-	x.must(os.Remove(x.path("d")))
-	x.waitFrame("the entry after d", all(not(has(" d ")), cursorOn("e")))
-	x.quit()
-}
-
-// The entry stays on its row while entries come and go above it.
-func TestFmListingKeepsRow(t *testing.T) {
 	x := startFmTerminal(t, 10, 80, manyFiles(30)...)
 	x.send(strings.Repeat("j", 20) + "kk")
 	x.waitFrame("the cursor on file18", cursorOn("file18"))
+	sameRows := all(has("file13", "file20"), not(has("file12")), cursorOn("file18"))
 	x.must(os.WriteFile(x.path("aaa"), nil, 0644))
-	x.waitFrame("31 files on the same rows", all(has("31 files", "file13", "file20"), not(has("file12")), cursorOn("file18")))
+	x.waitFrame("31 files on the same rows", all(has("31 files"), sameRows))
+	x.must(os.Rename(x.path("file19"), x.path("file19b")))
+	x.waitFrame("the new name", all(has("file19b"), sameRows))
+	x.must(os.Remove(x.path("file18")))
+	x.waitFrame("the entry after file18", all(not(has("file18")), cursorOn("file19b")))
 	x.quit()
 }
 
@@ -239,36 +230,11 @@ func TestFmQuitDuringSlowRead(t *testing.T) {
 	x.quit()
 }
 
-// A directory that changes all the time is read a few times a second, and
-// is right once it stops.
-func TestFmBusyDirectory(t *testing.T) {
-	var reads atomic.Int32
-	read, _ := slowReads(t, func(string) bool { reads.Add(1); return false })
-	x := startFmTerminalWith(t, read, "", 20, 80, "log")
-	x.waitFrame("log", has("log"))
-	reads.Store(0)
-	log, err := os.Create(x.path("log"))
-	x.must(err)
-	start := time.Now()
-	for time.Since(start) < 1500*time.Millisecond {
-		log.WriteString("0123456789")
-	}
-	n, span := int(reads.Load()), time.Since(start)
-	if n > int(span/watchPause)+5 {
-		t.Errorf("%d reads in %v", n, span)
-	}
-	x.must(log.Truncate(0))
-	x.must(log.Close())
-	x.must(os.WriteFile(x.path("log"), []byte("done"), 0644))
-	x.must(os.WriteFile(x.path("after"), nil, 0644))
-	x.waitFrame("the end", has("after", "done", "2 files"))
-	x.quit()
-}
-
 // What is cut in one file manager shows in another at once, and can be
 // pasted there. The other's directory shows that the entry left.
 func TestFmSharesClipboard(t *testing.T) {
 	shared := t.TempDir()
+	os.WriteFile(filepath.Join(shared, bookmarksFileName), []byte("b /before\n"), 0644)
 	a := startFmTerminalWith(t, nil, shared, 20, 80, "moved", "stays")
 	b := startFmTerminalWith(t, nil, shared, 20, 80, "other")
 	a.send("d")
@@ -279,7 +245,7 @@ func TestFmSharesClipboard(t *testing.T) {
 
 	// A bookmark set in one, while the other shows the list.
 	b.send(";")
-	b.waitFrame("the question", has("no bookmarks"))
+	b.waitFrame("the question", has("  b  /before"))
 	a.send("mx")
 	b.waitFrame("the bookmark", has("  x  "+a.fm.listing.dir))
 	b.send("x")
@@ -291,7 +257,14 @@ func TestFmSharesClipboard(t *testing.T) {
 	b.waitFrame("the copy", has("COPY 1 file"))
 	b.quit()
 	waitHubEnd(t, shared)
-	if got := fileText(t, shared, clipboardFileName); !strings.HasPrefix(got, "copy\t") {
+	dir := a.fm.listing.dir
+	if got := fileText(t, shared, clipboardFileName); got != "copy\t"+dir+"/stays\n" {
 		t.Errorf("clipboard file %q", got)
+	}
+	if got := fileText(t, shared, bookmarksFileName); got != "b /before\nx "+dir+"\n" {
+		t.Errorf("bookmarks file %q", got)
+	}
+	if _, err := os.Lstat(hubSocketPath(shared)); err == nil {
+		t.Error("the socket is left")
 	}
 }

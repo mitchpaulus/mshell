@@ -1694,6 +1694,8 @@ func shrinkProgram(base *CoreBase, p *progGen, errFile *os.File) string {
 	return p.render()
 }
 
+// TestGeneratedProgramsSound runs each generated program twice: whole, as a
+// script, and line by line through a session, as the REPL would (replRun).
 func TestGeneratedProgramsSound(t *testing.T) {
 	programs := envTrials("MSH_GEN_PROGRAMS", 60)
 	seed0 := int64(envTrials("MSH_GEN_SEED", 1))
@@ -1713,6 +1715,12 @@ func TestGeneratedProgramsSound(t *testing.T) {
 		ranToEnd                       bool
 		checkedMsg                     string
 		genTime, runTime               time.Duration
+		session, lines                 string // why the session failed, or ""
+		linesRan, linesStopped         int
+	}
+	// The workers share these types, and src stores what it returns.
+	for _, t := range append([]*gty{tJson, tQuote}, gColTypes...) {
+		t.src()
 	}
 	results := make([]result, programs)
 	saved := os.Stderr
@@ -1754,6 +1762,15 @@ func TestGeneratedProgramsSound(t *testing.T) {
 						}
 					}
 				}
+				// Parsed again: a run leaves resolved types in the tree.
+				if file, err := parseMShellInput(src, &TokenFile{"gen.msh"}); err == nil {
+					ls := replLines(file, rand.New(rand.NewSource(seed)))
+					slot.begin(seed, genRunning)
+					res.session, res.linesRan, res.linesStopped = replRun(base.NewSession(0), ls)
+					if res.session != "" {
+						res.lines = renderLines(ls)
+					}
+				}
 				results[i] = res
 				slot.begin(0, genIdle)
 			}
@@ -1782,12 +1799,17 @@ func TestGeneratedProgramsSound(t *testing.T) {
 		if r.ranToEnd {
 			ran++
 		}
+		total.linesRan += r.linesRan
+		total.linesStopped += r.linesStopped
+		if r.session != "" {
+			t.Errorf("seed %d, as a session: %s\n--- lines\n%s", r.seed, r.session, r.lines)
+		}
 		if r.failed {
 			failures = append(failures, genFailure{seed: r.seed})
 		}
 	}
-	t.Logf("%d programs, %d lines, %d checks; statements kept/refused: safe %d/%d, risky %d/%d; %d ran to the end",
-		programs, total.statements, total.checks, total.safeOK, total.safeNo, total.riskyOK, total.riskyNo, ran)
+	t.Logf("%d programs, %d lines, %d checks; statements kept/refused: safe %d/%d, risky %d/%d; %d ran to the end; as sessions, %d lines ran and %d of them stopped with a runtime error",
+		programs, total.statements, total.checks, total.safeOK, total.safeNo, total.riskyOK, total.riskyNo, ran, total.linesRan, total.linesStopped)
 	slow := append([]result(nil), results...)
 	sort.Slice(slow, func(i, j int) bool { return slow[i].genTime+slow[i].runTime > slow[j].genTime+slow[j].runTime })
 	for _, r := range slow[:min(3, len(slow))] {

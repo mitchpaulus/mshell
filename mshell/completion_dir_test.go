@@ -122,27 +122,12 @@ func BenchmarkRealDirCompletion(b *testing.B) {
 	root := makeCompletionTree(b, 2000)
 	g, _ := CompileCompletionGlob("*.typ")
 	input := specInput(root+"/entry1", &CompletionSpec{PreferredFiles: []CompletionGlob{g}})
-	b.Run("listing", func(b *testing.B) {
-		fsys := OSCompletionFS{Listing: &DirListing{}}
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			c := newCompletionCollector()
-			appendFileCompletions(&c, input, fsys)
-		}
-	})
-	b.Run("os.ReadDir", func(b *testing.B) {
-		// What the old path paid: os.ReadDir plus a string per match.
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			entries, _ := os.ReadDir(root)
-			var out []TabMatch
-			for _, e := range entries {
-				if strings.HasPrefix(e.Name(), "entry1") && (e.IsDir() || strings.HasSuffix(e.Name(), ".typ")) {
-					out = append(out, TabMatch{TABMATCHFILE, root + "/" + e.Name()})
-				}
-			}
-		}
-	})
+	fsys := OSCompletionFS{Listing: &DirListing{}}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		c := newCompletionCollector()
+		appendFileCompletions(&c, input, fsys)
+	}
 }
 
 func TestDirListingKeepsLongNames(t *testing.T) {

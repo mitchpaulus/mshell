@@ -2,7 +2,7 @@ package main
 
 import (
 	"errors"
-	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -91,27 +91,6 @@ func (backend *fakeTerminalControlBackend) recordedOperations() []string {
 	return append([]string(nil), backend.operations...)
 }
 
-func TestForegroundControllerAcquireAndReleaseOrder(t *testing.T) {
-	backend := &fakeTerminalControlBackend{previousPgid: 41}
-	controller := foregroundController{backend: backend, inputGate: &shellInputGate{}}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 9}, 52)
-	if err != nil {
-		t.Fatalf("acquire returned error: %v", err)
-	}
-	if lease == nil {
-		t.Fatal("acquire returned a nil lease")
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatalf("release returned error: %v", err)
-	}
-
-	want := []string{"capture", "set", "continue", "restore", "restoreMode"}
-	if got := backend.recordedOperations(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("operations = %v, want %v", got, want)
-	}
-}
-
 func TestResolvedProcessStdioPrefersInputTerminal(t *testing.T) {
 	stdin := &TerminalEndpoint{fd: 1, controlsForeground: true}
 	stdout := &TerminalEndpoint{fd: 2, controlsForeground: true}
@@ -137,58 +116,6 @@ func TestResolvedProcessStdioPrefersInputTerminal(t *testing.T) {
 	if got := stdio.ControlTerminal(); got != nil {
 		t.Fatalf("ControlTerminal() = %v, want nil for a non-controlling TTY", got)
 	}
-}
-
-func TestForegroundControllerRollsBackContinueFailure(t *testing.T) {
-	backend := &fakeTerminalControlBackend{
-		previousPgid: 7,
-		continueErr: errors.New("continue failed"),
-	}
-	controller := foregroundController{backend: backend, inputGate: &shellInputGate{}}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 8)
-	if lease != nil {
-		t.Fatal("failed acquire returned a lease")
-	}
-	if err == nil || !strings.Contains(err.Error(), "continue failed") {
-		t.Fatalf("acquire error = %v, want continue failure", err)
-	}
-
-	want := []string{"capture", "set", "continue", "restore", "restoreMode"}
-	if got := backend.recordedOperations(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("operations = %v, want rollback sequence %v", got, want)
-	}
-
-	// A rollback must release the serialized control transaction.
-	backend.continueErr = nil
-	secondLease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 9)
-	if err != nil {
-		t.Fatalf("second acquire returned error: %v", err)
-	}
-	if err := secondLease.Release(); err != nil {
-		t.Fatalf("second release returned error: %v", err)
-	}
-}
-
-func TestForegroundControllerReleasesGateAfterModeCaptureFailure(t *testing.T) {
-	backend := &fakeTerminalControlBackend{captureErr: errors.New("capture failed")}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 8)
-	if lease != nil {
-		t.Fatal("failed mode capture returned a lease")
-	}
-	if err == nil || !strings.Contains(err.Error(), "capture failed") {
-		t.Fatalf("acquire error = %v, want mode-capture failure", err)
-	}
-	if got := backend.recordedOperations(); !reflect.DeepEqual(got, []string{"capture"}) {
-		t.Fatalf("operations = %v, want capture only", got)
-	}
-	if err := gate.beginRead(); err != nil {
-		t.Fatalf("shell input remained blocked after capture failure: %v", err)
-	}
-	gate.endRead()
 }
 
 func TestForegroundControllerSerializesTransactions(t *testing.T) {
@@ -264,148 +191,106 @@ func TestForegroundControllerRejectsOutstandingShellRead(t *testing.T) {
 	}
 }
 
-func TestAcquireSkipsWhenShellDoesNotOwnTerminal(t *testing.T) {
-	backend := &fakeTerminalControlBackend{notOwner: true}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
+// An acquisition that fails, or that has nothing to hand over, gives no lease,
+// puts back what it changed, and leaves shell input and the controller usable.
+func TestForegroundAcquireWithoutLease(t *testing.T) {
+	rollback := []string{"capture", "set", "continue", "restore", "restoreMode"}
+	for _, tc := range []struct {
+		name    string
+		backend *fakeTerminalControlBackend
+		wantErr string
+		want    []string
+		targets []int
+	}{
+		{"the shell does not own the terminal", &fakeTerminalControlBackend{notOwner: true}, "", nil, nil},
+		{"mode capture fails", &fakeTerminalControlBackend{captureErr: errors.New("capture failed")}, "capture failed", []string{"capture"}, nil},
+		{"child group reaped before the handover", &fakeTerminalControlBackend{setErr: syscall.ESRCH}, "", []string{"capture", "set"}, nil},
+		{"continue fails", &fakeTerminalControlBackend{continueErr: errors.New("continue failed")}, "continue failed", rollback, []int{7}},
+		{"child group reaped before the continue", &fakeTerminalControlBackend{continueErr: syscall.ESRCH}, "", rollback, []int{7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := tc.backend
+			backend.previousPgid = 7
+			gate := &shellInputGate{}
+			controller := foregroundController{backend: backend, inputGate: gate}
 
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
-	if err != nil {
-		t.Fatalf("acquire while not terminal owner returned error: %v", err)
+			lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
+			if lease != nil {
+				t.Fatal("got a lease")
+			}
+			checkErrorContains(t, err, tc.wantErr)
+			if got := backend.recordedOperations(); !slices.Equal(got, tc.want) {
+				t.Fatalf("operations = %v, want %v", got, tc.want)
+			}
+			if got := backend.recordedRestoreTargets(); !slices.Equal(got, tc.targets) {
+				t.Fatalf("restore targets = %v, want %v", got, tc.targets)
+			}
+			if err := gate.beginRead(); err != nil {
+				t.Fatalf("shell input blocked: %v", err)
+			}
+			gate.endRead()
+
+			backend.notOwner, backend.captureErr, backend.setErr, backend.continueErr = false, nil, nil, nil
+			lease, err = controller.acquire(&TerminalEndpoint{fd: 3}, 14)
+			if err != nil || lease == nil {
+				t.Fatalf("second acquire: %v, %v", lease, err)
+			}
+			if err := lease.Release(); err != nil {
+				t.Fatalf("second release: %v", err)
+			}
+		})
 	}
-	if lease != nil {
-		t.Fatal("acquire while not terminal owner returned a lease")
-	}
-	if got := backend.recordedOperations(); len(got) != 0 {
-		t.Fatalf("backend operations = %v, want none for a non-owner shell", got)
-	}
-	// The skipped transaction must leave shell input usable.
-	if err := gate.beginRead(); err != nil {
-		t.Fatalf("shell input blocked after skipped acquisition: %v", err)
-	}
-	gate.endRead()
 }
 
-func TestAcquireSkipsWhenChildGroupReapedBeforeForeground(t *testing.T) {
-	backend := &fakeTerminalControlBackend{setErr: syscall.ESRCH}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
-	if err != nil {
-		t.Fatalf("acquire with a reaped child group returned error: %v", err)
+func TestForegroundRelease(t *testing.T) {
+	restored := []string{"capture", "set", "continue", "restore", "restoreMode"}
+	for _, tc := range []struct {
+		name    string
+		backend *fakeTerminalControlBackend
+		wantErr string
+		want    []string
+		targets []int
+		blocked bool
+	}{
+		{"restores the previous group, then the mode", &fakeTerminalControlBackend{}, "", restored, []int{41}, false},
+		{"previous group gone: restores the shell's own", &fakeTerminalControlBackend{restoreErrs: []error{errors.New("no such process")}}, "",
+			[]string{"capture", "set", "continue", "restore", "restore", "restoreMode"}, []int{41, 77}, false},
+		// The terminal itself is unusable, so shell input must not stay wedged behind it.
+		{"neither group can be restored", &fakeTerminalControlBackend{restoreErrs: []error{errors.New("restore failed"), errors.New("terminal gone")}},
+			"own process group also failed", []string{"capture", "set", "continue", "restore", "restore"}, []int{41, 77}, false},
+		{"mode restore fails: shell input stays blocked", &fakeTerminalControlBackend{modeRestoreErr: errors.New("mode restore failed")}, "mode restore failed", restored, []int{41}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := tc.backend
+			backend.previousPgid, backend.shellPgid = 41, 77
+			gate := &shellInputGate{}
+			controller := foregroundController{backend: backend, inputGate: gate}
+			lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
+			if err != nil {
+				t.Fatalf("acquire: %v", err)
+			}
+			err = lease.Release()
+			checkErrorContains(t, err, tc.wantErr)
+			if again := lease.Release(); again != err {
+				t.Fatalf("a repeated release gave %v, not %v", again, err)
+			}
+			if got := backend.recordedOperations(); !slices.Equal(got, tc.want) {
+				t.Fatalf("operations = %v, want %v", got, tc.want)
+			}
+			if got := backend.recordedRestoreTargets(); !slices.Equal(got, tc.targets) {
+				t.Fatalf("restore targets = %v, want %v", got, tc.targets)
+			}
+			if err := gate.beginRead(); (err != nil) != tc.blocked {
+				t.Fatalf("shell input: %v, want blocked %v", err, tc.blocked)
+			}
+		})
 	}
-	if lease != nil {
-		t.Fatal("acquire with a reaped child group returned a lease")
-	}
-	want := []string{"capture", "set"}
-	if got := backend.recordedOperations(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("operations = %v, want %v", got, want)
-	}
-	if err := gate.beginRead(); err != nil {
-		t.Fatalf("shell input blocked after skipped acquisition: %v", err)
-	}
-	gate.endRead()
 }
 
-func TestAcquireSkipsWhenChildGroupReapedBeforeContinue(t *testing.T) {
-	backend := &fakeTerminalControlBackend{previousPgid: 7, continueErr: syscall.ESRCH}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
-	if err != nil {
-		t.Fatalf("acquire with group reaped before SIGCONT returned error: %v", err)
-	}
-	if lease != nil {
-		t.Fatal("acquire with group reaped before SIGCONT returned a lease")
-	}
-	// The terminal was handed over before SIGCONT failed, so the rollback
-	// sequence must still run.
-	want := []string{"capture", "set", "continue", "restore", "restoreMode"}
-	if got := backend.recordedOperations(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("operations = %v, want rollback sequence %v", got, want)
-	}
-	if got, want := backend.recordedRestoreTargets(), []int{7}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("restore targets = %v, want previous group %v", got, want)
-	}
-	if err := gate.beginRead(); err != nil {
-		t.Fatalf("shell input blocked after skipped acquisition: %v", err)
-	}
-	gate.endRead()
-}
-
-func TestReleaseFallsBackToOwnGroupWhenPreviousGroupIsGone(t *testing.T) {
-	backend := &fakeTerminalControlBackend{
-		previousPgid: 41,
-		shellPgid:    77,
-		restoreErrs:  []error{errors.New("no such process")},
-	}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatalf("release with a dead previous group returned error: %v", err)
-	}
-	if got, want := backend.recordedRestoreTargets(), []int{41, 77}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("restore targets = %v, want dead previous group then own group %v", got, want)
-	}
-	want := []string{"capture", "set", "continue", "restore", "restore", "restoreMode"}
-	if got := backend.recordedOperations(); !reflect.DeepEqual(got, want) {
-		t.Fatalf("operations = %v, want %v", got, want)
-	}
-	if err := gate.beginRead(); err != nil {
-		t.Fatalf("shell input blocked after successful fallback restore: %v", err)
-	}
-	gate.endRead()
-}
-
-func TestReleaseReportsErrorWhenFallbackRestoreAlsoFails(t *testing.T) {
-	backend := &fakeTerminalControlBackend{
-		previousPgid: 41,
-		shellPgid:    77,
-		restoreErrs:  []error{errors.New("restore failed"), errors.New("terminal gone")},
-	}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 13)
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
-	releaseErr := lease.Release()
-	if releaseErr == nil || !strings.Contains(releaseErr.Error(), "own process group also failed") {
-		t.Fatalf("release error = %v, want combined restore failure", releaseErr)
-	}
-	if err := lease.Release(); err == nil {
-		t.Fatal("repeated release hid the prior restoration failure")
-	}
-	// Both hand-back targets failing means the terminal itself is unusable, so
-	// shell input must not stay wedged behind it.
-	if err := gate.beginRead(); err != nil {
-		t.Fatalf("shell input blocked after unrecoverable terminal loss: %v", err)
-	}
-	gate.endRead()
-}
-
-func TestModeRestoreFailureKeepsShellInputBlocked(t *testing.T) {
-	backend := &fakeTerminalControlBackend{modeRestoreErr: errors.New("mode restore failed")}
-	gate := &shellInputGate{}
-	controller := foregroundController{backend: backend, inputGate: gate}
-
-	lease, err := controller.acquire(&TerminalEndpoint{fd: 3}, 14)
-	if err != nil {
-		t.Fatalf("acquire: %v", err)
-	}
-	if err := lease.Release(); err == nil || !strings.Contains(err.Error(), "mode restore failed") {
-		t.Fatalf("release error = %v, want terminal-mode restoration failure", err)
-	}
-	if err := gate.beginRead(); err == nil {
-		gate.endRead()
-		t.Fatal("shell input was unblocked after terminal-mode restoration failed")
+// checkErrorContains fails unless err contains want, or is nil when want is "".
+func checkErrorContains(t *testing.T, err error, want string) {
+	t.Helper()
+	if (err != nil) != (want != "") || err != nil && !strings.Contains(err.Error(), want) {
+		t.Fatalf("error %v, want %q", err, want)
 	}
 }

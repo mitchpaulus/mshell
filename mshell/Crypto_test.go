@@ -1,124 +1,30 @@
 package main
 
 import (
-	"bytes"
 	"encoding/hex"
+	"bytes"
 	"fmt"
 	"math"
 	"runtime"
 	"testing"
 )
 
-// TestCipherNewCoversCipher checks that every member of the built-in
-// Cipher enum has an AEAD and a key size, and that no others do.
-func TestCipherNewCoversCipher(t *testing.T) {
-	d := builtinEnums(t)["Cipher"]
-	if d == nil {
-		t.Fatal("Cipher is not a built-in enum")
-	}
-	var news, sizes []string
-	for k := range cipherNew {
-		news = append(news, k)
-	}
-	for k := range cipherKeySizes {
-		sizes = append(sizes, k)
-	}
-	sameNames(t, "cipherNew", d.Members, news)
-	sameNames(t, "cipherKeySizes", d.Members, sizes)
-}
-
-// TestEncryptRoundTrip checks that each cipher decrypts what it encrypts,
-// refuses a changed tag, and rejects parts of the wrong length.
-func TestEncryptRoundTrip(t *testing.T) {
-	key := make([]byte, 32)
-	plaintext := []byte("attack at dawn")
+// TestDecryptChecksTagLength checks that each cipher refuses a tag of the
+// wrong length. tests/success/crypto.msh and tests/fail/decrypt_nonce_length.msh
+// check the rest of encrypt and decrypt.
+func TestDecryptChecksTagLength(t *testing.T) {
 	for member := range cipherNew {
-		aead, err := aeadFor(member, key)
+		aead, err := aeadFor(member, make([]byte, 32))
 		if err != nil {
 			t.Fatalf("%s: %v", member, err)
 		}
-		e, err := encryptRandomNonce(aead, plaintext)
+		e, err := encryptRandomNonce(aead, []byte("attack at dawn"))
 		if err != nil {
 			t.Fatalf("%s: %v", member, err)
 		}
-		if len(e.nonce) != aead.NonceSize() || len(e.ciphertext) != len(plaintext) || len(e.tag) != 16 {
-			t.Errorf("%s: lengths %d %d %d", member, len(e.nonce), len(e.ciphertext), len(e.tag))
-		}
-		got, ok, err := decryptParts(member, aead, e)
-		if err != nil || !ok || string(got) != string(plaintext) {
-			t.Errorf("%s: decrypt gave %q, %v, %v", member, got, ok, err)
-		}
-		changed := e
-		changed.tag = append(e.tag[:15:15], e.tag[15]^1)
-		if _, ok, err := decryptParts(member, aead, changed); ok || err != nil {
-			t.Errorf("%s: a changed tag gave %v, %v", member, ok, err)
-		}
-		short := e
-		short.nonce = e.nonce[:4]
-		if _, _, err := decryptParts(member, aead, short); err == nil {
-			t.Errorf("%s: a short nonce was not an error", member)
-		}
-		short = e
-		short.tag = e.tag[:4]
-		if _, _, err := decryptParts(member, aead, short); err == nil {
+		e.tag = e.tag[:4]
+		if _, _, err := decryptParts(member, aead, e); err == nil {
 			t.Errorf("%s: a short tag was not an error", member)
-		}
-	}
-}
-
-// TestCompressionFormatsCoverCompression checks that every member of the
-// built-in Compression enum has a format, and that no others do.
-func TestCompressionFormatsCoverCompression(t *testing.T) {
-	d := builtinEnums(t)["Compression"]
-	if d == nil {
-		t.Fatal("Compression is not a built-in enum")
-	}
-	var formats []string
-	for k := range compressionFormats {
-		formats = append(formats, k)
-	}
-	sameNames(t, "compressionFormats", d.Members, formats)
-}
-
-// TestCompressRoundTrip checks that each format decompresses what it
-// compresses, for sizes from empty to larger than the 32 KiB the formats
-// look back over, and that compressing the same data twice, the second
-// time with a writer used before, gives the same bytes.
-func TestCompressRoundTrip(t *testing.T) {
-	for member, f := range compressionFormats {
-		for _, n := range []int{0, 1, 100, 70000, 1 << 20} {
-			data := make([]byte, n)
-			for i := range data {
-				data[i] = byte(i * i >> 8)
-			}
-			packed := f.compress(data)
-			if again := f.compress(data); !bytes.Equal(packed, again) {
-				t.Errorf("%s: compressing %d bytes twice gave different results", member, n)
-			}
-			got, err := f.decompress(packed, 0)
-			if err != nil || !bytes.Equal(got, data) {
-				t.Errorf("%s: %d bytes did not round trip: %v", member, n, err)
-			}
-		}
-	}
-}
-
-// TestDecompressOtherTools checks data compressed by Python's zlib and
-// gzip modules at level 9, which Go's writers never produce.
-func TestDecompressOtherTools(t *testing.T) {
-	want := "hello hello hello hello\n"
-	for member, packed := range map[string]string{
-		"compressionZlib":    "78dacb48cdc9c957c84027b90070be08bb",
-		"compressionGzip":    "1f8b0800000000000203cb48cdc9c957c84027b9000088590b18000000",
-		"compressionDeflate": "cb48cdc9c957c84027b900",
-	} {
-		data, err := hex.DecodeString(packed)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := compressionFormats[member].decompress(data, 0)
-		if err != nil || string(got) != want {
-			t.Errorf("%s: got %q, %v", member, got, err)
 		}
 	}
 }
@@ -334,7 +240,9 @@ func TestDecompressStatedLengthIsBounded(t *testing.T) {
 // TestCompressSizeBound checks how much longer than its input compress
 // can make data that does not compress: 5 bytes for each 16384 and for
 // the part left over, 5 for the empty block that ends the data, and the
-// 18 bytes of the longest header and checksum, which are gzip's.
+// 18 bytes of the longest header and checksum, which are gzip's. It also
+// checks that the data round trips, and that compressing it again, with a
+// writer used before, gives the same bytes.
 func TestCompressSizeBound(t *testing.T) {
 	for member, f := range compressionFormats {
 		for _, n := range []int{0, 1, 16383, 16384, 16385, 65535, 65536, 1 << 20} {
@@ -350,6 +258,12 @@ func TestCompressSizeBound(t *testing.T) {
 			}
 			if most := n + 5*(n/16384+2) + 18; len(packed) > most {
 				t.Errorf("%s: %d bytes compressed to %d, want at most %d", member, n, len(packed), most)
+			}
+			if again := f.compress(data); !bytes.Equal(packed, again) {
+				t.Errorf("%s: compressing %d bytes twice gave different results", member, n)
+			}
+			if got, err := f.decompress(packed, 0); err != nil || !bytes.Equal(got, data) {
+				t.Errorf("%s: %d bytes did not round trip: %v", member, n, err)
 			}
 		}
 	}
@@ -470,6 +384,26 @@ func TestBitwiseBinaryMatchesBytes(t *testing.T) {
 					t.Fatalf("%s length %d byte %d: got %x, want %x", op, n, i, got[i], want)
 				}
 			}
+		}
+	}
+}
+
+// TestDecompressOtherTools checks data compressed by Python's zlib and
+// gzip modules at level 9, which Go's writers never produce.
+func TestDecompressOtherTools(t *testing.T) {
+	want := "hello hello hello hello\n"
+	for member, packed := range map[string]string{
+		"compressionZlib":    "78dacb48cdc9c957c84027b90070be08bb",
+		"compressionGzip":    "1f8b0800000000000203cb48cdc9c957c84027b9000088590b18000000",
+		"compressionDeflate": "cb48cdc9c957c84027b900",
+	} {
+		data, err := hex.DecodeString(packed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := compressionFormats[member].decompress(data, 0)
+		if err != nil || string(got) != want {
+			t.Errorf("%s: got %q, %v", member, got, err)
 		}
 	}
 }

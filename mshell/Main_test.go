@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"github.com/rivo/uniseg"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -94,38 +93,8 @@ func TestWidthFromCursorReport(t *testing.T) {
 	}
 }
 
-func TestWidthProbeBatchFailureIsSticky(t *testing.T) {
-	batch := WidthProbeBatch{
-		ScratchRow: 5,
-		Candidates: []string{"é", "世", "界"},
-	}
-
-	err := batch.acceptReply(CsiToken{FinalChar: 'R', Params: []byte("5;2")})
-	if err != nil {
-		t.Fatalf("first reply failed: %v", err)
-	}
-
-	// A valid width reported on the wrong row rejects the batch.
-	firstFailure := batch.acceptReply(CsiToken{FinalChar: 'R', Params: []byte("6;3")})
-	if firstFailure == nil {
-		t.Fatal("wrong-row reply was accepted")
-	}
-
-	// A later valid reply must not revive the failed batch.
-	err = batch.acceptReply(CsiToken{FinalChar: 'R', Params: []byte("5;3")})
-	if err != firstFailure || batch.Failure != firstFailure {
-		t.Fatal("batch did not preserve its first failure")
-	}
-	if !slices.Equal(batch.Widths, []Cells{1}) {
-		t.Fatalf("staged widths = %v, want [1]", batch.Widths)
-	}
-	if batch.RepliesReceived != 3 {
-		t.Fatalf("received %d replies, want 3", batch.RepliesReceived)
-	}
-}
-
 func TestWidthProbeLearnsScratchRow(t *testing.T) {
-	for _, replies := range [][]string{{"3;2", "3;3"}, {"1;2", "1;3"}, {"6;2", "6;3"}, {"3;2", "4;3"}} {
+	for _, replies := range [][]string{{"3;2", "3;3"}, {"1;2", "1;3"}, {"6;2", "6;3"}, {"6;2", "3;3"}, {"3;2", "4;3"}} {
 		batch := WidthProbeBatch{ScratchMinRow: 2, ScratchMaxRow: 5, Candidates: []string{"é", "世"}}
 		for _, reply := range replies { batch.acceptReply(CsiToken{FinalChar: 'R', Params: []byte(reply)}) }
 		wantSuccess := replies[0] == "3;2" && replies[1] == "3;3"
@@ -174,122 +143,62 @@ func TestQueuedInputLookahead(t *testing.T) {
 	}
 }
 
-func TestRightArrowGraphemeBoundaries(t *testing.T) {
-	tests := []struct {
+func TestMovementGraphemeBoundaries(t *testing.T) {
+	const flags = "\U0001F1FA\U0001F1F8\U0001F1E8\U0001F1E6"
+	for _, tt := range []struct {
 		name string
 		command string
-		cursor int
-		want int
+		cursor, left, right int // In codepoints.
 	}{
-		{"empty", "", 0, 0},
-		{"ascii", "abc", 1, 2},
-		{"end", "abc", 3, 3},
-		{"combining accent", "e\u0301x", 0, 2},
-		{"inside combining cluster", "e\u0301x", 1, 2},
-		{"after combining cluster", "e\u0301x", 2, 3},
-		{"wide rune", "世x", 0, 1},
-		{"joined emoji", "\U0001F469\u200D\U0001F4BBx", 0, 3},
-		{"inside flag", "\U0001F1FA\U0001F1F8\U0001F1E8\U0001F1E6", 1, 2},
-		{"second flag", "\U0001F1FA\U0001F1F8\U0001F1E8\U0001F1E6", 2, 4},
-		{"hard break", "a\r\nb", 1, 3},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			state := TermState{
-				currentCommand: SourceText(tt.command),
-				index: sourceByteOffset(SourceText(tt.command), tt.cursor),
+		{"empty", "", 0, 0, 0},
+		{"start", "abc", 0, 0, 1},
+		{"ascii", "abc", 1, 0, 2},
+		{"end", "abc", 3, 2, 3},
+		{"before combining cluster", "e\u0301x", 0, 0, 2},
+		{"inside combining cluster", "e\u0301x", 1, 0, 2},
+		{"after combining cluster", "e\u0301x", 2, 0, 3},
+		{"after the letter past it", "e\u0301x", 3, 2, 3},
+		{"before wide rune", "世x", 0, 0, 1},
+		{"after wide rune", "世x", 1, 0, 2},
+		{"before joined emoji", "\U0001F469\u200D\U0001F4BBx", 0, 0, 3},
+		{"after joined emoji", "\U0001F469\u200D\U0001F4BBx", 3, 0, 4},
+		{"inside flag", flags, 1, 0, 2},
+		{"between flags", flags, 2, 0, 4},
+		{"inside second flag", flags, 3, 2, 4},
+		{"after second flag", flags, 4, 2, 4},
+		{"before hard break", "a\r\nb", 1, 0, 3},
+		{"after hard break", "a\r\nb", 3, 1, 4},
+	} {
+		source := SourceText(tt.command)
+		for _, token := range []TerminalToken{KEY_LEFT, AsciiToken{Char: 2}, KEY_RIGHT, AsciiToken{Char: 6}} {
+			want := tt.left
+			if token == KEY_RIGHT || token == (AsciiToken{Char: 6}) {
+				want = tt.right
 			}
-			end, err := state.HandleToken(KEY_RIGHT)
+			_, ctrl := token.(AsciiToken)
+			state := TermState{currentCommand: source, index: sourceByteOffset(source, tt.cursor), tabCycleActive: ctrl}
+			end, err := state.HandleToken(token)
 			if err != nil || end {
-				t.Fatalf("HandleToken: end=%v, err=%v", end, err)
+				t.Fatalf("%s, %v: end=%v, err=%v", tt.name, token, end, err)
 			}
-			if state.index != sourceByteOffset(SourceText(tt.command), tt.want) {
-				t.Fatalf("cursor = %d, want %d", state.index, tt.want)
+			if state.index != sourceByteOffset(source, want) || state.currentCommand != source {
+				t.Errorf("%s, %v: %q at %d, want %q at %d", tt.name, token, state.currentCommand, state.index, source, sourceByteOffset(source, want))
 			}
-			if string(state.currentCommand) != tt.command {
-				t.Fatal("Right Arrow changed the command")
+			if state.tabCycleActive {
+				t.Errorf("%s, %v did not leave tab-cycle mode", tt.name, token)
 			}
-		})
-	}
-}
-
-func TestLeftMovementGraphemeBoundaries(t *testing.T) {
-	tests := []struct {
-		name string
-		command string
-		cursor int
-		want int
-	}{
-		{"empty", "", 0, 0},
-		{"start", "abc", 0, 0},
-		{"ascii", "abc", 2, 1},
-		{"combining accent", "e\u0301x", 2, 0},
-		{"inside combining cluster", "e\u0301x", 1, 0},
-		{"after combining cluster", "e\u0301x", 3, 2},
-		{"wide rune", "世x", 1, 0},
-		{"joined emoji", "\U0001F469\u200D\U0001F4BBx", 3, 0},
-		{"inside flag", "\U0001F1FA\U0001F1F8\U0001F1E8\U0001F1E6", 3, 2},
-		{"second flag", "\U0001F1FA\U0001F1F8\U0001F1E8\U0001F1E6", 4, 2},
-		{"hard break", "a\r\nb", 3, 1},
-	}
-	for _, token := range []TerminalToken{KEY_LEFT, AsciiToken{Char: 2}} {
-		for _, tt := range tests {
-			t.Run(token.String()+"/"+tt.name, func(t *testing.T) {
-				_, ctrlB := token.(AsciiToken)
-				state := TermState{
-					currentCommand: SourceText(tt.command),
-					index: sourceByteOffset(SourceText(tt.command), tt.cursor),
-					tabCycleActive: ctrlB,
-				}
-				end, err := state.HandleToken(token)
-				if err != nil || end {
-					t.Fatalf("HandleToken: end=%v, err=%v", end, err)
-				}
-				if state.index != sourceByteOffset(SourceText(tt.command), tt.want) {
-					t.Fatalf("cursor = %d, want %d", state.index, tt.want)
-				}
-				if string(state.currentCommand) != tt.command {
-					t.Fatal("left movement changed the command")
-				}
-				if state.tabCycleActive {
-					t.Fatal("Ctrl-B did not leave tab-cycle mode")
-				}
-			})
 		}
 	}
 }
 
-func TestCtrlFGraphemeMovementAndHistory(t *testing.T) {
-	tests := []struct {
-		name string
-		cursor int
-		wantCursor int
-		wantCommand string
-	}{
-		{"move across accent", 0, 2, "e\u0301"},
-		{"accept history at end", 2, 3, "e\u0301x"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			state := TermState{
-				currentCommand: "e\u0301",
-				index: sourceByteOffset(SourceText("e\u0301"), tt.cursor),
-				historyComplete: "e\u0301x",
-				tabCycleActive: true,
-			}
-			end, err := state.HandleToken(AsciiToken{Char: 6})
-			if err != nil || end {
-				t.Fatalf("HandleToken: end=%v, err=%v", end, err)
-			}
-			if state.index != sourceByteOffset(SourceText(tt.wantCommand), tt.wantCursor) || string(state.currentCommand) != tt.wantCommand {
-				t.Fatalf("command=%q cursor=%d; want command=%q cursor=%d",
-					string(state.currentCommand), state.index, tt.wantCommand, tt.wantCursor)
-			}
-			if state.tabCycleActive {
-				t.Fatal("Ctrl-F did not leave tab-cycle mode")
-			}
-		})
+func TestCtrlFAcceptsHistoryAtEnd(t *testing.T) {
+	const line, completed = "e\u0301", "e\u0301x"
+	for cursor, want := range map[ByteOffset]SourceText{0: line, ByteOffset(len(line)): completed} {
+		state := TermState{currentCommand: line, index: cursor, historyComplete: completed}
+		end, err := state.HandleToken(AsciiToken{Char: 6})
+		if err != nil || end || state.currentCommand != want || state.index != ByteOffset(len(want)) {
+			t.Errorf("from %d: %q at %d, end=%v, err=%v; want %q", cursor, state.currentCommand, state.index, end, err, want)
+		}
 	}
 }
 
@@ -366,11 +275,6 @@ func TestGraphemeDeletionAtBufferEdges(t *testing.T) {
 	}
 }
 
-func TestHistory(t *testing.T) {
-	path := "test.mshell_history"
-	_ = WriteToHistory(os.Getenv("HOME"), "echo hello", path)
-}
-
 func TestAllMatchesAreFiles(t *testing.T) {
 	if allMatchesAreFiles(nil) {
 		t.Fatalf("expected false for empty matches")
@@ -388,28 +292,6 @@ func TestAllMatchesAreFiles(t *testing.T) {
 		{TabMatchType: TABMATCHDEF, Match: "FloorHelper"},
 	}) {
 		t.Fatalf("expected false for mixed match types")
-	}
-}
-
-func TestBuildCompletionInsertPrefersPathQuoteForFileMatches(t *testing.T) {
-	state := TermState{l: NewLexer("", nil)}
-
-	got := state.buildCompletionInsert("Floor 0/", LITERAL, true, true)
-	want := "`Floor 0/"
-	if got != want {
-		t.Fatalf("buildCompletionInsert() = %q, want %q", got, want)
-	}
-
-	got = state.buildCompletionInsert("Floor 0.txt", LITERAL, true, true)
-	want = "`Floor 0.txt` "
-	if got != want {
-		t.Fatalf("buildCompletionInsert() = %q, want %q", got, want)
-	}
-
-	got = state.buildCompletionInsert("Floor 0/", LITERAL, false, false)
-	want = "'Floor 0/'"
-	if got != want {
-		t.Fatalf("buildCompletionInsert() = %q, want %q", got, want)
 	}
 }
 
@@ -444,6 +326,8 @@ func TestBuildCompletionInsertQuotesWordsThatMeanSomethingElse(t *testing.T) {
 		{"circle", false, "'circle'"},
 		{"notes.txt", true, "notes.txt"},
 		{"src/", true, "src/"},
+		{"Floor 0/", true, "`Floor 0/"},
+		{"Floor 0.txt", true, "`Floor 0.txt` "},
 		{"2.0", true, "`2.0` "},
 		{"sort", true, "`sort` "},
 	} {
@@ -455,6 +339,10 @@ func TestBuildCompletionInsertQuotesWordsThatMeanSomethingElse(t *testing.T) {
 	// A binary name in command position is left as it is.
 	if got := state.buildCompletionInsert("sort", LITERAL, false, false); got != "sort" {
 		t.Errorf("binary sort = %q, want sort", got)
+	}
+	// A space is quoted whatever the matches are.
+	if got := state.buildCompletionInsert("Floor 0/", LITERAL, false, false); got != "'Floor 0/'" {
+		t.Errorf("mixed match with a space = %q", got)
 	}
 	// A value finished inside an open single quote is closed.
 	if got := state.buildCompletionInsert("@preview/pro-letter", UNFINISHEDSINGLEQUOTESTRING, false, true); got != "'@preview/pro-letter'" {
@@ -553,265 +441,36 @@ func TestBuildSharedCompletionInsertOpensQuoteForValues(t *testing.T) {
 	if got := state.buildSharedCompletionInsert("@preview/", LITERAL, false, false); got != "@preview/" {
 		t.Errorf("mixed matches = %q", got)
 	}
-}
-
-func TestBuildSharedCompletionInsertUsesBacktickForFilePrefixes(t *testing.T) {
-	state := TermState{l: NewLexer("", nil)}
-
-	got := state.buildSharedCompletionInsert("Floor ", LITERAL, true, true)
-	want := "`Floor "
-	if got != want {
-		t.Fatalf("buildSharedCompletionInsert() = %q, want %q", got, want)
+	// A space is quoted whatever the matches are, and files as a path.
+	if got := state.buildSharedCompletionInsert("Floor ", LITERAL, false, false); got != "'Floor " {
+		t.Errorf("mixed matches with a space = %q", got)
 	}
-
-	got = state.buildSharedCompletionInsert("Floor ", LITERAL, false, false)
-	want = "'Floor "
-	if got != want {
-		t.Fatalf("buildSharedCompletionInsert() = %q, want %q", got, want)
+	if got := state.buildSharedCompletionInsert("Floor ", LITERAL, true, true); got != "`Floor " {
+		t.Errorf("files with a space = %q", got)
 	}
 }
 
-func TestDefaultAppCommandFallsBackToPlatformDefault(t *testing.T) {
-	tests := []struct {
-		goos     string
-		wantName string
-		wantArgs []string
-	}{
-		{goos: "linux", wantName: "xdg-open", wantArgs: []string{"/tmp/init.msh"}},
-		{goos: "darwin", wantName: "open", wantArgs: []string{"/tmp/init.msh"}},
-		{goos: "windows", wantName: "powershell.exe", wantArgs: []string{"-NoProfile", "-Command", "Start-Process -FilePath '/tmp/init.msh'"}},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.goos, func(t *testing.T) {
-			command, args, err := defaultAppCommand("/tmp/init.msh", tt.goos)
-			if err != nil {
-				t.Fatalf("defaultAppCommand() error = %v", err)
-			}
-
-			if command != tt.wantName {
-				t.Fatalf("command = %q, want %q", command, tt.wantName)
-			}
-
-			if !reflect.DeepEqual(args, tt.wantArgs) {
-				t.Fatalf("args = %v, want %v", args, tt.wantArgs)
-			}
-		})
-	}
-}
-
-func TestOpenPathInEditorOrDefaultAppUsesEditorStringDirectly(t *testing.T) {
-	t.Setenv("EDITOR", `C:\Program Files\Neovim\bin\nvim.exe`)
-
-	oldRunAttachedCommand := runAttachedCommand
-	defer func() {
-		runAttachedCommand = oldRunAttachedCommand
-	}()
-
-	var gotName string
-	var gotArgs []string
-	runAttachedCommand = func(name string, args []string) error {
-		gotName = name
-		gotArgs = append([]string{}, args...)
-		return nil
-	}
-
-	if err := openPathInEditorOrDefaultApp(`C:\Users\me\init.msh`); err != nil {
-		t.Fatalf("openPathInEditorOrDefaultApp() error = %v", err)
-	}
-
-	if gotName != `C:\Program Files\Neovim\bin\nvim.exe` {
-		t.Fatalf("command = %q, want %q", gotName, `C:\Program Files\Neovim\bin\nvim.exe`)
-	}
-
-	wantArgs := []string{`C:\Users\me\init.msh`}
-	if !reflect.DeepEqual(gotArgs, wantArgs) {
-		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
-	}
-}
-
-func TestRunEditCommandOpensVersionedInitFilePath(t *testing.T) {
-	configHome := t.TempDir()
+// EDITOR is one program name, spaces and all, and opens the init file.
+func TestRunEditCommand(t *testing.T) {
+	const editor = `C:\Program Files\Neovim\bin\nvim.exe`
+	configHome, override := t.TempDir(), filepath.Join(t.TempDir(), "custom", "init.msh")
 	t.Setenv("XDG_CONFIG_HOME", configHome)
-	t.Setenv("EDITOR", "my-editor")
-	t.Setenv("MSHINIT", "")
-
+	t.Setenv("EDITOR", editor)
 	oldRunAttachedCommand := runAttachedCommand
-	defer func() {
-		runAttachedCommand = oldRunAttachedCommand
-	}()
-
-	var gotName string
-	var gotArgs []string
-	runAttachedCommand = func(name string, args []string) error {
-		gotName = name
-		gotArgs = append([]string{}, args...)
-		return nil
-	}
-
-	exitCode := runEditCommand([]string{"init"})
-	if exitCode != 0 {
-		t.Fatalf("runEditCommand() = %d, want 0", exitCode)
-	}
-
-	expectedPath := filepath.Join(configHome, "msh", mshellVersion, "init.msh")
-	if gotName != "my-editor" {
-		t.Fatalf("command = %q, want %q", gotName, "my-editor")
-	}
-
-	wantArgs := []string{expectedPath}
-	if !reflect.DeepEqual(gotArgs, wantArgs) {
-		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
-	}
-}
-
-func TestRunEditCommandUsesMSHINITOverride(t *testing.T) {
-	overridePath := filepath.Join(t.TempDir(), "custom", "init.msh")
-	t.Setenv("MSHINIT", overridePath)
-	t.Setenv("EDITOR", "my-editor")
-
-	oldRunAttachedCommand := runAttachedCommand
-	defer func() {
-		runAttachedCommand = oldRunAttachedCommand
-	}()
-
-	var gotArgs []string
-	runAttachedCommand = func(name string, args []string) error {
-		gotArgs = append([]string{}, args...)
-		return nil
-	}
-
-	exitCode := runEditCommand([]string{"init"})
-	if exitCode != 0 {
-		t.Fatalf("runEditCommand() = %d, want 0", exitCode)
-	}
-
-	wantArgs := []string{overridePath}
-	if !reflect.DeepEqual(gotArgs, wantArgs) {
-		t.Fatalf("args = %v, want %v", gotArgs, wantArgs)
-	}
-}
-
-func TestClusterSegmentation(t *testing.T) {
-	// Two flags must segment as two 2-rune clusters, not one 4-rune blob.
+	defer func() { runAttachedCommand = oldRunAttachedCommand }()
 	var got []string
-	s := "🇺🇸🇺🇸"
-	state := -1
-	var cl string
-	for len(s) > 0 {
-		cl, s, _, state = uniseg.FirstGraphemeClusterInString(s, state)
-		got = append(got, cl)
+	runAttachedCommand = func(name string, args []string) error {
+		got = append([]string{name}, args...)
+		return nil
 	}
-	if len(got) != 2 || got[0] != "🇺🇸" || got[1] != "🇺🇸" {
-		t.Errorf("flag clusters = %q, want two flags", got)
-	}
-}
-
-func TestAsciiAtomsInto(t *testing.T) {
-	command := SourceText("a\t\x1a\n")
-	got, allAscii := asciiAtomsInto(nil, command)
-	if !allAscii {
-		t.Fatal("seven-bit source should use the Ascii atomizer")
-	}
-
-	want := []DisplayAtom{
-		{SourceStart: 0, SourceEnd: 1, Width: 1, RequiredCells: 1, Kind: AtomAscii},
-		{SourceStart: 1, SourceEnd: 2, Width: UnresolvedWidth, RequiredCells: UnresolvedWidth, Kind: AtomControl},
-		{SourceStart: 2, SourceEnd: 3, Width: 2, RequiredCells: 2, Kind: AtomControl},
-		{SourceStart: 3, SourceEnd: 4, Width: 0, Kind: AtomHardBreak},
-	}
-
-	if !slices.Equal(got, want) {
-		t.Errorf("atoms = %+v, want %+v", got, want)
-	}
-
-	wantText := []string{"a", "\u25B8", "^Z", ""}
-	for i, atom := range got {
-		if s := atom.displayText(command); s != wantText[i] {
-			t.Errorf("atom %d displayText = %q, want %q", i, s, wantText[i])
+	for mshinit, want := range map[string]string{
+		"":       filepath.Join(configHome, "msh", mshellVersion, "init.msh"),
+		override: override,
+	} {
+		t.Setenv("MSHINIT", mshinit)
+		if code := runEditCommand([]string{"init"}); code != 0 || !slices.Equal(got, []string{editor, want}) {
+			t.Errorf("MSHINIT=%q: exit code %d, ran %q, want %q on %q", mshinit, code, got, editor, want)
 		}
-	}
-
-	got, allAscii = asciiAtomsInto(got, SourceText("a\r\nb"))
-	wantCRLF := []DisplayAtom{
-		{SourceStart: 0, SourceEnd: 1, Width: 1, RequiredCells: 1, Kind: AtomAscii},
-		{SourceStart: 1, SourceEnd: 3, Width: 0, Kind: AtomHardBreak},
-		{SourceStart: 3, SourceEnd: 4, Width: 1, RequiredCells: 1, Kind: AtomAscii},
-	}
-	if !allAscii || !slices.Equal(got, wantCRLF) {
-		t.Errorf("crlf atoms = %+v, want %+v", got, wantCRLF)
-	}
-
-	got, allAscii = asciiAtomsInto(got, SourceText("a\u00e9"))
-	if allAscii || len(got) != 0 {
-		t.Errorf("non-ASCII input returned atoms=%+v, ok=%v", got, allAscii)
-	}
-}
-
-func testWidthLookup(widths map[string]int) func(string) int {
-	return func(cluster string) int {
-		if len(cluster) == 1 && cluster[0] >= 0x20 && cluster[0] <= 0x7e {
-			return 1
-		}
-
-		width, ok := widths[cluster]
-		if !ok {
-			panic("missing test width for cluster: " + cluster)
-		}
-		return width
-	}
-}
-
-func sumTestWidths(text string, widthOf func(string) int) int {
-	total := 0
-	state := -1
-
-	for len(text) > 0 {
-		cluster, rest, _, nextState := uniseg.FirstGraphemeClusterInString(text, state)
-		total += widthOf(cluster)
-		text = rest
-		state = nextState
-	}
-
-	return total
-}
-
-func TestPrintableAsciiLayout(t *testing.T) {
-	// Five columns, with the prompt occupying the first three.
-	r := layoutPrintableAsciiInto(nil, "ab", 2, 3, 5)
-	want := []LayoutRow{
-		{Text: "ab", Width: 2, EndType: RowEndFinal},
-	}
-	if !slices.Equal(r.Rows, want) {
-		t.Fatalf("rows = %+v, want %+v", r.Rows, want)
-	}
-	if r.CursorRow != 0 || r.CursorCol != 5 || !r.PendingWrap {
-		t.Errorf("exact fill = %+v", r)
-	}
-
-	// More text makes the same cursor offset belong to the next row.
-	r = layoutPrintableAsciiInto(nil, "abc", 2, 3, 5)
-	want = []LayoutRow{
-		{Text: "ab", Width: 2, EndType: RowEndSoftExact},
-		{Text: "c", Width: 1, EndType: RowEndFinal},
-	}
-	if !slices.Equal(r.Rows, want) {
-		t.Fatalf("rows = %+v, want %+v", r.Rows, want)
-	}
-	if r.CursorRow != 1 || r.CursorCol != 0 || r.PendingWrap {
-		t.Errorf("wrap boundary = %+v", r)
-	}
-
-	// Empty input keeps the cursor immediately after the prompt.
-	r = layoutPrintableAsciiInto(nil, "", 0, 3, 5)
-	want = []LayoutRow{
-		{Text: "", Width: 0, EndType: RowEndFinal},
-	}
-	if !slices.Equal(r.Rows, want) {
-		t.Fatalf("rows = %+v, want %+v", r.Rows, want)
-	}
-	if r.CursorRow != 0 || r.CursorCol != 3 || r.PendingWrap {
-		t.Errorf("empty command = %+v", r)
 	}
 }
 
@@ -839,14 +498,15 @@ func TestSegmentAtomsInto(t *testing.T) {
 		}
 	}
 
-	// Both atomizers agree on seven-bit input.
-	ascii := SourceText("a\t\x1a\r\nb\x7f")
+	// Both atomizers agree on seven-bit input, and only that one takes the
+	// ascii path.
+	ascii := SourceText("a\t\x1a\r\nb\x7f\nc\r")
 	fromAscii, ok := asciiAtomsInto(nil, ascii)
-	if !ok {
-		t.Fatal("expected seven-bit input")
+	if fromGeneral := segmentAtomsInto(nil, ascii); !ok || !slices.Equal(fromAscii, fromGeneral) {
+		t.Errorf("ascii path %+v, %v != general path %+v", fromAscii, ok, fromGeneral)
 	}
-	if fromGeneral := segmentAtomsInto(nil, ascii); !slices.Equal(fromAscii, fromGeneral) {
-		t.Errorf("ascii path %+v != general path %+v", fromAscii, fromGeneral)
+	if got, ok := asciiAtomsInto(fromAscii, "a\u00e9"); ok || len(got) != 0 {
+		t.Errorf("non-ASCII input returned atoms=%+v, ok=%v", got, ok)
 	}
 }
 
@@ -933,92 +593,9 @@ func TestWidthResolutionCandidateEligibility(t *testing.T) {
 	}
 }
 
-func TestLayoutAtomsHardBreakCursor(t *testing.T) {
-	// The prompt occupies three of five columns.
-	// "ab" fills row zero; the newline creates an empty final row.
-	atoms := segmentAtomsInto(nil, SourceText("ab\n"))
-
-	wantRows := []LayoutRow{
-		{AtomStart: 0, AtomEnd: 2, Width: 2, EndType: RowEndHard},
-		{AtomStart: 3, AtomEnd: 3, Width: 0, EndType: RowEndFinal},
-	}
-
-	tests := []struct {
-		name   string
-		cursor ByteOffset
-		row    RowIndex
-		col    Cells
-	}{
-		{"before a", 0, 0, 3},
-		{"before b", 1, 0, 4},
-		{"before newline", 2, 0, 5},
-		{"after newline", 3, 1, 0},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := layoutAtomsInto(nil, atoms, tt.cursor, 3, 5)
-
-			if !slices.Equal(got.Rows, wantRows) {
-				t.Fatalf("rows = %+v, want %+v", got.Rows, wantRows)
-			}
-			if got.CursorRow != tt.row || got.CursorCol != tt.col {
-				t.Errorf("cursor = (%d, %d), want (%d, %d)",
-					got.CursorRow, got.CursorCol, tt.row, tt.col)
-			}
-			if got.PendingWrap {
-				t.Error("empty final row must not have pending wrap")
-			}
-		})
-	}
-}
-
-func TestLayoutAtomsForcedWrapCursor(t *testing.T) {
-	// Explicit resolved widths isolate layout from segmentation and measurement.
-	atoms := []DisplayAtom{
-		{SourceStart: 0, SourceEnd: 1, Width: 1, RequiredCells: 1, Kind: AtomAscii},
-		{SourceStart: 1, SourceEnd: 4, Width: 2, RequiredCells: 3, Kind: AtomGrapheme},
-		{SourceStart: 4, SourceEnd: 5, Width: 1, RequiredCells: 1, Kind: AtomAscii},
-	}
-
-	wantRows := []LayoutRow{
-		{AtomStart: 0, AtomEnd: 1, Width: 1, EndType: RowEndForcedHardWrap},
-		{AtomStart: 1, AtomEnd: 3, Width: 3, EndType: RowEndFinal},
-	}
-
-	tests := []struct {
-		name   string
-		cursor ByteOffset
-		row    RowIndex
-		col    Cells
-	}{
-		{"before a", 0, 0, 3},
-		{"before wide atom", 1, 1, 0},
-		{"after wide atom", 4, 1, 2},
-		{"end of command", 5, 1, 3},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := layoutAtomsInto(nil, atoms, tt.cursor, 3, 5)
-
-			if !slices.Equal(got.Rows, wantRows) {
-				t.Fatalf("rows = %+v, want %+v", got.Rows, wantRows)
-			}
-			if got.CursorRow != tt.row || got.CursorCol != tt.col {
-				t.Errorf("cursor = (%d, %d), want (%d, %d)",
-					got.CursorRow, got.CursorCol, tt.row, tt.col)
-			}
-			if got.PendingWrap {
-				t.Error("partially filled final row must not have pending wrap")
-			}
-		})
-	}
-}
-
 func TestLayoutAtomsMatchesPrintableAscii(t *testing.T) {
 	for length := 0; length <= 20; length++ {
-		command := SourceText(strings.Repeat("x", length))
+		command := SourceText("abcdefghijklmnopqrst"[:length])
 		atoms := segmentAtomsInto(nil, command)
 
 		for columns := Cells(2); columns <= 8; columns++ {
@@ -1045,7 +622,7 @@ func TestLayoutAtomsMatchesPrintableAscii(t *testing.T) {
 						got := general.Rows[i]
 						endAtom := nextAtom + AtomIndex(len(want.Text))
 
-						if got.AtomStart != nextAtom || got.AtomEnd != endAtom ||
+						if want.Text != string(command[nextAtom:endAtom]) || got.AtomStart != nextAtom || got.AtomEnd != endAtom ||
 							got.Width != want.Width || got.EndType != want.EndType {
 							t.Fatalf(
 								"length=%d columns=%d startCol=%d row=%d: direct=%+v general=%+v",
@@ -1057,60 +634,6 @@ func TestLayoutAtomsMatchesPrintableAscii(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-// This test if the prompt basically filled the entire first row.
-func TestLayoutAtomsEmptyFirstRow(t *testing.T) {
-	atoms := []DisplayAtom{
-		{SourceStart: 0, SourceEnd: 3, Width: 2, RequiredCells: 3, Kind: AtomGrapheme},
-	}
-
-	got := layoutAtomsInto(nil, atoms, 0, 4, 5)
-
-	wantRows := []LayoutRow{
-		{AtomStart: 0, AtomEnd: 0, Width: 0, EndType: RowEndForcedHardWrap},
-		{AtomStart: 0, AtomEnd: 1, Width: 2, EndType: RowEndFinal},
-	}
-
-	if !slices.Equal(got.Rows, wantRows) {
-		t.Fatalf("rows = %+v, want %+v", got.Rows, wantRows)
-	}
-	if got.CursorRow != 1 || got.CursorCol != 0 {
-		t.Errorf("cursor = (%d, %d), want (1, 0)",
-			got.CursorRow, got.CursorCol)
-	}
-	if got.PendingWrap {
-		t.Error("partially filled final row must not have pending wrap")
-	}
-}
-
-func TestLayoutAtomsRejectsInvalidCursor(t *testing.T) {
-	// One complete grapheme: "e" + combining acute accent.
-	atoms := []DisplayAtom{
-		{SourceStart: 0, SourceEnd: 3, Width: 1, RequiredCells: 3, Kind: AtomGrapheme},
-	}
-
-	tests := []struct {
-		name   string
-		cursor ByteOffset
-	}{
-		{"negative offset", -1},
-		{"inside grapheme", 1},
-		{"inside UTF-8 codepoint", 2},
-		{"past source end", 4},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			defer func() {
-				if recover() == nil {
-					t.Errorf("cursor %d: expected panic", tt.cursor)
-				}
-			}()
-
-			layoutAtomsInto(nil, atoms, tt.cursor, 0, 5)
-		})
 	}
 }
 

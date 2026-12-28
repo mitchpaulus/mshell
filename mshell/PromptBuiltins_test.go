@@ -72,7 +72,7 @@ func describeItem(member string, payload []MShellObject) string {
 	return strings.Join(parts, " ")
 }
 
-func keys(m map[string]int) []string {
+func keys[V any](m map[string]V) []string {
 	var names []string
 	for k := range m {
 		names = append(names, k)
@@ -80,29 +80,26 @@ func keys(m map[string]int) []string {
 	return names
 }
 
-// TestPromptTablesCoverBuiltinEnums checks that each enum whose members
-// map to escape sequence parameters has exactly one entry per member. An
-// enum added to builtinDeclSource must be listed here.
+// TestPromptTablesCoverBuiltinEnums checks that each enum whose members are
+// looked up in Go tables has exactly one entry per member in each. An enum
+// added to builtinDeclSource must be listed here.
 func TestPromptTablesCoverBuiltinEnums(t *testing.T) {
 	type table struct {
 		name string
-		m    map[string]int
+		members []string
 	}
 	tables := map[string][]table{
-		"Base16Color":    {{"base16Index", base16Index}},
-		"BaseBrightness": {{"baseBrightOffset", baseBrightOffset}},
-		"TextAttribute":  {{"textAttrOn", textAttrOn}, {"textAttrOff", textAttrOff}},
-		"CursorShape":    {{"cursorShapeParam", cursorShapeParam}},
+		"Base16Color":    {{"base16Index", keys(base16Index)}},
+		"BaseBrightness": {{"baseBrightOffset", keys(baseBrightOffset)}},
+		"TextAttribute":  {{"textAttrOn", keys(textAttrOn)}, {"textAttrOff", keys(textAttrOff)}},
+		"CursorShape":    {{"cursorShapeParam", keys(cursorShapeParam)}},
 		// Its members are the cases of renderPrompt's switch, which
 		// TestRenderPromptHandlesEveryItem checks.
 		"PromptItem": nil,
-		// Not a prompt enum; TestCipherNewCoversCipher checks it.
-		"Cipher": nil,
-		// Not a prompt enum; TestCompressionFormatsCoverCompression
-		// checks it.
-		"Compression": nil,
+		"Cipher":         {{"cipherNew", keys(cipherNew)}, {"cipherKeySizes", keys(cipherKeySizes)}},
+		"Compression":    {{"compressionFormats", keys(compressionFormats)}},
 		// Not a prompt enum; parseExcel makes its one member, which
-		// TestParseExcelBytes checks.
+		// tests/success/parse_excel.msh checks.
 		"ExcelError": nil,
 		// Not a prompt enum; '?' reads its members, which the tests in
 		// tests/success/result.msh and tests/fail/result_*.msh check.
@@ -135,7 +132,7 @@ func TestPromptTablesCoverBuiltinEnums(t *testing.T) {
 			continue
 		}
 		for _, table := range ts {
-			sameNames(t, table.name, d.Members, keys(table.m))
+			sameNames(t, table.name, d.Members, table.members)
 		}
 	}
 	for name := range tables {

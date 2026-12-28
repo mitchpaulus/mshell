@@ -142,8 +142,9 @@ func TestTryAsExplainsInOrder(t *testing.T) {
 
 // A deep value names the ends of its path, not every step.
 func TestTryAsExplainsDeepValue(t *testing.T) {
+	smallStack(t)
 	var x MShellObject = MShellString{Content: "bad"}
-	for range 100_000 {
+	for range deepLevels {
 		l := NewList(1)
 		l.Items[0] = x
 		x = l
@@ -260,17 +261,18 @@ func TestValidateCycles(t *testing.T) {
 	mustValidate(t, "type D = {self: D}", d, "{self: {self: int}}", false)
 }
 
-// A value 300,000 levels deep is walked without the Go stack.
+// A deep value is walked without the Go stack.
 func TestValidateDeepValue(t *testing.T) {
+	smallStack(t)
 	var v MShellObject = MShellInt{Value: 1}
-	for range 300_000 {
+	for range deepLevels {
 		l := NewList(1)
 		l.Items[0] = v
 		v = l
 	}
 	mustValidate(t, "", v, "Json", true)
 	var m MShellObject = MShellInt{Value: 1}
-	for range 300_000 {
+	for range deepLevels {
 		m = &Maybe{obj: m}
 	}
 	mustValidate(t, "type M = Maybe[M] | int", m, "M", true)
@@ -393,65 +395,32 @@ func TestValidateDeclarationErrors(t *testing.T) {
 }
 
 // 10,000 records of a name, an age and a list of tags, against
-// [{name: str, age: int, tags: [str]}].
-func BenchmarkValidateRecords(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("[")
-	for i := range 10_000 {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString(`{"name": "person", "age": 30, "tags": ["a", "b", "c"]}`)
-	}
-	sb.WriteString("]")
-	decoded, err := decodeJson([]byte(sb.String()))
+// [{name: str, age: int, tags: [str]}] and against Json.
+func BenchmarkValidate(b *testing.B) {
+	records := strings.Repeat(`{"name": "person", "age": 30, "tags": ["a", "b", "c"]},`, 10_000)
+	decoded, err := decodeJson([]byte("[" + strings.TrimSuffix(records, ",") + "]"))
 	if err != nil {
 		b.Fatal(err)
 	}
 	value := ParseJsonObjToMshell(decoded)
-	file, err := parseMShellInput("type P = {name: str, age: int, tags: [str]}\n0 tryAs [P]", &TokenFile{"bench"})
-	if err != nil {
-		b.Fatal(err)
-	}
-	node := file.Items[len(file.Items)-1].(*MShellTryAs)
-	state := &EvalState{}
-	if err := state.RegisterDeclarations(file.Items, nil); err != nil {
-		b.Fatal(err)
-	}
-	b.ReportAllocs()
-	for b.Loop() {
-		if ok, msg := validateMsg(state, value, node.Target, &node.resolved); !ok || msg != "" {
-			b.Fatalf("%v %q", ok, msg)
-		}
-	}
-}
-
-func BenchmarkValidateJson(b *testing.B) {
-	var sb strings.Builder
-	sb.WriteString("[")
-	for i := range 10_000 {
-		if i > 0 {
-			sb.WriteString(",")
-		}
-		sb.WriteString(`{"name": "person", "age": 30, "tags": ["a", "b", "c"]}`)
-	}
-	sb.WriteString("]")
-	decoded, err := decodeJson([]byte(sb.String()))
-	if err != nil {
-		b.Fatal(err)
-	}
-	value := ParseJsonObjToMshell(decoded)
-	file, err := parseMShellInput("0 tryAs Json", &TokenFile{"bench"})
-	if err != nil {
-		b.Fatal(err)
-	}
-	node := file.Items[len(file.Items)-1].(*MShellTryAs)
-	state := &EvalState{}
-	b.ReportAllocs()
-	for b.Loop() {
-		if ok, msg := validateMsg(state, value, node.Target, &node.resolved); !ok || msg != "" {
-			b.Fatalf("%v %q", ok, msg)
-		}
+	for _, typ := range []string{"[P]", "Json"} {
+		b.Run(typ, func(b *testing.B) {
+			file, err := parseMShellInput("type P = {name: str, age: int, tags: [str]}\n0 tryAs "+typ, &TokenFile{"bench"})
+			if err != nil {
+				b.Fatal(err)
+			}
+			node := file.Items[len(file.Items)-1].(*MShellTryAs)
+			state := &EvalState{}
+			if err := state.RegisterDeclarations(file.Items, nil); err != nil {
+				b.Fatal(err)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if ok, msg := validateMsg(state, value, node.Target, &node.resolved); !ok || msg != "" {
+					b.Fatalf("%v %q", ok, msg)
+				}
+			}
+		})
 	}
 }
 
