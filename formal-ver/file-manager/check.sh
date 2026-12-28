@@ -8,23 +8,65 @@ case "$jar" in
 esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp FileManager.tla FileManager.cfg "$tmp/"
+cp ./*.tla ./*.cfg "$tmp/"
 cd "$tmp"
-check() {
-    java -XX:+UseParallelGC -Xmx900m -jar "$jar" -workers 2 -cleanup -config "$1.cfg" FileManager
+
+# tlc CONFIG MODULE: writes CONFIG.log.
+tlc() {
+    java -XX:+UseSerialGC -Xmx500m -jar "$jar" -workers 1 -metadir "$1.states" \
+        -config "$1.cfg" "$2" > "$1.log" 2>&1
 }
-check FileManager
-fault() {
-    printf 'CONSTANT Fault = "%s"\nSPECIFICATION Spec\n%s %s\n' "$1" "$2" "$3" > "$1.cfg"
-    if check "$1" > "$1.log" 2>&1 || ! grep -Eq "$4" "$1.log"; then
+
+# model NAME: every property in NAME.cfg holds.
+model() {
+    if ! tlc "$1" "$1"; then
         cat "$1.log"
-        echo "Expected $1 to violate $3" >&2
-        exit 1
+        echo "Expected $1 to pass" >&2
+        return 1
     fi
-    echo "Confirmed $1 violates $3"
+    echo "Passed $1: $(grep 'distinct states found, 0 states left' "$1.log" | tail -n 1)"
 }
-fault earlyRelease INVARIANT Ownership 'Invariant Ownership is violated'
-fault acceptOld INVARIANT Fresh 'Invariant Fresh is violated'
-for test in signalsOnly:Convergence noRepair:Convergence priority:InputProgress blockingSend:Shutdown; do
-    fault "${test%:*}" PROPERTY "${test#*:}" 'Temporal properties were violated|Temporal property .* was violated'
-done
+
+# mistake MODULE STEP WRONG KIND PROPERTY: with WRONG from MODULE in place of
+# STEP, PROPERTY fails.
+mistake() {
+    printf 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANT %s <- %s\n%s %s\n' "$2" "$3" "$4" "$5" > "$3.cfg"
+    if tlc "$3" "$1" ||
+        ! grep -Eq "Invariant $5 is violated|Temporal properties were violated|Temporal property $5 was violated" "$3.log"; then
+        cat "$3.log"
+        echo "Expected $3 to violate $5" >&2
+        return 1
+    fi
+    echo "Confirmed $3 violates $5"
+}
+
+# The checks of one model run at the same time.
+status=0
+pids=
+finish() {
+    for pid in $pids; do wait "$pid" || status=1; done
+    pids=
+}
+
+model FileManager & pids="$pids $!"
+mistake Mistakes Redraw RedrawOnChange PROPERTY Convergence & pids="$pids $!"
+mistake Mistakes Dispatch ReadAhead INVARIANT Ownership & pids="$pids $!"
+mistake Mistakes Dispatch JoinWorker PROPERTY InputProgress & pids="$pids $!"
+mistake Mistakes Draw KeepPreview INVARIANT Fresh & pids="$pids $!"
+mistake Mistakes Deliver AcceptOld INVARIANT Fresh & pids="$pids $!"
+finish
+
+model PaneSync & pids="$pids $!"
+mistake PaneSyncMistakes Join NoGate INVARIANT Saved & pids="$pids $!"
+mistake PaneSyncMistakes Apply SaveLater INVARIANT Saved & pids="$pids $!"
+mistake PaneSyncMistakes StopHub MissHubLoss PROPERTY EditProgress & pids="$pids $!"
+mistake PaneSyncMistakes StopHub NoResend PROPERTY EditProgress & pids="$pids $!"
+finish
+
+model Listing & pids="$pids $!"
+mistake ListingMistakes Read WatchLate PROPERTY Convergence & pids="$pids $!"
+mistake ListingMistakes Done ClearLate PROPERTY Convergence & pids="$pids $!"
+mistake ListingMistakes Done ShowAny INVARIANT Matches & pids="$pids $!"
+mistake ListingMistakes Read OneRead PROPERTY Convergence & pids="$pids $!"
+finish
+exit "$status"

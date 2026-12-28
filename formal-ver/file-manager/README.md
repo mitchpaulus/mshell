@@ -1,96 +1,113 @@
-# File manager resize and terminal ownership
+# File manager models
 
-[FileManager.tla](FileManager.tla) models the proposed event loop for both the built-in file manager and `msh fm`.
-It starts after successful terminal acquisition.
-The existing Go implementation still blocks on keyboard input and does not implement this protocol.
+- [FileManager.tla](FileManager.tla): the event loop of one file manager.
+- [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
+- [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
 
-## Reproduce the checks
+## Run the checks
 
-Run `./check.sh` here with Java and a [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases).
-The script uses `~/.local/share/tlaplus/tla2tools.jar` by default.
-Set `TLA2TOOLS` to an absolute path to use another jar.
-The script runs TLC in a temporary directory, checks [FileManager.cfg](FileManager.cfg), then requires six faulty variants to fail their respective checks.
+Run `./check.sh` with Java and a [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases).
+It uses `~/.local/share/tlaplus/tla2tools.jar`, or the absolute path in `TLA2TOOLS`.
 
-With Java 17 and TLC 2.19 (5a47802) and cc8aa01, the baseline generated 78,043 states,
-visited 8,788 distinct states from three initial states and exhausted the queue at depth 18.
-All configured properties passed and all six negative checks found violations.
-Depth 18 describes the breadth-first search.
-The temporal checks include infinite behaviors through cycles in the graph.
+It checks each model.
+Then it swaps in each wrong step from [Mistakes.tla](Mistakes.tla), [PaneSyncMistakes.tla](PaneSyncMistakes.tla) and [ListingMistakes.tla](ListingMistakes.tla), and requires the check to fail.
 
-To inspect a counterexample, copy the module and config to a scratch directory,
-change the config to the following and run `java -jar "$TLA2TOOLS" FileManager` there.
+## Event loop
 
-```tla
-CONSTANT Fault = "noRepair"
-SPECIFICATION Spec
-PROPERTY Convergence
-```
+[FileManager.tla](FileManager.tla) models a proposed event loop for the file manager, both built in and as `msh fm`.
+The Go code does not implement it yet: it blocks on the keyboard, so it does not notice a resize.
 
-## What the Go implementation must preserve
+There is one UI loop, which does all the drawing, one goroutine that reads the terminal, and one preview worker.
 
-| Model actions | Implementation contract |
+| Mistake | What goes wrong |
 | --- | --- |
-| Resize, Notify | Treat SIGWINCH and Windows window events as coalescible hints. They may be absent, late or repeated. Keep one pending bit. |
-| Sample, FailedQuery | Query the current output viewport on hints and on an independent timer. Preserve the last valid size on errors or zero dimensions. |
-| Paint, Repair | The UI loop serializes complete frames. Redraw after a hint even if dimensions match. A slower independent deadline forces a full repaint even without a hint. |
-| Arm, Receive, Dispatch | Keep one pending decoded key. Give a waiting key a turn even under continuous resize traffic. Route answers through the same loop and keep the question in UI state. |
-| CancelRead, Release, Resume | Stop issuing reads, cancel and acknowledge any outstanding read, then restore terminal modes before handing off. Reacquire and request a size check and full frame on return. |
-| Invalidate, Start, Publish, Consume | Change generation on selection, layout including height, and terminal handoff. Only the UI loop accepts results and schedules paints. Check generation again when consuming a queued result. |
-| StopWorker, Finish | A worker must be able to abandon a send to a full result channel on cancellation. Join it before reporting completion. |
+| RedrawOnChange | The terminal shrinks and grows back before the UI looks. The size looks unchanged, so the damage stays. |
+| ReadAhead | The reader is reading again when a child gets the terminal, and takes the child's input. |
+| JoinWorker | A preview hangs, and so does leaving. |
+| KeepPreview | A preview made for the old size is shown at the new one. |
+| AcceptOld | A preview requested before a resize arrives after it and is kept. |
 
-The model separates physical size (`actual`), the last successful sample (`layout`) and the size of the last undamaged frame (`screen`).
-Only the environment and the checker know when a frame has been damaged.
-The UI cannot branch on `screen`.
-A shrink and expansion between samples can damage the display while leaving the observed dimensions unchanged.
-A periodic repair trades idle output for recovery from that case.
-The model chooses no timing interval.
+### What the Go code must do
 
-## Checked properties
+- **Resize**: nothing polls, so every resize must be reported, though several may be reported once.
+  On Unix that is SIGWINCH. Ask for it before the first size query.
+  On Windows it is a window size record in the console input, so read input as records.
+- **Redraw**: after a report, clear it, then query the size, then draw a full frame, even if the size is the same.
+  In another order, a resize in between is missed.
+  If the query fails, keep the last size.
+- **Receive, Dispatch**: the reader hands over what it read and waits.
+  The UI loop tells it to read again only after handling that, and only if it still has the terminal.
+  Leaving always starts from something read, so there is never a read to cancel.
+- **Questions** go through the same loop, with the open question kept as UI state.
+  A nested read would stop redraws until the answer.
+- **Dispatch** must not wait for the preview worker, and a stream of other events must not keep a key waiting.
+- **Resume**: query the size and draw a full frame when the terminal comes back.
+- **Request, Deliver**: a preview belongs to a size as well as a path.
+  Drop it when the size changes, and check a result against the current size before keeping it.
+  Take results only while the file manager has the terminal.
 
-- **Ownership** requires raw mode during active use and draining, no outstanding read after release, and a stopped worker on exit.
-  Paint is an atomic active-only action by construction.
-- **Modal** preserves an unanswered question across other activity.
-- **Fresh** excludes stale results from the preview selected for painting.
-  Already emitted pixels can remain until the next frame.
-- **ReaderReady** and **InputProgress** require rearming or leaving active mode and eventual dispatch of each accepted key.
-  Only dispatch can empty the slot.
-- **Handoff** and **Shutdown** require an accepted run or quit key to reach external ownership or completed shutdown respectively.
-- **PreviewProgress** requires a fresh preview once the selection and terminal size settle in an active, preview-capable layout.
-- **Convergence** requires the layout and undamaged frame eventually to match a stable terminal size continuously while the manager stays active.
+### What is left out
 
-For convergence, after the last resize any mismatch keeps a successful sample enabled.
-Once corrected, no sample can restore the previous dimensions.
-A dirty frame remains dirty until painted.
-If the last resize left a damaged but clean frame, repair remains enabled until something marks it dirty.
-Weak fairness therefore gives a correct paint, and every subsequent paint uses the same dimensions.
+- Selection changes. The model covers only the size a preview was made for, not the path.
+- Leaving for a reason other than input, such as a signal. That would need a way to cancel a read.
+- How long anything takes, errors from the terminal, and the Go code itself.
 
-## Counterexamples
+## Pane sync
 
-These are representative failure sequences for the variants in `check.sh`.
+One background process, the hub, holds the clipboard and the bookmarks.
+Panes connect to it over a socket, send it edits, and get the new contents back.
+Everything waits on a socket or a lock, so nothing polls.
+Only the hub uses the file, which is there so that the contents outlive it.
 
-| Fault | What goes wrong |
+| Mistake | What goes wrong |
 | --- | --- |
-| signalsOnly | A resize loses its hint. Every repair repaints the obsolete layout. |
-| noRepair | A tall frame shrinks and returns to tall between polls. Both hints are lost and the damaged frame can persist forever. |
-| priority | A hint repeatedly arrives before dispatch. Dispatch is intermittently disabled, so weak fairness allows a key to wait forever. |
-| earlyRelease | A read is rearmed before a run key is dispatched. Release hands the terminal to the child with the read still outstanding. |
-| acceptOld | A result queued before a selection change is accepted after invalidation. |
-| blockingSend | A stale result occupies the slot, a second job is running and quit stops consumption. The worker waits for space while shutdown waits for the worker. |
+| NoGate | Two panes each start a hub, and one hub's save drops the other's edits. |
+| SaveLater | A pane shows an edit, the hub crashes, and the edit is gone. |
+| MissHubLoss | The hub crashes, and its panes never connect to the next one. |
+| NoResend | The hub crashes before saving an edit, and the pane does not send it again. |
 
-## Scope and assumptions
+### What the Go code must do
 
-TLC exhaustively checks a finite abstraction.
-The sizes are tiny, short and tall, with short and tall representing equal widths and different heights.
-A single worker has at most one job and one buffered result.
-Freshness tracks equality with the current generation, assuming no generation identifier reuse while work is outstanding.
-There is no numeric counter wraparound in the model.
+- **Join**: take a lock that the system releases when the process ends, and connect.
+  If nothing answers, remove the old socket, start a hub, wait for it to say that it is listening, and connect.
+  Then release the lock. Nothing holds it at any other time.
+- **Edit**: the UI loop never waits for the hub.
+- **Apply**: save, then tell the panes.
+- **Tell**: send the full contents, and keep only the newest for a pane that is slow to read.
+  A stuck pane then holds up nothing.
+- **StopHub**: the hub finishes saving before it closes its socket, so two hubs never use the file at once.
+  When a pane's connection closes, it joins again and sends the edits that were not confirmed.
 
-Weak fairness in `Spec` requires continuously enabled internal actions eventually to run.
-This includes successful size sampling, rendering, scheduling pending input, read cancellation and worker progress.
-A Go implementation must service deadlines and pending work in bounded batches and provide interruptible reads or finite waits.
-The model allows indefinite external command execution and makes no assumption that another key or notification arrives.
-Environment actions can mask a stuck UI in an ordinary deadlock check, so the progress properties are essential.
+### What is left out
 
-The checks give no wall-clock bounds and do not verify Go code, signal delivery, Windows input translation,
-partial writes, terminal restoration errors, layout arithmetic, key decoding, or multiple interacting workers.
-Test those separately with tiny dimensions, real terminals, cancellation during input, and the race detector.
+- Removing entries. If a hub crashes after saving an edit but before confirming it, the edit is made twice.
+  That only matters if another pane undid it in between.
+- A hub that hangs without stopping. Panes keep working, but do not see each other's edits.
+
+## Listings
+
+Each file manager watches the directories it shows, with the system's own directory watch.
+The hub has no part in this: a pane's watch also reports what other panes and other programs do.
+A report only says that something changed, and the pane then reads the directory again.
+
+| Mistake | What goes wrong |
+| --- | --- |
+| WatchLate | A file appears after the read and before the watch starts, and is never shown. |
+| ClearLate | A file appears during a read, and its report is thrown away when the read ends. |
+| ShowAny | A slow read ends after the user has left, and replaces the listing of the new directory. |
+| OneRead | A read of a dead network drive hangs, and no other directory can be shown. |
+
+### What the Go code must do
+
+- **Go**: stop the old watch and show that the new directory is loading.
+- **Read**: clear the report, start the watch, then read, outside the UI loop.
+  Keep showing the old listing meanwhile, and keep the cursor on the same name after.
+- **Change**: treat an error, lost events, or the end of a watch as a report, and start the watch again.
+  Read once more after any number of reports, so a busy directory causes no queue.
+- **Done**: drop a read of a directory that the pane has left.
+
+### What is left out
+
+- Changes the system does not report, such as those made by another machine on a network drive.
+  Nothing polls, so these show at the next read.
+- A pause between reads of a directory that keeps changing.
