@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -37,40 +38,148 @@ func TestReadPromptLine(t *testing.T) {
 	}
 }
 
-func TestReadPromptFromTTY(t *testing.T) {
-	inputReader, inputWriter, err := os.Pipe()
-	if err != nil { t.Fatal(err) }
-	defer inputReader.Close()
-	outputReader, outputWriter, err := os.Pipe()
-	if err != nil { t.Fatal(err) }
-	defer outputReader.Close()
-	if _, err := inputWriter.WriteString("typed response\n"); err != nil { t.Fatal(err) }
-	inputWriter.Close()
-
+func TestReadPromptFromTTYNoTTY(t *testing.T) {
 	originalOpenPromptTTY := openPromptTTYFunc
-	defer func() { openPromptTTYFunc = originalOpenPromptTTY }()
-	openPromptTTYFunc = func() (*promptTTYIO, error) { return nil, errors.New("no tty") }
-	if _, err := readPromptFromTTY("Enter value: "); err == nil { t.Error("no error without a terminal") }
+	openPromptTTYFunc = func() (*promptTTYIO, error) {
+		return nil, errors.New("no tty")
+	}
+	t.Cleanup(func() {
+		openPromptTTYFunc = originalOpenPromptTTY
+	})
 
-	openPromptTTYFunc = func() (*promptTTYIO, error) { return &promptTTYIO{input: inputReader, output: outputWriter}, nil }
-	line, err := readPromptFromTTY("Enter value: ")
-	if err != nil || line != "typed response" { t.Fatalf("line %q, error %v", line, err) }
-	prompt, err := io.ReadAll(outputReader)
-	if err != nil || string(prompt) != "Enter value: " { t.Fatalf("prompt %q, error %v", prompt, err) }
+	_, err := readPromptFromTTY("Enter value: ")
+	if err == nil {
+		t.Fatalf("expected readPromptFromTTY to fail when no tty is available")
+	}
 }
 
-func TestStreamIsTerminal(t *testing.T) {
-	if streamIsTerminal(&bytes.Buffer{}, os.Stdout) { t.Error("a buffer is reported as a terminal") }
+func TestReadPromptFromTTYWritesPromptAndReadsLine(t *testing.T) {
+	inputReader, inputWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create input pipe: %v", err)
+	}
+
+	outputReader, outputWriter, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create output pipe: %v", err)
+	}
+
+	_, err = inputWriter.WriteString("typed response\n")
+	if err != nil {
+		t.Fatalf("failed to write input data: %v", err)
+	}
+	_ = inputWriter.Close()
+
+	originalOpenPromptTTY := openPromptTTYFunc
+	openPromptTTYFunc = func() (*promptTTYIO, error) {
+		return &promptTTYIO{
+			input:  inputReader,
+			output: outputWriter,
+		}, nil
+	}
+	t.Cleanup(func() {
+		openPromptTTYFunc = originalOpenPromptTTY
+		_ = inputReader.Close()
+		_ = outputReader.Close()
+	})
+
+	line, err := readPromptFromTTY("Enter value: ")
+	if err != nil {
+		t.Fatalf("readPromptFromTTY returned unexpected error: %v", err)
+	}
+	if line != "typed response" {
+		t.Fatalf("line mismatch: got %q want %q", line, "typed response")
+	}
+
+	promptBytes, err := io.ReadAll(outputReader)
+	if err != nil {
+		t.Fatalf("failed reading prompt output: %v", err)
+	}
+	if string(promptBytes) != "Enter value: " {
+		t.Fatalf("prompt mismatch: got %q want %q", string(promptBytes), "Enter value: ")
+	}
+}
+
+func TestStreamIsTerminalReturnsFalseForAbstractStreams(t *testing.T) {
+	if streamIsTerminal(&bytes.Buffer{}, os.Stdout) {
+		t.Fatal("an in-memory byte stream must not be reported as a terminal")
+	}
+}
+
+func TestStreamIsTerminalReturnsFalseForPipe(t *testing.T) {
 	reader, writer, err := os.Pipe()
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatalf("failed to create pipe: %v", err)
+	}
 	defer reader.Close()
 	defer writer.Close()
-	if streamIsTerminal(reader, os.Stdin) || streamIsTerminal(writer, os.Stdout) { t.Error("a pipe is reported as a terminal") }
-	if runtime.GOOS != "linux" { return }
+
+	if streamIsTerminal(reader, os.Stdin) {
+		t.Fatal("a pipe reader must not be reported as a terminal")
+	}
+	if streamIsTerminal(writer, os.Stdout) {
+		t.Fatal("a pipe writer must not be reported as a terminal")
+	}
+}
+
+func openTestTerminal(t *testing.T) *os.File {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("/dev/ptmx test is Linux-specific")
+	}
+
 	terminal, err := os.OpenFile("/dev/ptmx", os.O_RDWR, 0)
-	if err != nil { t.Fatal(err) }
-	defer terminal.Close()
-	if !streamIsTerminal(terminal, os.Stdout) { t.Error("a PTY is not reported as a terminal") }
+	if err != nil {
+		t.Fatalf("failed to open /dev/ptmx: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = terminal.Close()
+	})
+	return terminal
+}
+
+func TestStreamIsTerminalReturnsTrueForPTY(t *testing.T) {
+	terminal := openTestTerminal(t)
+	if !streamIsTerminal(terminal, os.Stdout) {
+		t.Fatal("a PTY must be reported as a terminal")
+	}
+}
+
+func TestStreamIsTerminalFollowsSymlinkTarget(t *testing.T) {
+	terminal := openTestTerminal(t)
+	tempDir := t.TempDir()
+
+	terminalLink := filepath.Join(tempDir, "terminal-link")
+	if err := os.Symlink(terminal.Name(), terminalLink); err != nil {
+		t.Fatalf("failed to create terminal symlink: %v", err)
+	}
+	terminalFile, err := os.OpenFile(terminalLink, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("failed to open terminal symlink: %v", err)
+	}
+	defer terminalFile.Close()
+
+	if !streamIsTerminal(terminalFile, os.Stdout) {
+		t.Fatal("a symlink to a PTY must be reported as a terminal")
+	}
+
+	regularPath := filepath.Join(tempDir, "regular-file")
+	if err := os.WriteFile(regularPath, nil, 0600); err != nil {
+		t.Fatalf("failed to create regular file: %v", err)
+	}
+	regularLink := filepath.Join(tempDir, "regular-link")
+	if err := os.Symlink(regularPath, regularLink); err != nil {
+		t.Fatalf("failed to create regular-file symlink: %v", err)
+	}
+	regularFile, err := os.OpenFile(regularLink, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("failed to open regular-file symlink: %v", err)
+	}
+	defer regularFile.Close()
+
+	if streamIsTerminal(regularFile, os.Stdout) {
+		t.Fatal("a symlink to a regular file must not be reported as a terminal")
+	}
 }
 
 func TestPromptNewlineScreen(t *testing.T) {
@@ -176,6 +285,15 @@ func TestPromptMeasuresUnknownWidths(t *testing.T) {
 		if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil { t.Fatalf("repaint: %v", err) }
 		if screen.col != 5 { t.Fatalf("command cursor column %d, want 5", screen.col) }
 	}
+}
+
+func TestPromptPreservesQueuedInput(t *testing.T) {
+	state := TermState{numRows: 5, numCols: 20, queuedInput: []TerminalToken{AsciiToken{Char: 'a'}}}
+	var output bytes.Buffer
+	read := func() (TerminalToken, error) { t.Fatal("ASCII prompt read input"); return nil, io.EOF }
+	if err := state.paintPrompt(&output, read, "~ (0)> \n:: "); err != nil { t.Fatal(err) }
+	if strings.Contains(output.String(), "\033[6n") { t.Fatal("prompt requested cursor position") }
+	if len(state.queuedInput) != 1 || state.queuedInputIndex != 0 { t.Fatal("prompt consumed queued input") }
 }
 
 func TestCommandMeasuresAfterRelativePrompt(t *testing.T) {

@@ -144,6 +144,21 @@ func TestPdfInfoReadsLittleOfLargeFile(t *testing.T) {
 	}
 }
 
+func TestPdfInfoNineteenByteXrefEntries(t *testing.T) {
+	objs := []string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+		"<< /Author (Someone) >>",
+	}
+	data := buildTestPdf(objs, "<< /Root 1 0 R /Info 5 0 R /Size 6 >>", 0, "\n")
+	info, _ := readPdfInfoBytes(t, data)
+	if info.pages != 2 || info.author != "Someone" {
+		t.Errorf("unexpected info %+v", info)
+	}
+}
+
 func TestPdfInfoIncrementalUpdate(t *testing.T) {
 	objs := []string{
 		"<< /Type /Catalog /Pages 2 0 R >>",
@@ -151,8 +166,7 @@ func TestPdfInfoIncrementalUpdate(t *testing.T) {
 		"<< /Type /Page /Parent 2 0 R >>",
 		"<< /Title (Old) /Author (Kept) >>",
 	}
-	// The first table has 19-byte entries, which some programs write.
-	data := buildTestPdf(objs, "<< /Root 1 0 R /Info 4 0 R /Size 5 >>", 0, "\n")
+	data := buildTestPdf(objs, "<< /Root 1 0 R /Info 4 0 R /Size 5 >>", 0, "\r\n")
 	oldXref := bytes.Index(data, []byte("\nxref\n")) + 1
 
 	var b bytes.Buffer

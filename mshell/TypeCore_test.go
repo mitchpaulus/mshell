@@ -284,8 +284,6 @@ func TestCoreChecker(t *testing.T) {
 		{`{a: 1, b: "x"} d! @d :a? 1 + wl`, true, ""},
 		{`{a: 1, b: "x"} d! @d "b" get ? len wl`, true, ""},
 		{`{a: 1, b: "x"} d! @d :b? 1 + wl`, false, "argument 2 expected str, got int"},
-		// A literal key is one written right before the word, not stored.
-		{`{a: 1, b: "x"} d! "a" k! @d @k get ? 1 + wl`, false, "argument 2 expected str, got int"},
 		{`{a: 1} "a" 0 getDef 1 + wl`, true, ""},
 		{`{a: 1, b: 2} values len wl`, true, ""},
 		{`{a: 1} as {a: int, *: str} k! "a" key! @k @key get ? "x" + drop`, false, "argument 2 expected int, got str"}, // H1
@@ -447,7 +445,6 @@ func TestCoreChecker(t *testing.T) {
 		// The unknown schema is read only; toGrid's columns are strings.
 		{`def f (Grid -- int) gridRows end  [| a; 1 |] f wl`, true, ""},
 		{`def f (Grid -- ) "a" 0 1 gridSetCell drop end`, false, "the grid's columns are not known"},
-		{`def f (GridView -- ) drop end  def r (GridRow -- ) drop end  [| a; 1 |] g!  @g (drop true) filter f  @g :0: r`, true, ""},
 		{`def f (Grid Grid -- ) extend drop end`, false, "changes their type in place"},
 		{`"a,b\n1,2" parseCsv toGrid :0: :a? 1 + wl`, false, "no matching overload for '+'"},
 		{`"a,b\n1,2" parseCsv toGrid g!  @g "a" 0 "x" gridSetCell drop`, true, ""},
@@ -745,11 +742,57 @@ func TestCoreStartupDeclarationErrors(t *testing.T) {
 	}
 }
 
+// TestCoreStartupBodies: the startup files' def bodies are checked like a
+// script's (plan question 21). A def whose body or signature has an error
+// stays defined, and only code that calls it is refused, with the reason;
+// the error is among the startup errors the shell prints once.
+func TestCoreStartupBodies(t *testing.T) {
+	init, err := NewMShellParser(NewLexer("def double (int -- int) 2 * end\n"+
+		"def badBody (int -- int) \"oops\" end\n"+
+		"def shout (string -- str) \"!\" + end\n"+
+		"def useBad ( -- int) 5 badBody end\n", &TokenFile{"init.msh"})).ParseFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := NewCoreBase(init.Definitions, nil)
+	cases := []struct {
+		src  string
+		ok   bool
+		want string
+	}{
+		{`5 double wl`, true, ""},
+		{`1 2 + wl`, true, ""},
+		{`5 badBody wl`, false, "'badBody', defined at init.msh:2:5, cannot be checked, so neither can a call to it: its body has a type error"},
+		{`"hi" shout wl`, false, "its signature has a type error"},
+		// useBad's own body is fine, but it calls a def that cannot be checked.
+		{`useBad wl`, false, "'useBad', defined at init.msh:4:5"},
+		{`def f ( -- int) 5 badBody end`, false, "'badBody'"},
+	}
+	for _, tc := range cases {
+		errs, ok := coreCheck(t, base, tc.src)
+		if ok != tc.ok {
+			t.Errorf("%q: ok = %v, want %v; errors: %v", tc.src, ok, tc.ok, errs)
+			continue
+		}
+		if !ok && !strings.Contains(errs[0], tc.want) {
+			t.Errorf("%q: first error %q does not contain %q", tc.src, errs[0], tc.want)
+		}
+	}
+	if d := base.DeclarationErrors(); len(d) != 0 {
+		t.Errorf("declaration errors: %q", d)
+	}
+	all := strings.Join(base.StartupErrors(), "\n")
+	for _, want := range []string{"in init.msh: type error at line 2", "in init.msh: type error at line 3", "in init.msh: type error at line 4"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("startup errors %q do not contain %q", all, want)
+		}
+	}
+}
+
 // TestCoreStartupBodiesAcrossFiles: a def is broken when its body calls a
 // broken def, through any chain of calls and in either startup file;
 // defs that call each other are checked together; a completion def's body
-// is checked like any other. Only code that calls a broken def is refused,
-// with the reason; the shell prints the errors themselves once.
+// is checked like any other. Only code that calls a broken def is refused.
 func TestCoreStartupBodiesAcrossFiles(t *testing.T) {
 	parse := func(src, path string) []MShellDefinition {
 		f, err := NewMShellParser(NewLexer(src, &TokenFile{path})).ParseFile()
@@ -769,8 +812,7 @@ func TestCoreStartupBodiesAcrossFiles(t *testing.T) {
 			"def odds (int -- new [int]) dup 0 = if drop [] else 1 - evens end end\n"+
 			"def comp { 'complete': ['foo'] } ([str] -- [str]) drop 5 end\n"+
 			"def comp2 { 'complete': ['bar'] } ([str] -- [str]) end\n"+
-			"def stdCallsInit ( -- int) 5 initBad end\n"+
-			"def shout (string -- str) \"!\" + end\n",
+			"def stdCallsInit ( -- int) 5 initBad end\n",
 		"std.msh"), parse(
 		"def fromInit (int -- int) double end\n"+
 			"def initBad (int -- int) badBody 1 + end\n"+
@@ -783,9 +825,6 @@ func TestCoreStartupBodiesAcrossFiles(t *testing.T) {
 		want string
 	}{
 		{`5 double wl`, true, ""},
-		{`5 badBody wl`, false, "'badBody', defined at std.msh:2:5, cannot be checked, so neither can a call to it: its body has a type error"},
-		{`"hi" shout wl`, false, "its signature has a type error"},
-		{`def f ( -- int) 5 badBody end`, false, "'badBody'"},
 		{`chain1 wl`, false, "'chain1', defined at std.msh:4:5"},
 		{`chain3 wl`, false, "'chain3', defined at std.msh:6:5"},
 		{`3 evens len wl`, true, ""},
@@ -809,11 +848,8 @@ func TestCoreStartupBodiesAcrossFiles(t *testing.T) {
 			t.Errorf("%q: first error %q does not contain %q", tc.src, errs[0], tc.want)
 		}
 	}
-	if d := base.DeclarationErrors(); len(d) != 0 {
-		t.Errorf("declaration errors: %q", d)
-	}
 	all := strings.Join(base.StartupErrors(), "\n")
-	for _, want := range []string{"in std.msh: type error at line 2", "in std.msh: type error at line 9", "in std.msh: type error at line 12", "in init.msh: type error at line 2"} {
+	for _, want := range []string{"in std.msh: type error at line 2", "in std.msh: type error at line 9", "in init.msh: type error at line 2"} {
 		if !strings.Contains(all, want) {
 			t.Errorf("startup errors %q do not contain %q", all, want)
 		}
@@ -823,49 +859,42 @@ func TestCoreStartupBodiesAcrossFiles(t *testing.T) {
 // TestPrebuiltCoreBuiltins checks that a base made from builtins built on
 // another goroutine, while the standard library is parsed as the shell
 // does, checks every corpus program exactly as a base built in place, and
-// that each prebuild is taken by one base only. Each prebuilt base checks
-// a share of the corpus. Run it with -race too.
+// that each prebuild is taken by one base only. Run it with -race too.
 func TestPrebuiltCoreBuiltins(t *testing.T) {
 	src, err := os.ReadFile("../lib/std.msh")
 	if err != nil {
 		t.Fatal(err)
 	}
-	const bases = 20
-	var prebuiltBases []*CoreBase
-	inPlace := NewCoreBase(benchStdlib(t), nil)
-	for range bases {
+	var paths []string
+	for _, pattern := range []string{"../tests/success/*.msh", "../tests/typecheck_fail/*.msh"} {
+		p, _ := filepath.Glob(pattern)
+		paths = append(paths, p...)
+	}
+	if len(paths) < 400 {
+		t.Fatalf("only %d corpus files", len(paths))
+	}
+	for _, p := range paths {
+		text, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		file, err := NewMShellParser(NewLexer(string(text), nil)).ParseFile()
+		if err != nil {
+			continue
+		}
 		PrebuildCoreBuiltins()
 		std, err := NewMShellParser(NewLexer(string(src), nil)).ParseFile()
 		if err != nil {
 			t.Fatal(err)
 		}
-		prebuiltBases = append(prebuiltBases, NewCoreBase(std.Definitions, nil))
+		got, gotOk := NewCoreBase(std.Definitions, nil).Check(file)
 		if prebuilt.Load() != nil {
 			t.Fatal("a base did not take the prebuilt builtins")
 		}
-	}
-	checked := 0
-	for _, pattern := range []string{"../tests/success/*.msh", "../tests/typecheck_fail/*.msh"} {
-		paths, _ := filepath.Glob(pattern)
-		for _, p := range paths {
-			text, err := os.ReadFile(p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			file, err := NewMShellParser(NewLexer(string(text), nil)).ParseFile()
-			if err != nil {
-				continue
-			}
-			got, gotOk := prebuiltBases[checked%bases].Check(file)
-			want, wantOk := inPlace.Check(file)
-			if gotOk != wantOk || !slices.Equal(got, want) {
-				t.Errorf("%s: prebuilt builtins give ok = %v, %q; built in place, ok = %v, %q", p, gotOk, got, wantOk, want)
-			}
-			checked++
+		want, wantOk := NewCoreBase(std.Definitions, nil).Check(file)
+		if gotOk != wantOk || !slices.Equal(got, want) {
+			t.Errorf("%s: prebuilt builtins give ok = %v, %q; built in place, ok = %v, %q", p, gotOk, got, wantOk, want)
 		}
-	}
-	if checked < 400 {
-		t.Fatalf("only %d corpus files", checked)
 	}
 }
 

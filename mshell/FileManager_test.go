@@ -71,6 +71,39 @@ func BenchmarkClipboardAddSelection(b *testing.B) {
 	}
 }
 
+func TestHandleInputProcessesBufferedQuit(t *testing.T) {
+	fm := &FileManager{
+		entries: []os.DirEntry{
+			testDirEntry{name: "a"},
+			testDirEntry{name: "b"},
+			testDirEntry{name: "c"},
+		},
+	}
+
+	quit := feedInput(fm, "jq")
+
+	if !quit {
+		t.Fatal("expected buffered q to quit")
+	}
+	if fm.cursor != 1 {
+		t.Fatalf("cursor = %d, want 1", fm.cursor)
+	}
+}
+
+func TestComputePreviewReturnsContent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "note.txt")
+	if err := os.WriteFile(path, []byte("hello\nworld\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := computePreview(testDirEntry{name: "note.txt"}, path, 10, false)
+
+	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "hello" {
+		t.Fatalf("preview = %v, want first line 'hello'", lines)
+	}
+}
+
 func TestComputePreviewSkipsCloudOnlyFile(t *testing.T) {
 	// The path does not exist, so any attempt to read it would report an error
 	// instead of the cloud only placeholder.
@@ -109,21 +142,47 @@ func TestCloudFileStateFromAttributes(t *testing.T) {
 	}
 }
 
-func TestLeftPaneWidth(t *testing.T) {
+func TestCloudFileStateFromStorageProvider(t *testing.T) {
+	tests := map[uint32]cloudFileState{
+		0:  cloudFileNotManaged,
+		1:  cloudFileOnlineOnly,
+		2:  cloudFileLocal,
+		3:  cloudFilePinned,
+		4:  cloudFileSyncing,
+		5:  cloudFileSyncing,
+		6:  cloudFileSyncing,
+		7:  cloudFileError,
+		8:  cloudFileError,
+		9:  cloudFileNotManaged,
+		10: cloudFileSyncing,
+	}
+	for value, want := range tests {
+		if got := cloudFileStateFromStorageProvider(value); got != want {
+			t.Errorf("state %d: got %v, want %v", value, got, want)
+		}
+	}
+}
+
+func TestLeftPaneWidthIncludesCloudMarker(t *testing.T) {
+	fm := &FileManager{rows: 20, cols: 200, currentDir: t.TempDir()}
+	fm.entries = []os.DirEntry{testDirEntry{name: "1 Project", isDir: true}}
+	plain := fm.leftPaneWidth()
+	fm.inCloudSyncRoot = true
+	if got := fm.leftPaneWidth(); got != plain+cloudMarkerCols {
+		t.Fatalf("leftPaneWidth() = %d, want %d", got, plain+cloudMarkerCols)
+	}
+}
+
+func TestLeftPaneWidthIncludesSizeColumn(t *testing.T) {
 	fm := &FileManager{rows: 20, cols: 200, currentDir: t.TempDir()}
 	fm.entries = []os.DirEntry{testDirEntry{name: "notes.txt"}}
 	// 1 space before the name, the name, 1 padding, then the size column.
-	plain := 1 + len("notes.txt") + sizeCols
-	if got := fm.leftPaneWidth(); got != plain {
-		t.Errorf("%d, want %d", got, plain)
+	if got, want := fm.leftPaneWidth(), 1+len("notes.txt")+sizeCols; got != want {
+		t.Fatalf("leftPaneWidth() = %d, want %d", got, want)
 	}
-	fm.inCloudSyncRoot = true
-	if got, want := fm.leftPaneWidth(), plain+cloudMarkerCols; got != want {
-		t.Errorf("with cloud markers: %d, want %d", got, want)
-	}
-	fm.inCloudSyncRoot, fm.showingWindowsVolumes = false, true
+	fm.showingWindowsVolumes = true
 	if got, want := fm.leftPaneWidth(), 10; got != want {
-		t.Errorf("with volumes: %d, want %d", got, want)
+		t.Fatalf("leftPaneWidth() with volumes = %d, want %d", got, want)
 	}
 }
 
@@ -150,6 +209,17 @@ func TestFormatColumnSize(t *testing.T) {
 		if len(got) > sizeCols-1 {
 			t.Errorf("formatColumnSize(%d) = %q is wider than %d", c.size, got, sizeCols-1)
 		}
+	}
+}
+
+func TestSizeColorDiffersByUnit(t *testing.T) {
+	seen := map[string]string{}
+	for _, size := range []string{"556", "5.4K", "12M", "3.0G", "1.0T"} {
+		color := sizeColor(size)
+		if other, ok := seen[color]; ok {
+			t.Errorf("sizeColor(%q) = sizeColor(%q)", size, other)
+		}
+		seen[color] = size
 	}
 }
 
@@ -181,6 +251,26 @@ func TestRenderSelectedDirectoryKeepsHighlightColor(t *testing.T) {
 	}
 	if strings.Contains(row[start:end], "\033[39m") {
 		t.Fatalf("selected row resets the highlight color: %q", row[start:end])
+	}
+}
+
+func TestEntrySize(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), make([]byte, 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fm := &FileManager{rows: 20, cols: 200, currentDir: dir}
+	fm.loadDirectory()
+	got := map[string]string{}
+	for _, entry := range fm.entries {
+		got[entry.Name()] = fm.entrySize(entry)
+	}
+	want := map[string]string{"a.txt": "2.0K", "sub": ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entry sizes = %v, want %v", got, want)
 	}
 }
 
@@ -313,9 +403,7 @@ func TestDirectorySummary(t *testing.T) {
 		}
 	}
 	for _, entry := range fm.entries {
-		if size := fm.entrySize(entry); (size == "") != entry.IsDir() {
-			t.Errorf("size %q of %s", size, entry.Name())
-		}
+		fm.entrySize(entry)
 	}
 	if got, want := fm.directorySummary(), "1 directory, 2 files, 2.0 KiB"; got != want {
 		t.Fatalf("summary = %q, want %q", got, want)
@@ -325,6 +413,29 @@ func TestDirectorySummary(t *testing.T) {
 	fm.loadDirectory()
 	if got, want := fm.directorySummary(), "empty directory"; got != want {
 		t.Fatalf("empty summary = %q, want %q", got, want)
+	}
+}
+
+func TestRenderShowsDirectorySummary(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a file with a long name.txt"), make([]byte, 10), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.Create(filepath.Join(t.TempDir(), "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	fm := &FileManager{rows: 5, cols: 200, currentDir: dir, ttyOut: out}
+	fm.loadDirectory()
+	fm.render()
+	data, err := os.ReadFile(out.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The only file is drawn, so its size is known and the total is shown.
+	if !strings.Contains(string(data), "0 directories, 1 file, 10 B") {
+		t.Fatalf("summary not found in %q", data)
 	}
 }
 

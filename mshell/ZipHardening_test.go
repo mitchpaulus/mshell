@@ -23,17 +23,6 @@ func writeZipArchive(t *testing.T, path string, add func(zw *zip.Writer)) {
 	}
 }
 
-func addZipFile(t *testing.T, zw *zip.Writer, name, content string) {
-	t.Helper()
-	w, err := zw.Create(name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.Write([]byte(content)); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // TestZipExtractRejectsWriteThroughPreexistingSymlink verifies the shared
 // ensureRealParentWithinBase guard now protects the zip extractor too.
 func TestZipExtractRejectsWriteThroughPreexistingSymlink(t *testing.T) {
@@ -52,7 +41,13 @@ func TestZipExtractRejectsWriteThroughPreexistingSymlink(t *testing.T) {
 
 	archive := filepath.Join(dir, "wt.zip")
 	writeZipArchive(t, archive, func(zw *zip.Writer) {
-		addZipFile(t, zw, "link/pwned.txt", "pwned")
+		w, err := zw.Create("link/pwned.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("pwned")); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	opts := zipExtractOptions{zipWriteOptions: zipWriteOptions{overwrite: true, preservePermissions: true}}
@@ -83,7 +78,13 @@ func TestZipExtractOverwriteDoesNotFollowFinalSymlink(t *testing.T) {
 
 	archive := filepath.Join(dir, "v.zip")
 	writeZipArchive(t, archive, func(zw *zip.Writer) {
-		addZipFile(t, zw, "victim", "REPLACED")
+		w, err := zw.Create("victim")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("REPLACED")); err != nil {
+			t.Fatal(err)
+		}
 	})
 	opts := zipExtractOptions{zipWriteOptions: zipWriteOptions{overwrite: true, preservePermissions: true}}
 	if err := extractZipArchive(archive, dest, opts); err != nil {
@@ -98,7 +99,13 @@ func TestZipExtractMaxBytesCapsBomb(t *testing.T) {
 	dir := t.TempDir()
 	archive := filepath.Join(dir, "big.zip")
 	writeZipArchive(t, archive, func(zw *zip.Writer) {
-		addZipFile(t, zw, "big.bin", strings.Repeat("A", 5_000_000))
+		w, err := zw.Create("big.bin")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(strings.Repeat("A", 5_000_000))); err != nil {
+			t.Fatal(err)
+		}
 	})
 
 	opts := zipExtractOptions{zipWriteOptions: zipWriteOptions{overwrite: true, preservePermissions: true, maxBytes: 1_000_000}}
@@ -131,6 +138,17 @@ func TestSanitizeNameComponent(t *testing.T) {
 		if got := sanitizeNameComponent(in); got != want {
 			t.Errorf("sanitizeNameComponent(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func addZipFile(t *testing.T, zw *zip.Writer, name, content string) {
+	t.Helper()
+	w, err := zw.Create(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte(content)); err != nil {
+		t.Fatal(err)
 	}
 }
 

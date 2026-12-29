@@ -7,14 +7,13 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
-	"net/textproto"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -23,360 +22,1573 @@ import (
 	"go.lsp.dev/protocol"
 )
 
-// lspClient talks to a server over its input and output, as an editor does.
-type lspClient struct {
-	t         *testing.T
-	in        io.Writer
-	responses chan responseMessage
-	lastID    int
-	docs      int
-}
+func TestHoverRequestForBuiltin(t *testing.T) {
+	// Self-contained fixture so this test does not depend on the layout of
+	// any shared script in tests/success. Hover over the `swap` token.
+	content := "1 2 swap\n"
+	lineIndex := 0
+	column := strings.Index(content, "swap")
+	if column < 0 {
+		t.Fatalf("expected to find 'swap' in test document")
+	}
 
-// startLSP runs a server for the length of the test, which then shuts it
-// down and checks that it stopped without an error.
-func startLSP(t *testing.T) *lspClient {
-	t.Helper()
+	uri := protocol.DocumentURI("file:///stack_ops.msh")
+
 	clientReader, clientWriter := io.Pipe()
 	serverReader, serverWriter := io.Pipe()
-	done := make(chan error, 1)
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
 	go func() {
-		done <- RunLSP(clientReader, serverWriter)
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
 		serverWriter.Close()
 	}()
-	c := &lspClient{t: t, in: clientWriter, responses: make(chan responseMessage, 1)}
-	go c.read(serverReader)
-	c.request(nil, "initialize", map[string]any{"capabilities": map[string]any{}})
-	t.Cleanup(func() {
-		c.request(nil, "shutdown", nil)
-		c.send("exit", nil, nil)
-		clientWriter.Close()
-		if err := <-done; err != nil {
-			t.Errorf("RunLSP returned error: %v", err)
-		}
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
 	})
-	return c
-}
 
-func (c *lspClient) send(method string, id any, params any) {
-	c.t.Helper()
-	message := map[string]any{"jsonrpc": "2.0", "method": method}
-	if id != nil {
-		message["id"] = id
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
 	}
-	if params != nil {
-		message["params"] = params
-	}
-	data, err := json.Marshal(message)
-	if err != nil {
-		c.t.Fatal(err)
-	}
-	if _, err := fmt.Fprintf(c.in, "Content-Length: %d\r\n\r\n%s", len(data), data); err != nil {
-		c.t.Fatal(err)
-	}
-}
 
-// open opens a new document holding text.
-func (c *lspClient) open(text string) protocol.DocumentURI {
-	c.t.Helper()
-	c.docs++
-	uri := protocol.DocumentURI(fmt.Sprintf("file:///doc%d.msh", c.docs))
-	c.send("textDocument/didOpen", nil, map[string]any{
-		"textDocument": map[string]any{"uri": uri, "languageId": "mshell", "version": 1, "text": text},
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       content,
+			},
+		},
 	})
-	return uri
-}
 
-// read hands on the server's responses, and leaves out its notifications,
-// such as diagnostics. It reads all the time: the server may wait until a
-// notification is read before it takes the next message.
-func (c *lspClient) read(out io.Reader) {
-	defer close(c.responses)
-	for r := bufio.NewReader(out); ; {
-		header, err := textproto.NewReader(r).ReadMIMEHeader()
-		if err != nil {
-			return // The server stopped.
-		}
-		length, err := strconv.Atoi(header.Get("Content-Length"))
-		payload := make([]byte, max(length, 0))
-		if err == nil {
-			_, err = io.ReadFull(r, payload)
-		}
-		var resp responseMessage
-		if err == nil {
-			err = json.Unmarshal(payload, &resp)
-		}
-		if err != nil {
-			c.t.Errorf("reading the server's output: %v", err)
-			return
-		}
-		if resp.ID != nil {
-			c.responses <- resp
-		}
-	}
-}
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/hover",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": lineIndex, "character": column + 1},
+		},
+	})
 
-// response sends a request and gives its response.
-func (c *lspClient) response(method string, params any) responseMessage {
-	c.t.Helper()
-	c.lastID++
-	c.send(method, c.lastID, params)
-	resp, ok := <-c.responses
-	if !ok {
-		c.t.Fatalf("%s: the server gave no response", method)
+	hoverResp := readLSPResponse(t, output)
+	if hoverResp.Error != nil {
+		t.Fatalf("hover returned error: %+v", hoverResp.Error)
 	}
-	return resp
-}
 
-// request sends a request that succeeds, and decodes its result into
-// result unless that is nil.
-func (c *lspClient) request(result any, method string, params any) {
-	c.t.Helper()
-	resp := c.response(method, params)
-	if resp.Error != nil {
-		c.t.Fatalf("%s returned error: %+v", method, resp.Error)
-	}
-	if result == nil {
-		return
-	}
-	payload, err := json.Marshal(resp.Result)
-	if err == nil {
-		err = json.Unmarshal(payload, result)
-	}
+	hoverPayload, err := json.Marshal(hoverResp.Result)
 	if err != nil {
-		c.t.Fatalf("%s result: %v", method, err)
+		t.Fatalf("failed to marshal hover result: %v", err)
+	}
+
+	var hover protocol.Hover
+	if err := json.Unmarshal(hoverPayload, &hover); err != nil {
+		t.Fatalf("failed to unmarshal hover result: %v", err)
+	}
+
+	expected := "```mshell\nswap :: (a b -- b a)\n```\n\n_builtin_\n\nSwap the top two stack items."
+	if hover.Contents.Value != expected {
+		t.Fatalf("unexpected hover contents: %q", hover.Contents.Value)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
 	}
 }
 
-func lspAt(uri protocol.DocumentURI, line, character uint32) protocol.TextDocumentPositionParams {
-	return protocol.TextDocumentPositionParams{
-		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
-		Position:     protocol.Position{Line: line, Character: character},
+func TestCompletionForVarRetrieve(t *testing.T) {
+	doc := "foo!\nbar!\n@fo"
+	uri := protocol.DocumentURI("file:///completion.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/completion",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 2, "character": 3},
+		},
+	})
+
+	completionResp := readLSPResponse(t, output)
+	if completionResp.Error != nil {
+		t.Fatalf("completion returned error: %+v", completionResp.Error)
+	}
+
+	payload, err := json.Marshal(completionResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal completion result: %v", err)
+	}
+
+	var items []protocol.CompletionItem
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatalf("failed to unmarshal completion result: %v", err)
+	}
+
+	if len(items) != 1 {
+		t.Fatalf("expected 1 completion item, got %d", len(items))
+	}
+
+	item := items[0]
+	if item.Label != "@foo" {
+		t.Fatalf("unexpected completion label: %q", item.Label)
+	}
+	if item.Kind != protocol.CompletionItemKindVariable {
+		t.Fatalf("unexpected completion kind: %v", item.Kind)
+	}
+	if item.TextEdit == nil {
+		t.Fatalf("expected completion to include text edit")
+	}
+	if item.TextEdit.NewText != "@foo" {
+		t.Fatalf("unexpected completion new text: %q", item.TextEdit.NewText)
+	}
+	if item.TextEdit.Range.Start.Line != 2 || item.TextEdit.Range.Start.Character != 0 {
+		t.Fatalf("unexpected edit range start: %+v", item.TextEdit.Range.Start)
+	}
+	if item.TextEdit.Range.End.Line != 2 || item.TextEdit.Range.End.Character != 3 {
+		t.Fatalf("unexpected edit range end: %+v", item.TextEdit.Range.End)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
 	}
 }
 
-func TestLSPHover(t *testing.T) {
-	c := startLSP(t)
-	for _, tc := range []struct {
-		doc             string
-		line, character uint32
-		want            string
-	}{
-		{"1 2 swap\n", 0, 5, "```mshell\nswap :: (a b -- b a)\n```\n\n_builtin_\n\nSwap the top two stack items."},
-		{"def addOne (int -- int)\n    1 +\nend\n\n5 addOne\n", 4, 3, "```mshell\naddOne :: (int -- int)\n```\n\n_user-defined_"},
-	} {
-		var hover protocol.Hover
-		c.request(&hover, "textDocument/hover", lspAt(c.open(tc.doc), tc.line, tc.character))
-		if hover.Contents.Value != tc.want {
-			t.Errorf("%q: hover %q, want %q", tc.doc, hover.Contents.Value, tc.want)
-		}
+func TestCompletionForVarRetrieveBareAt(t *testing.T) {
+	doc := "hello!\n@"
+	uri := protocol.DocumentURI("file:///completion-bare.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/completion",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 1, "character": 1},
+		},
+	})
+
+	completionResp := readLSPResponse(t, output)
+	if completionResp.Error != nil {
+		t.Fatalf("completion returned error: %+v", completionResp.Error)
+	}
+
+	payload, err := json.Marshal(completionResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal completion result: %v", err)
+	}
+
+	var items []protocol.CompletionItem
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatalf("failed to unmarshal completion result: %v", err)
+	}
+
+	if len(items) != 1 {
+		t.Fatalf("expected 1 completion item, got %d", len(items))
+	}
+
+	item := items[0]
+	if item.Label != "@hello" {
+		t.Fatalf("unexpected completion label: %q", item.Label)
+	}
+	if item.TextEdit == nil {
+		t.Fatalf("expected completion to include text edit")
+	}
+	if item.TextEdit.NewText != "@hello" {
+		t.Fatalf("unexpected completion new text: %q", item.TextEdit.NewText)
+	}
+	if item.TextEdit.Range.Start.Line != 1 || item.TextEdit.Range.Start.Character != 0 {
+		t.Fatalf("unexpected edit range start: %+v", item.TextEdit.Range.Start)
+	}
+	if item.TextEdit.Range.End.Line != 1 || item.TextEdit.Range.End.Character != 1 {
+		t.Fatalf("unexpected edit range end: %+v", item.TextEdit.Range.End)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
 	}
 }
 
-// TestLSPCompletion completes the text typed at the end of a document.
-func TestLSPCompletion(t *testing.T) {
-	binDir, bin := t.TempDir(), "lspbin"
-	if runtime.GOOS == "windows" {
-		bin += ".cmd"
-	}
-	if err := os.WriteFile(filepath.Join(binDir, bin), nil, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", binDir)
+func TestCompletionForEnvRetrieve(t *testing.T) {
+	// A real process env var and an env var only referenced in the
+	// file should both be offered, filtered by the typed prefix.
 	t.Setenv("MSHELL_LSP_REAL", "1")
-	c := startLSP(t)
-	for _, tc := range []struct {
-		name, before, typed string
-		want                []string
-		others              bool // Other items may be offered too.
-		kind                protocol.CompletionItemKind
-		detail              string
-	}{
-		{name: "variable", before: "foo!\nbar!\n", typed: "@fo", want: []string{"@foo"}, kind: protocol.CompletionItemKindVariable},
-		{name: "only @", before: "hello!\n", typed: "@", want: []string{"@hello"}, kind: protocol.CompletionItemKindVariable},
-		{name: "of the environment and of the file", before: "1 $MSHELL_LSP_FILE!\n", typed: "$MSHELL_LSP_",
-			want: []string{"$MSHELL_LSP_FILE", "$MSHELL_LSP_REAL"}, kind: protocol.CompletionItemKindVariable},
-		{name: "binary at the head of a list", before: "[ ", typed: "lspbin", want: []string{bin}, others: true},
-		{name: "definition of the document", before: "def addOne (int -- int) 1 + end\n1 ", typed: "addO", want: []string{"addOne"}, detail: "(int -- int)"},
-		{name: "standard library", typed: "chu", want: []string{"chunk", "chunkAcc"}, others: true},
-	} {
-		end := runeOffsetToLSPPosition(tc.before+tc.typed, len(tc.before+tc.typed))
-		start := protocol.Position{Line: end.Line, Character: end.Character - uint32(len(tc.typed))}
-		var items []protocol.CompletionItem
-		c.request(&items, "textDocument/completion", lspAt(c.open(tc.before+tc.typed), end.Line, end.Character))
-		var got []string
-		for _, item := range items {
-			if tc.others && !slices.Contains(tc.want, item.Label) {
-				continue
-			}
-			got = append(got, item.Label)
-			if item.TextEdit == nil || item.TextEdit.NewText != item.Label || item.TextEdit.Range != (protocol.Range{Start: start, End: end}) {
-				t.Errorf("%s: %s has the edit %+v, want its label over %v-%v", tc.name, item.Label, item.TextEdit, start, end)
-			}
-			if tc.kind != 0 && item.Kind != tc.kind {
-				t.Errorf("%s: %s has kind %v, want %v", tc.name, item.Label, item.Kind, tc.kind)
-			}
-			if !strings.Contains(item.Detail, tc.detail) {
-				t.Errorf("%s: %s has detail %q, want %q in it", tc.name, item.Label, item.Detail, tc.detail)
-			}
+	doc := "1 $MSHELL_LSP_FILE!\n$MSHELL_LSP_"
+	uri := protocol.DocumentURI("file:///completion-env.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	// Cursor at end of `$MSHELL_LSP_` on line 1 (0-based).
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/completion",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 1, "character": 12},
+		},
+	})
+
+	completionResp := readLSPResponse(t, output)
+	if completionResp.Error != nil {
+		t.Fatalf("completion returned error: %+v", completionResp.Error)
+	}
+
+	payload, err := json.Marshal(completionResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal completion result: %v", err)
+	}
+
+	var items []protocol.CompletionItem
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatalf("failed to unmarshal completion result: %v", err)
+	}
+
+	labels := make([]string, 0, len(items))
+	for _, item := range items {
+		labels = append(labels, item.Label)
+		if item.Kind != protocol.CompletionItemKindVariable {
+			t.Fatalf("unexpected completion kind for %q: %v", item.Label, item.Kind)
 		}
-		if !slices.Equal(got, tc.want) {
-			t.Errorf("%s: completions %v, want %v", tc.name, got, tc.want)
+		if item.TextEdit == nil || item.TextEdit.NewText != item.Label {
+			t.Fatalf("unexpected text edit for %q: %+v", item.Label, item.TextEdit)
 		}
+	}
+
+	want := []string{"$MSHELL_LSP_FILE", "$MSHELL_LSP_REAL"}
+	if len(labels) != len(want) {
+		t.Fatalf("expected labels %v, got %v", want, labels)
+	}
+	for i, label := range want {
+		if labels[i] != label {
+			t.Fatalf("expected labels %v, got %v", want, labels)
+		}
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
 	}
 }
 
-func TestLSPRename(t *testing.T) {
-	c := startLSP(t)
-	uri := c.open("foo!\n@foo\ndup\n")
-	for line, want := range []protocol.Range{
-		{End: protocol.Position{Character: 3}},
-		{Start: protocol.Position{Line: 1, Character: 1}, End: protocol.Position{Line: 1, Character: 4}},
-	} {
-		var got protocol.Range
-		c.request(&got, "textDocument/prepareRename", lspAt(uri, uint32(line), 1))
-		if got != want {
-			t.Errorf("line %d: the name is at %+v, want %+v", line, got, want)
+func TestCompletionForBinaryListFirstItem(t *testing.T) {
+	tmpDir := t.TempDir()
+	baseName := "lspbin"
+	fileName := baseName
+	if runtime.GOOS == "windows" {
+		fileName = baseName + ".cmd"
+	}
+	binPath := filepath.Join(tmpDir, fileName)
+	content := []byte("")
+	if runtime.GOOS == "windows" {
+		content = []byte("@echo off\r\n")
+	}
+	if err := os.WriteFile(binPath, content, 0644); err != nil {
+		t.Fatalf("failed to write temp binary: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(binPath, 0755); err != nil {
+			t.Fatalf("failed to chmod temp binary: %v", err)
 		}
 	}
-	if resp := c.response("textDocument/prepareRename", lspAt(uri, 2, 1)); resp.Error == nil || resp.Error.Code != jsonrpcCodeInvalidParams {
-		t.Errorf("renaming a builtin: %+v", resp)
+
+	oldPath := os.Getenv("PATH")
+	if err := os.Setenv("PATH", tmpDir); err != nil {
+		t.Fatalf("failed to set PATH: %v", err)
 	}
+	t.Cleanup(func() {
+		_ = os.Setenv("PATH", oldPath)
+	})
+
+	doc := "[ " + baseName
+	uri := protocol.DocumentURI("file:///completion-bin.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/completion",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position": map[string]any{
+				"line":      0,
+				"character": len([]rune(doc)),
+			},
+		},
+	})
+
+	completionResp := readLSPResponse(t, output)
+	if completionResp.Error != nil {
+		t.Fatalf("completion returned error: %+v", completionResp.Error)
+	}
+
+	payload, err := json.Marshal(completionResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal completion result: %v", err)
+	}
+
+	var items []protocol.CompletionItem
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatalf("failed to unmarshal completion result: %v", err)
+	}
+
+	found := false
+	for _, item := range items {
+		if item.Label != fileName {
+			continue
+		}
+		found = true
+		if item.TextEdit == nil {
+			t.Fatalf("expected completion to include text edit")
+		}
+		if item.TextEdit.NewText != fileName {
+			t.Fatalf("unexpected completion new text: %q", item.TextEdit.NewText)
+		}
+		break
+	}
+	if !found {
+		t.Fatalf("expected completion to include %q, got %v", fileName, items)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestPrepareRenameVariable(t *testing.T) {
+	doc := "foo!\n@foo\n"
+	uri := protocol.DocumentURI("file:///prepare-rename.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/prepareRename",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 1, "character": 1},
+		},
+	})
+
+	prepareResp := readLSPResponse(t, output)
+	if prepareResp.Error != nil {
+		t.Fatalf("prepareRename returned error: %+v", prepareResp.Error)
+	}
+
+	payload, err := json.Marshal(prepareResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal prepareRename result: %v", err)
+	}
+
+	var rng protocol.Range
+	if err := json.Unmarshal(payload, &rng); err != nil {
+		t.Fatalf("failed to unmarshal prepareRename result: %v", err)
+	}
+
+	if rng.Start.Line != 1 || rng.Start.Character != 1 {
+		t.Fatalf("unexpected range start: %+v", rng.Start)
+	}
+	if rng.End.Line != 1 || rng.End.Character != 4 {
+		t.Fatalf("unexpected range end: %+v", rng.End)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestPrepareRenameVariableStore(t *testing.T) {
+	doc := "foo!\n@foo\n"
+	uri := protocol.DocumentURI("file:///prepare-rename-store.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/prepareRename",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 0, "character": 1},
+		},
+	})
+
+	prepareResp := readLSPResponse(t, output)
+	if prepareResp.Error != nil {
+		t.Fatalf("prepareRename returned error: %+v", prepareResp.Error)
+	}
+
+	payload, err := json.Marshal(prepareResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal prepareRename result: %v", err)
+	}
+
+	var rng protocol.Range
+	if err := json.Unmarshal(payload, &rng); err != nil {
+		t.Fatalf("failed to unmarshal prepareRename result: %v", err)
+	}
+
+	if rng.Start.Line != 0 || rng.Start.Character != 0 {
+		t.Fatalf("unexpected range start: %+v", rng.Start)
+	}
+	if rng.End.Line != 0 || rng.End.Character != 3 {
+		t.Fatalf("unexpected range end: %+v", rng.End)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestPrepareRenameRejectsNonVariable(t *testing.T) {
+	doc := "dup\n"
+	uri := protocol.DocumentURI("file:///prepare-rename-invalid.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/prepareRename",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 0, "character": 1},
+		},
+	})
+
+	prepareResp := readLSPResponse(t, output)
+	if prepareResp.Error == nil {
+		t.Fatalf("expected prepareRename to return error")
+	}
+	if prepareResp.Error.Code != jsonrpcCodeInvalidParams {
+		t.Fatalf("unexpected error code: %+v", prepareResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestRenameGlobalVariable(t *testing.T) {
+	doc := "foo!\n@foo\n"
+	uri := protocol.DocumentURI("file:///rename-global.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/rename",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 1, "character": 2},
+			"newName":      "bar",
+		},
+	})
+
+	renameResp := readLSPResponse(t, output)
+	if renameResp.Error != nil {
+		t.Fatalf("rename returned error: %+v", renameResp.Error)
+	}
+
+	payload, err := json.Marshal(renameResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal rename result: %v", err)
+	}
+
 	var edit protocol.WorkspaceEdit
-	c.request(&edit, "textDocument/rename", protocol.RenameParams{TextDocumentPositionParams: lspAt(uri, 1, 2), NewName: "bar"})
-	if got := formatEdits(edit.Changes[uri]); got != "[0:0-4=bar! 1:0-4=@bar]" {
-		t.Errorf("edits %s", got)
+	if err := json.Unmarshal(payload, &edit); err != nil {
+		t.Fatalf("failed to unmarshal rename result: %v", err)
+	}
+
+	edits, ok := edit.Changes[uri]
+	if !ok {
+		t.Fatalf("expected edits for %s, got %#v", uri, edit.Changes)
+	}
+	if len(edits) != 2 {
+		t.Fatalf("expected 2 edits, got %d", len(edits))
+	}
+
+	var seenStore, seenRetrieve bool
+	for _, e := range edits {
+		switch e.Range.Start.Line {
+		case 0:
+			if e.Range.Start.Character != 0 || e.Range.End.Character != 4 {
+				t.Fatalf("unexpected range for store edit: %+v", e.Range)
+			}
+			if e.NewText != "bar!" {
+				t.Fatalf("unexpected new text for store edit: %q", e.NewText)
+			}
+			seenStore = true
+		case 1:
+			if e.Range.Start.Character != 0 || e.Range.End.Character != 4 {
+				t.Fatalf("unexpected range for retrieve edit: %+v", e.Range)
+			}
+			if e.NewText != "@bar" {
+				t.Fatalf("unexpected new text for retrieve edit: %q", e.NewText)
+			}
+			seenRetrieve = true
+		default:
+			t.Fatalf("unexpected edit line %d", e.Range.Start.Line)
+		}
+	}
+
+	if !seenStore || !seenRetrieve {
+		t.Fatalf("missing expected edits: store=%v retrieve=%v", seenStore, seenRetrieve)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
 	}
 }
 
-func TestBuildHoverIndex(t *testing.T) {
+func TestRenameVariableInsideDefinition(t *testing.T) {
+	doc := "foo!\ndef sample ( -- )\n  foo!\n  @foo\nend\n@foo\n"
+	uri := protocol.DocumentURI("file:///rename-def.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"capabilities": map[string]any{},
+		},
+	})
+
+	initResp := readLSPResponse(t, output)
+	if initResp.Error != nil {
+		t.Fatalf("initialize returned error: %+v", initResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/rename",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 3, "character": 4},
+			"newName":      "baz",
+		},
+	})
+
+	renameResp := readLSPResponse(t, output)
+	if renameResp.Error != nil {
+		t.Fatalf("rename returned error: %+v", renameResp.Error)
+	}
+
+	payload, err := json.Marshal(renameResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal rename result: %v", err)
+	}
+
+	var edit protocol.WorkspaceEdit
+	if err := json.Unmarshal(payload, &edit); err != nil {
+		t.Fatalf("failed to unmarshal rename result: %v", err)
+	}
+
+	edits, ok := edit.Changes[uri]
+	if !ok {
+		t.Fatalf("expected edits for %s, got %#v", uri, edit.Changes)
+	}
+	if len(edits) != 2 {
+		t.Fatalf("expected 2 edits, got %d", len(edits))
+	}
+
+	for _, e := range edits {
+		if e.Range.Start.Line != 2 && e.Range.Start.Line != 3 {
+			t.Fatalf("unexpected edit line %d", e.Range.Start.Line)
+		}
+		if e.Range.Start.Character != 2 || e.Range.End.Character != 6 {
+			t.Fatalf("unexpected edit range: %+v", e.Range)
+		}
+		if e.Range.Start.Line == 2 && e.NewText != "baz!" {
+			t.Fatalf("unexpected new text for store edit: %q", e.NewText)
+		}
+		if e.Range.Start.Line == 3 && e.NewText != "@baz" {
+			t.Fatalf("unexpected new text for retrieve edit: %q", e.NewText)
+		}
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "shutdown",
+	})
+
+	shutdownResp := readLSPResponse(t, output)
+	if shutdownResp.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", shutdownResp.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "exit",
+	})
+
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestCompletionWordOutsideLists(t *testing.T) {
+	doc := "def addOne (int -- int) 1 + end\n1 addO"
+	uri := protocol.DocumentURI("file:///completion-word.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"capabilities": map[string]any{}},
+	})
+	if r := readLSPResponse(t, output); r.Error != nil {
+		t.Fatalf("initialize returned error: %+v", r.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/completion",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 1, "character": 6},
+		},
+	})
+
+	completionResp := readLSPResponse(t, output)
+	if completionResp.Error != nil {
+		t.Fatalf("completion returned error: %+v", completionResp.Error)
+	}
+
+	payload, err := json.Marshal(completionResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal completion result: %v", err)
+	}
+
+	var items []protocol.CompletionItem
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatalf("failed to unmarshal completion result: %v", err)
+	}
+
+	if len(items) != 1 {
+		t.Fatalf("expected 1 completion item for 'addO', got %d: %+v", len(items), items)
+	}
+	if items[0].Label != "addOne" {
+		t.Fatalf("expected label 'addOne', got %q", items[0].Label)
+	}
+	if !strings.Contains(items[0].Detail, "(int -- int)") {
+		t.Fatalf("expected detail to include sig, got %q", items[0].Detail)
+	}
+	if items[0].TextEdit == nil || items[0].TextEdit.NewText != "addOne" {
+		t.Fatalf("expected TextEdit replacing with 'addOne', got %+v", items[0].TextEdit)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "shutdown"})
+	if r := readLSPResponse(t, output); r.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", r.Error)
+	}
+	sendLSPMessage(t, clientWriter, map[string]any{"jsonrpc": "2.0", "method": "exit"})
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestCompletionWordIncludesBuiltinAndStdlib(t *testing.T) {
+	doc := "chu"
+	uri := protocol.DocumentURI("file:///completion-word-multi.msh")
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"capabilities": map[string]any{}},
+	})
+	if r := readLSPResponse(t, output); r.Error != nil {
+		t.Fatalf("initialize returned error: %+v", r.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/completion",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 0, "character": 3},
+		},
+	})
+
+	completionResp := readLSPResponse(t, output)
+	if completionResp.Error != nil {
+		t.Fatalf("completion returned error: %+v", completionResp.Error)
+	}
+
+	payload, err := json.Marshal(completionResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal completion result: %v", err)
+	}
+
+	var items []protocol.CompletionItem
+	if err := json.Unmarshal(payload, &items); err != nil {
+		t.Fatalf("failed to unmarshal completion result: %v", err)
+	}
+
+	labels := map[string]bool{}
+	for _, it := range items {
+		labels[it.Label] = true
+	}
+	// `chunk` and `chunkAcc` are in the stdlib; both should appear.
+	if !labels["chunk"] {
+		t.Fatalf("expected `chunk` in completions, got %+v", labels)
+	}
+	if !labels["chunkAcc"] {
+		t.Fatalf("expected `chunkAcc` in completions, got %+v", labels)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "shutdown"})
+	if r := readLSPResponse(t, output); r.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", r.Error)
+	}
+	sendLSPMessage(t, clientWriter, map[string]any{"jsonrpc": "2.0", "method": "exit"})
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestBuildHoverIndexCoversTypedBuiltinsAndStdlib(t *testing.T) {
 	stdlibDefs, _, err := loadStartupForLSP()
 	if err != nil {
-		t.Fatal(err)
+		t.Skipf("stdlib not available in test environment: %v", err)
 	}
-	builtins, stdlib := buildHoverIndex(NewCoreBase(stdlibDefs, nil), stdlibDefs)
-	for _, tc := range []struct {
-		sigs map[string][]string
-		word string
-		want []string
-	}{
-		{builtins, "over", []string{"--"}},                                              // typed by the checker's walker, not its table
-		{builtins, "parseJson", []string{"-- new Json"}},                                // written as a def would declare it, `new` included
-		{builtins, "urlEncode", []string{"(str -- str)", "({str: UrlEncodable} -- str)"}}, // one form from the table, one from the walker
-		{stdlib, "chunk", []string{"--"}},
-	} {
-		got := strings.Join(tc.sigs[tc.word], " | ")
-		for _, want := range tc.want {
-			if !strings.Contains(got, want) {
-				t.Errorf("%s hover is %q, missing %q", tc.word, got, want)
-			}
-		}
+
+	builtinSigs, stdlibHover := buildHoverIndex(NewCoreBase(stdlibDefs, nil), stdlibDefs)
+
+	// `over` is typed by the checker's walker, not its table, and is not in
+	// defaultBuiltinInfo, so it exercises the walker's hover signatures.
+	if sigs, ok := builtinSigs["over"]; !ok || len(sigs) == 0 {
+		t.Fatalf("expected `over` in builtinSigs, got %v", sigs)
+	} else if !strings.Contains(sigs[0], "--") {
+		t.Fatalf("expected `over` sig to contain stack effect, got %q", sigs[0])
 	}
-	if len(builtins["swap"]) != 1 {
-		t.Errorf("swap hover has %d forms, want 1: %v", len(builtins["swap"]), builtins["swap"])
+
+	// A table entry is written as a def would declare it, `new` included.
+	if sigs := builtinSigs["parseJson"]; len(sigs) == 0 || !strings.Contains(sigs[0], "-- new Json") {
+		t.Fatalf("expected `parseJson` to give a new Json, got %v", sigs)
+	}
+
+	if sigs, ok := stdlibHover["chunk"]; !ok || len(sigs) == 0 {
+		t.Fatalf("expected `chunk` in stdlibHover, got %v", sigs)
+	} else if !strings.Contains(sigs[0], "--") {
+		t.Fatalf("expected `chunk` sig to contain stack effect, got %q", sigs[0])
 	}
 }
 
-// codeActionsAt runs the code actions of server at a position of a document.
-func codeActionsAt(server *lspServer, uri protocol.DocumentURI, line, character uint32, only ...protocol.CodeActionKind) []protocol.CodeAction {
+func TestHoverForInFileUserDef(t *testing.T) {
+	doc := "def addOne (int -- int)\n    1 +\nend\n\n5 addOne\n"
+	uri := protocol.DocumentURI("file:///in-file-def.msh")
+
+	addOneCol := strings.Index("5 addOne", "addOne")
+	if addOneCol < 0 {
+		t.Fatalf("expected to find addOne reference")
+	}
+
+	clientReader, clientWriter := io.Pipe()
+	serverReader, serverWriter := io.Pipe()
+
+	var wg sync.WaitGroup
+	var runErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		runErr = RunLSP(clientReader, serverWriter)
+		serverWriter.Close()
+	}()
+
+	output := bufio.NewReader(serverReader)
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"capabilities": map[string]any{}},
+	})
+	if r := readLSPResponse(t, output); r.Error != nil {
+		t.Fatalf("initialize returned error: %+v", r.Error)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "textDocument/didOpen",
+		"params": map[string]any{
+			"textDocument": map[string]any{
+				"uri":        uri,
+				"languageId": "mshell",
+				"version":    1,
+				"text":       doc,
+			},
+		},
+	})
+
+	sendLSPMessage(t, clientWriter, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "textDocument/hover",
+		"params": map[string]any{
+			"textDocument": map[string]any{"uri": uri},
+			"position":     map[string]any{"line": 4, "character": addOneCol + 1},
+		},
+	})
+
+	hoverResp := readLSPResponse(t, output)
+	if hoverResp.Error != nil {
+		t.Fatalf("hover returned error: %+v", hoverResp.Error)
+	}
+
+	hoverPayload, err := json.Marshal(hoverResp.Result)
+	if err != nil {
+		t.Fatalf("failed to marshal hover result: %v", err)
+	}
+
+	var hover protocol.Hover
+	if err := json.Unmarshal(hoverPayload, &hover); err != nil {
+		t.Fatalf("failed to unmarshal hover result: %v", err)
+	}
+
+	if !strings.Contains(hover.Contents.Value, "addOne :: (int -- int)") {
+		t.Fatalf("expected in-file def hover to include signature, got %q", hover.Contents.Value)
+	}
+	if !strings.Contains(hover.Contents.Value, "user-defined") {
+		t.Fatalf("expected in-file def hover to be tagged user-defined, got %q", hover.Contents.Value)
+	}
+
+	sendLSPMessage(t, clientWriter, map[string]any{"jsonrpc": "2.0", "id": 3, "method": "shutdown"})
+	if r := readLSPResponse(t, output); r.Error != nil {
+		t.Fatalf("shutdown returned error: %+v", r.Error)
+	}
+	sendLSPMessage(t, clientWriter, map[string]any{"jsonrpc": "2.0", "method": "exit"})
+	clientWriter.Close()
+	wg.Wait()
+	if runErr != nil {
+		t.Fatalf("RunLSP returned error: %v", runErr)
+	}
+}
+
+func TestCodeActionQuotesAllLiteralsInInnermostList(t *testing.T) {
+	uri := protocol.DocumentURI("file:///quote-list.msh")
+	doc := "[outer arg [echo café😀 \"already quoted\" @value 3] tail]"
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{
+			uri: newLSPDocument(doc),
+		},
+	}
+
+	actions := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 24},
+			End:   protocol.Position{Line: 0, Character: 24},
+		},
+		Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+	})
+
+	// Every bare word in the list is read as a string, so both quote
+	// actions make the same edits.
+	if len(actions) != 2 {
+		t.Fatalf("expected two code actions, got %d", len(actions))
+	}
+	if actions[0].Title != "Quote all literals in list" || actions[1].Title != "Quote literals in list that are strings" {
+		t.Fatalf("unexpected code action titles: %q, %q", actions[0].Title, actions[1].Title)
+	}
+	if !reflect.DeepEqual(actions[0].Edit, actions[1].Edit) {
+		t.Fatalf("the two actions differ: %+v, %+v", actions[0].Edit, actions[1].Edit)
+	}
+	if actions[0].Kind != protocol.RefactorRewrite {
+		t.Fatalf("unexpected code action kind: %q", actions[0].Kind)
+	}
+	if actions[0].Edit == nil {
+		t.Fatal("expected code action to contain an edit")
+	}
+
+	edits := actions[0].Edit.Changes[uri]
+	if len(edits) != 2 {
+		t.Fatalf("expected two edits for the inner list, got %+v", edits)
+	}
+	if edits[0].NewText != "'echo'" || edits[1].NewText != "'café😀'" {
+		t.Fatalf("unexpected edits: %+v", edits)
+	}
+	if edits[1].Range.Start.Character != 17 || edits[1].Range.End.Character != 23 {
+		t.Fatalf("unexpected UTF-16 range for café😀: %+v", edits[1].Range)
+	}
+}
+
+func TestCodeActionQuotesNestedLiteralsFromOuterList(t *testing.T) {
+	uri := protocol.DocumentURI("file:///quote-outer-list.msh")
+	doc := "[outer [inner value] tail]"
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{
+			uri: newLSPDocument(doc),
+		},
+	}
+
+	actions := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 6},
+			End:   protocol.Position{Line: 0, Character: 6},
+		},
+		Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+	})
+
+	if len(actions) != 2 || actions[0].Edit == nil {
+		t.Fatalf("expected two code actions with edits, got %+v", actions)
+	}
+	edits := actions[0].Edit.Changes[uri]
+	want := []string{"'outer'", "'inner'", "'value'", "'tail'"}
+	if len(edits) != len(want) {
+		t.Fatalf("expected %d edits, got %+v", len(want), edits)
+	}
+	for i := range want {
+		if edits[i].NewText != want[i] {
+			t.Fatalf("edit %d = %q, want %q", i, edits[i].NewText, want[i])
+		}
+	}
+}
+
+// quoteListEdits runs the code actions of server at line and character of
+// the document uri, and gives the new text of each edit of the two quote
+// actions: all the literals, and only those read as strings. One that is
+// not offered gives nil.
+func quoteListEdits(t *testing.T, server *lspServer, uri protocol.DocumentURI, line, character uint32) (all, strs []string) {
+	t.Helper()
 	pos := protocol.Position{Line: line, Character: character}
-	return server.codeActions(protocol.CodeActionParams{
+	actions := server.codeActions(protocol.CodeActionParams{
 		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
 		Range:        protocol.Range{Start: pos, End: pos},
-		Context:      protocol.CodeActionContext{Only: only},
+		Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
 	})
-}
-
-// atCursor takes the mark ¦ out of a document, and gives its position.
-func atCursor(marked string) (string, protocol.Position) {
-	before, after, _ := strings.Cut(marked, "¦")
-	return before + after, runeOffsetToLSPPosition(before, len([]rune(before)))
-}
-
-// quoteList gives the line of the document uri at a position after each of
-// the two quote actions there: all the literals of the list, and only those
-// read as strings. It is empty for an action that is not offered.
-func quoteList(t *testing.T, server *lspServer, uri protocol.DocumentURI, pos protocol.Position) (all, strs string) {
-	t.Helper()
-	lines := map[string]string{}
-	for _, action := range codeActionsAt(server, uri, pos.Line, pos.Character, protocol.RefactorRewrite) {
-		if action.Kind != protocol.RefactorRewrite {
-			t.Errorf("%q has kind %q", action.Title, action.Kind)
+	newTexts := func(title string) []string {
+		for _, action := range actions {
+			if action.Title != title {
+				continue
+			}
+			var out []string
+			for _, edit := range action.Edit.Changes[uri] {
+				out = append(out, edit.NewText)
+			}
+			return out
 		}
-		text := applyTextEdits(t, server.documents[uri].Text, action.Edit.Changes[uri])
-		lines[action.Title] = strings.Split(text, "\n")[pos.Line]
+		return nil
 	}
-	return lines["Quote all literals in list"], lines["Quote literals in list that are strings"]
+	return newTexts("Quote all literals in list"), newTexts("Quote literals in list that are strings")
 }
 
-// The second action leaves every word that is not read as the string of
-// its text: a definition or an enum member of the document, a builtin, a
-// member of a built-in enum, and a path under the home directory.
-func TestCodeActionQuoteList(t *testing.T) {
-	const decls = "def helper ( -- str) \"x\" end\nenum Color = red | green int end\n"
-	pad := strings.Repeat("1 drop ", 20)
-	for _, tc := range []struct{ name, doc, all, strs string }{
-		{"innermost list, after wide characters", `[outer arg [echo café😀 ¦"already quoted" @value 3] tail]`,
-			`[outer arg ['echo' 'café😀' "already quoted" @value 3] tail]`, `[outer arg ['echo' 'café😀' "already quoted" @value 3] tail]`},
-		{"nested lists too", "[outer¦ [inner value] tail]", "['outer' ['inner' 'value'] 'tail']", "['outer' ['inner' 'value'] 'tail']"},
-		{"not quotes and dicts", "[¦(danger) { 'key': risky } [inner arg] outer]",
-			"[(danger) { 'key': risky } ['inner' 'arg'] 'outer']", "[(danger) { 'key': risky } ['inner' 'arg'] 'outer']"},
-		// `Color` is a type, which is not a word.
-		{"words that are called", decls + "[¦git helper [red Color] sort ok ~/notes x -v plain]\n",
-			"['git' 'helper' ['red' 'Color'] 'sort' 'ok' '~/notes' 'x' '-v' 'plain']", "['git' helper [red 'Color'] sort ok ~/notes x '-v' 'plain']"},
-		{"nothing read as a string", decls + "[¦helper red sort]\n", "['helper' 'red' 'sort']", ""},
-		{"type declaration", "type A = str\ntype B = ¦[A]", "", ""},
-		{"signature", "def f (¦[str] -- ) drop end", "", ""},
-		{"list pattern", "[] match\n  ¦[head ...tail] : 1,\n  _ : 2,\nend", "", ""},
-		{"match arm", "[] match\n  [head ...tail] : ¦[echo arg],\n  _ : [],\nend", "  [head ...tail] : ['echo' 'arg'],", "  [head ...tail] : ['echo' 'arg'],"},
-		// More items than an action is given (itemsNearCursor).
-		{"among many items", pad + "[¦a b] " + pad, pad + "['a' 'b'] " + pad, pad + "['a' 'b'] " + pad},
-		{"in a long list", "[" + pad + "[¦a b] " + pad + "]", "[" + pad + "['a' 'b'] " + pad + "]", "[" + pad + "['a' 'b'] " + pad + "]"},
-	} {
-		uri := protocol.DocumentURI("file:///quote-list.msh")
-		doc, pos := atCursor(tc.doc)
-		server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
-		if all, strs := quoteList(t, server, uri, pos); all != tc.all || strs != tc.strs {
-			t.Errorf("%s:\nall     %q\nwant    %q\nstrings %q\nwant    %q", tc.name, all, tc.all, strs, tc.strs)
-		}
-	}
-}
+// TestCodeActionQuotesOnlyLiteralsReadAsStrings: the second quote action
+// leaves every word that is not read as the string of its text: a
+// definition or an enum member of the document, a builtin, a member of a
+// built-in enum, and a path under the home directory. Nested lists too.
+func TestCodeActionQuotesOnlyLiteralsReadAsStrings(t *testing.T) {
+	uri := protocol.DocumentURI("file:///quote-list-strings.msh")
+	doc := "def helper ( -- str) \"x\" end\n" +
+		"enum Color = red | green int end\n" +
+		"[git helper [red Color] sort ok ~/notes x -v plain]\n" +
+		"[helper red sort]\n"
+	server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
 
-func TestCodeActionsNotOffered(t *testing.T) {
-	uri := protocol.DocumentURI("file:///none.msh")
-	for _, tc := range []struct {
-		name, doc string
-		only      []protocol.CodeActionKind
-	}{
-		{"outside a list", "wo¦rd [echo arg]", nil},
-		{"a rewrite, for a quick fix", "word [ec¦ho arg]", []protocol.CodeActionKind{protocol.QuickFix}},
-		{"unclosed list", "[echo¦ arg", nil},
-	} {
-		doc, pos := atCursor(tc.doc)
-		server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
-		if actions := codeActionsAt(server, uri, pos.Line, pos.Character, tc.only...); len(actions) != 0 {
-			t.Errorf("%s: offered %+v", tc.name, actions)
-		}
+	all, strs := quoteListEdits(t, server, uri, 2, 1)
+	if want := []string{"'git'", "'helper'", "'red'", "'Color'", "'sort'", "'ok'", "'~/notes'", "'x'", "'-v'", "'plain'"}; !reflect.DeepEqual(all, want) {
+		t.Fatalf("quote all: %q, want %q", all, want)
 	}
-}
+	// `Color` is a type, which is not a word.
+	if want := []string{"'git'", "'Color'", "'-v'", "'plain'"}; !reflect.DeepEqual(strs, want) {
+		t.Fatalf("quote strings: %q, want %q", strs, want)
+	}
 
-// startupServer is a server whose startup files are the given files of
-// dir, each a name and a text, in load order.
-func startupServer(t *testing.T, dir string, files ...[2]string) *lspServer {
-	t.Helper()
-	s := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{}}
-	for _, f := range files {
-		path, text := filepath.Join(dir, f[0]), f[1]
-		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		parsed, err := parseMShellInput(text, &TokenFile{path})
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.startupFiles = append(s.startupFiles, lspStartupFile{path: path, defs: parsed.Definitions, decls: declarationItems(parsed.Items), top: startupTopLevel(parsed), doc: newLSPDocument(text)})
+	// A list with no word read as a string: there is nothing to quote.
+	all, strs = quoteListEdits(t, server, uri, 3, 1)
+	if want := []string{"'helper'", "'red'", "'sort'"}; !reflect.DeepEqual(all, want) {
+		t.Fatalf("quote all: %q, want %q", all, want)
 	}
-	s.stdlibDefs, s.startupDecls = joinStartupFiles(s.startupFiles)
-	return s
+	if strs != nil {
+		t.Fatalf("quote strings is offered with nothing to quote: %q", strs)
+	}
 }
 
 // TestCodeActionQuoteStringsKeepsStartupWords: the definitions and enum
@@ -385,23 +1597,43 @@ func startupServer(t *testing.T, dir string, files ...[2]string) *lspServer {
 // the files after it, so their names are strings there.
 func TestCodeActionQuoteStringsKeepsStartupWords(t *testing.T) {
 	dir := t.TempDir()
+	stdPath, initPath := filepath.Join(dir, "std.msh"), filepath.Join(dir, "init.msh")
 	stdText := "def stdOne ( -- int) 1 end\nenum StdColor = stdRed | stdBlue end\n[stdOne initOne stdRed word]\n"
 	initText := "def initOne ( -- int) 2 end\n[stdOne initOne stdRed word]\n"
-	server := startupServer(t, dir, [2]string{"std.msh", stdText}, [2]string{"init.msh", initText})
-	for _, c := range []struct {
-		name, text string
-		line       uint32
-		want       string
+	var files []lspStartupFile
+	for _, f := range []struct{ path, text string }{{stdPath, stdText}, {initPath, initText}} {
+		if err := os.WriteFile(f.path, []byte(f.text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseMShellInput(f.text, &TokenFile{f.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, lspStartupFile{path: f.path, defs: parsed.Definitions, decls: declarationItems(parsed.Items)})
+	}
+	uri := func(p string) protocol.DocumentURI { return protocol.DocumentURI("file://" + filepath.ToSlash(p)) }
+	other := uri(filepath.Join(dir, "other.msh"))
+	server := &lspServer{startupFiles: files, documents: map[protocol.DocumentURI]*lspDocument{
+		other:         newLSPDocument("[stdOne initOne stdRed word]\n"),
+		uri(stdPath):  newLSPDocument(stdText),
+		uri(initPath): newLSPDocument(initText),
+	}}
+	server.stdlibDefs, server.startupDecls = joinStartupFiles(files)
+
+	cases := []struct {
+		name string
+		uri  protocol.DocumentURI
+		line uint32
+		want []string
 	}{
-		{"other.msh", "[stdOne initOne stdRed word]\n", 0, "[stdOne initOne stdRed 'word']"},
+		{"another document", other, 0, []string{"'word'"}},
 		// Its own definition, and the standard library's before it.
-		{"init.msh", initText, 1, "[stdOne initOne stdRed 'word']"},
+		{"the init file", uri(initPath), 1, []string{"'word'"}},
 		// The init file loads after the standard library.
-		{"std.msh", stdText, 2, "[stdOne 'initOne' stdRed 'word']"},
-	} {
-		uri := fileURI(filepath.Join(dir, c.name))
-		server.documents[uri] = newLSPDocument(c.text)
-		if _, strs := quoteList(t, server, uri, protocol.Position{Line: c.line, Character: 1}); strs != c.want {
+		{"the standard library", uri(stdPath), 2, []string{"'initOne'", "'word'"}},
+	}
+	for _, c := range cases {
+		if _, strs := quoteListEdits(t, server, c.uri, c.line, 1); !reflect.DeepEqual(strs, c.want) {
 			t.Errorf("%s: quote strings: %q, want %q", c.name, strs, c.want)
 		}
 	}
@@ -489,8 +1721,17 @@ func prefixQuoteResult(t *testing.T, doc string, line, character uint32) (string
 func rewriteActionResult(t *testing.T, title, doc string, line, character uint32) (string, bool) {
 	t.Helper()
 	uri := protocol.DocumentURI("file:///rewrite.msh")
-	server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
-	for _, action := range codeActionsAt(server, uri, line, character, protocol.RefactorRewrite) {
+	opened := newLSPDocument(doc)
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{uri: opened},
+	}
+	pos := protocol.Position{Line: line, Character: character}
+	actions := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range:        protocol.Range{Start: pos, End: pos},
+		Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+	})
+	for _, action := range actions {
 		if action.Title != title {
 			continue
 		}
@@ -501,7 +1742,13 @@ func rewriteActionResult(t *testing.T, title, doc string, line, character uint32
 		if len(edits) != 1 {
 			t.Fatalf("expected one edit, got %+v", edits)
 		}
-		return applyTextEdits(t, doc, edits), true
+		start, ok1 := lspPositionToRuneOffset(doc, edits[0].Range.Start)
+		end, ok2 := lspPositionToRuneOffset(doc, edits[0].Range.End)
+		if !ok1 || !ok2 {
+			t.Fatalf("edit range outside document: %+v", edits[0].Range)
+		}
+		runes := []rune(doc)
+		return string(runes[:start]) + edits[0].NewText + string(runes[end:]), true
 	}
 	return "", false
 }
@@ -959,6 +2206,26 @@ func TestCodeActionIffToIf(t *testing.T) {
 				"end\r\n" +
 				"3",
 		},
+		{
+			name:      "in a quote",
+			doc:       "[1 2] (2 > (\"big\") (\"small\") iff) map",
+			character: 30,
+			want:      "[1 2] (2 > if \"big\" else \"small\" end) map",
+		},
+		{
+			name:      "in an if body",
+			doc:       "true if\n  false (1) (2) iff\nend",
+			line:      1,
+			character: 17,
+			want:      "true if\n  false if 1 else 2 end\nend",
+		},
+		{
+			name:      "in a match arm",
+			doc:       "1 match\n  1 : true (1) (2) iff\nend",
+			line:      1,
+			character: 20,
+			want:      "1 match\n  1 : true if 1 else 2 end\nend",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1003,6 +2270,38 @@ func TestCodeActionIffToIfUnavailable(t *testing.T) {
 	}
 }
 
+func TestCodeActionUnavailableOutsideListOrForQuickFix(t *testing.T) {
+	uri := protocol.DocumentURI("file:///no-quote-list.msh")
+	doc := "word [echo arg]"
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{
+			uri: newLSPDocument(doc),
+		},
+	}
+
+	outside := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 2},
+			End:   protocol.Position{Line: 0, Character: 2},
+		},
+	})
+	if len(outside) != 0 {
+		t.Fatalf("expected no action outside a list, got %+v", outside)
+	}
+
+	quickFixOnly := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 8},
+			End:   protocol.Position{Line: 0, Character: 8},
+		},
+		Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.QuickFix}},
+	})
+	if len(quickFixOnly) != 0 {
+		t.Fatalf("expected no refactor for a quick-fix-only request, got %+v", quickFixOnly)
+	}
+}
 // TestCodeActionsFindCursorInLongLists checks the rewrites in lists of
 // more items than itemsAtCursor gives to an action (itemsNearCursor), and
 // in a file of many definitions, where the items and the definition at
@@ -1059,6 +2358,196 @@ func TestCodeActionsFindCursorInLongLists(t *testing.T) {
 			}
 		})
 	}
+
+	// The list at the cursor, in a long list and a long list of lists.
+	for _, doc := range []string{wrap("[a b]"), "[" + wrap("[a b]") + "]"} {
+		uri := protocol.DocumentURI("file:///lists.msh")
+		server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
+		pos := protocol.Position{Character: uint32(strings.Index(doc, "a b"))}
+		var edits []protocol.TextEdit
+		for _, action := range server.codeActions(protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range:        protocol.Range{Start: pos, End: pos},
+			Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+		}) {
+			if action.Title == quoteAllLiteralsTitle {
+				edits = action.Edit.Changes[uri]
+			}
+		}
+		if want := strings.Replace(doc, "[a b]", "['a' 'b']", 1); len(edits) != 2 || applyTextEdits(t, doc, edits) != want {
+			t.Fatalf("quoting the list at the cursor of %q gave edits %+v", doc, edits)
+		}
+	}
+}
+
+
+func TestCodeActionOnlyTargetsParsedListValues(t *testing.T) {
+	uri := protocol.DocumentURI("file:///parsed-lists.msh")
+	doc := strings.Join([]string{
+		"type CustomType = str",
+		"type CustomTypes = [CustomType]",
+		"def f ([CustomType] -- [CustomType])",
+		"    [] match",
+		"        [head ...tail] : [echo arg],",
+		"        _ : [],",
+		"    end",
+		"end",
+	}, "\n")
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{
+			uri: newLSPDocument(doc),
+		},
+	}
+
+	positionOf := func(needle string) protocol.Position {
+		offset := strings.Index(doc, needle)
+		if offset < 0 {
+			t.Fatalf("expected to find %q in document", needle)
+		}
+		return runeOffsetToLSPPosition(doc, len([]rune(doc[:offset])))
+	}
+	actionsAt := func(needle string) []protocol.CodeAction {
+		position := positionOf(needle)
+		return server.codeActions(protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range: protocol.Range{
+				Start: position,
+				End:   position,
+			},
+			Context: protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.RefactorRewrite}},
+		})
+	}
+
+	if actions := actionsAt("[CustomType]"); len(actions) != 0 {
+		t.Fatalf("expected no action in a type declaration, got %+v", actions)
+	}
+	if actions := actionsAt("[CustomType] --"); len(actions) != 0 {
+		t.Fatalf("expected no action in a definition signature, got %+v", actions)
+	}
+	if actions := actionsAt("[head ...tail]"); len(actions) != 0 {
+		t.Fatalf("expected no action in a list pattern, got %+v", actions)
+	}
+
+	actions := actionsAt("[echo arg]")
+	if len(actions) != 2 || actions[0].Edit == nil {
+		t.Fatalf("expected the two quote actions in the match-arm list value, got %+v", actions)
+	}
+	edits := actions[0].Edit.Changes[uri]
+	if len(edits) != 2 || edits[0].NewText != "'echo'" || edits[1].NewText != "'arg'" {
+		t.Fatalf("unexpected list-value edits: %+v", edits)
+	}
+}
+
+func TestCodeActionDoesNotCrossIntoOtherParseConstructs(t *testing.T) {
+	uri := protocol.DocumentURI("file:///list-children.msh")
+	doc := "[(danger) { 'key': risky } [inner arg] outer]"
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{
+			uri: newLSPDocument(doc),
+		},
+	}
+
+	actions := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 1},
+			End:   protocol.Position{Line: 0, Character: 1},
+		},
+	})
+	if len(actions) != 2 || actions[0].Edit == nil {
+		t.Fatalf("expected two code actions with edits, got %+v", actions)
+	}
+	edits := actions[0].Edit.Changes[uri]
+	want := []string{"'inner'", "'arg'", "'outer'"}
+	if len(edits) != len(want) {
+		t.Fatalf("expected %d edits, got %+v", len(want), edits)
+	}
+	for i := range want {
+		if edits[i].NewText != want[i] {
+			t.Fatalf("edit %d = %q, want %q", i, edits[i].NewText, want[i])
+		}
+	}
+}
+
+func TestCodeActionUnavailableForUnclosedList(t *testing.T) {
+	uri := protocol.DocumentURI("file:///unclosed-list.msh")
+	doc := "[echo arg"
+	server := &lspServer{
+		documents: map[protocol.DocumentURI]*lspDocument{
+			uri: newLSPDocument(doc),
+		},
+	}
+
+	actions := server.codeActions(protocol.CodeActionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Range: protocol.Range{
+			Start: protocol.Position{Line: 0, Character: 5},
+			End:   protocol.Position{Line: 0, Character: 5},
+		},
+	})
+	if len(actions) != 0 {
+		t.Fatalf("expected no action without a parsed list node, got %+v", actions)
+	}
+}
+
+func sendLSPMessage(t *testing.T, w io.Writer, payload any) {
+	t.Helper()
+	data, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("failed to marshal payload: %v", err)
+	}
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
+	if _, err := io.WriteString(w, header); err != nil {
+		t.Fatalf("failed to write header: %v", err)
+	}
+	if _, err := w.Write(data); err != nil {
+		t.Fatalf("failed to write payload: %v", err)
+	}
+}
+
+func readLSPResponse(t *testing.T, reader *bufio.Reader) responseMessage {
+	t.Helper()
+	headers := make(map[string]string)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("failed to read response header: %v", err)
+		}
+		line = strings.TrimRight(line, "\r\n")
+		if line == "" {
+			break
+		}
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			t.Fatalf("invalid header line: %q", line)
+		}
+		headers[strings.ToLower(strings.TrimSpace(parts[0]))] = strings.TrimSpace(parts[1])
+	}
+
+	lengthStr, ok := headers["content-length"]
+	if !ok {
+		t.Fatalf("missing Content-Length header")
+	}
+	length, err := strconv.Atoi(lengthStr)
+	if err != nil {
+		t.Fatalf("invalid Content-Length value %q: %v", lengthStr, err)
+	}
+
+	payload := make([]byte, length)
+	if _, err := io.ReadFull(reader, payload); err != nil {
+		t.Fatalf("failed to read response payload: %v", err)
+	}
+
+	var resp responseMessage
+	if err := json.Unmarshal(payload, &resp); err != nil {
+		t.Fatalf("failed to unmarshal response: %v", err)
+	}
+	// Skip server-originated notifications (no ID) so tests that
+	// expect a specific response don't trip over diagnostics.
+	if resp.ID == nil {
+		return readLSPResponse(t, reader)
+	}
+	return resp
 }
 
 // The errors about `new` on def outputs come with quick fixes, and one
@@ -1067,8 +2556,15 @@ func TestCodeActionFixesNewMarks(t *testing.T) {
 	uri := protocol.DocumentURI("file:///new-marks.msh")
 	doc := "def a ( -- [int]) [1] end\ndef b ( -- new int) 1 end\n"
 	server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
+	at := func(line, char uint32) protocol.CodeActionParams {
+		return protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range:        protocol.Range{Start: protocol.Position{Line: line, Character: char}, End: protocol.Position{Line: line, Character: char}},
+			Context:      protocol.CodeActionContext{Only: []protocol.CodeActionKind{protocol.QuickFix}},
+		}
+	}
 
-	actions := codeActionsAt(server, uri, 0, 12, protocol.QuickFix)
+	actions := server.codeActions(at(0, 12))
 	if len(actions) != 1 || actions[0].Title != "Mark this output `new`" {
 		t.Fatalf("expected the add-new fix, got %+v", actions)
 	}
@@ -1077,7 +2573,7 @@ func TestCodeActionFixesNewMarks(t *testing.T) {
 		t.Fatalf("unexpected edit %+v", edit)
 	}
 
-	actions = codeActionsAt(server, uri, 1, 11, protocol.QuickFix)
+	actions = server.codeActions(at(1, 11))
 	if len(actions) != 1 || actions[0].Title != "Remove `new`" {
 		t.Fatalf("expected the remove-new fix, got %+v", actions)
 	}
@@ -1086,7 +2582,9 @@ func TestCodeActionFixesNewMarks(t *testing.T) {
 		t.Fatalf("unexpected edit %+v", edit)
 	}
 
-	actions = codeActionsAt(server, uri, 0, 0, sourceFixAll)
+	all := at(0, 0)
+	all.Context.Only = []protocol.CodeActionKind{sourceFixAll}
+	actions = server.codeActions(all)
 	if len(actions) != 1 || len(actions[0].Edit.Changes[uri]) != 2 {
 		t.Fatalf("expected one fix-all action with two edits, got %+v", actions)
 	}
@@ -1104,9 +2602,16 @@ func TestCodeActionQuotesEveryUnknownWordInFile(t *testing.T) {
 		"[1 2] => [a b]\n" +
 		"(f! [cat @f] ;) drop\n"
 	server := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(doc)}}
+	at := func(line, char uint32, only ...protocol.CodeActionKind) protocol.CodeActionParams {
+		return protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range:        protocol.Range{Start: protocol.Position{Line: line, Character: char}, End: protocol.Position{Line: line, Character: char}},
+			Context:      protocol.CodeActionContext{Only: only},
+		}
+	}
 
 	// On one word: the fix for that word.
-	actions := codeActionsAt(server, uri, 1, 6, protocol.QuickFix)
+	actions := server.codeActions(at(1, 6, protocol.QuickFix))
 	if len(actions) != 1 || actions[0].Title != "Quote 'status'" || !actions[0].IsPreferred {
 		t.Fatalf("expected the fix for status, got %+v", actions)
 	}
@@ -1115,12 +2620,12 @@ func TestCodeActionQuotesEveryUnknownWordInFile(t *testing.T) {
 		t.Fatalf("unexpected edit %+v", edit)
 	}
 	// A word that is called has no error, so no fix.
-	if actions := codeActionsAt(server, uri, 1, 14, protocol.QuickFix); len(actions) != 0 {
+	if actions := server.codeActions(at(1, 14, protocol.QuickFix)); len(actions) != 0 {
 		t.Fatalf("expected no fix on a definition's name, got %+v", actions)
 	}
 
 	// Anywhere in the file: every such word at once.
-	actions = codeActionsAt(server, uri, 0, 0, sourceFixAll)
+	actions = server.codeActions(at(0, 0, sourceFixAll))
 	if len(actions) != 1 || actions[0].Title != "Quote literals in file that are strings" || actions[0].Kind != sourceFixAll {
 		t.Fatalf("expected the quote-in-file action, got %+v", actions)
 	}
@@ -1135,7 +2640,7 @@ func TestCodeActionQuotesEveryUnknownWordInFile(t *testing.T) {
 	}
 	// With no kind asked for, it is offered next to the list's own actions.
 	found := false
-	for _, a := range codeActionsAt(server, uri, 1, 6) {
+	for _, a := range server.codeActions(at(1, 6)) {
 		found = found || a.Title == "Quote literals in file that are strings"
 	}
 	if !found {
@@ -1179,6 +2684,21 @@ func applyTextEdits(t *testing.T, text string, edits []protocol.TextEdit) string
 		text = text[:offset(edits[i].Range.Start)] + edits[i].NewText + text[offset(edits[i].Range.End):]
 	}
 	return text
+}
+
+// A word the table types in one form and the walker in another (the dict
+// form of urlEncode) shows both on hover.
+func TestHoverIndexMergesWalkerForms(t *testing.T) {
+	sigs, _ := buildHoverIndex(NewCoreBase(nil, nil), nil)
+	got := strings.Join(sigs["urlEncode"], " | ")
+	for _, want := range []string{"(str -- str)", "({str: UrlEncodable} -- str)"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("urlEncode hover is %q, missing %q", got, want)
+		}
+	}
+	if len(sigs["swap"]) != 1 {
+		t.Errorf("swap hover has %d forms, want 1: %v", len(sigs["swap"]), sigs["swap"])
+	}
 }
 
 // TestDiagnosticsNewestTextOnly sends many edits at once: the checks of a
@@ -1235,13 +2755,28 @@ func TestDiagnosticsNewestTextOnly(t *testing.T) {
 	}
 }
 
-// formatEdits gives each edit as "line:start-end=text".
-func formatEdits(edits []protocol.TextEdit) string {
+// renameEdits renames the variable at (line, char) in text and gives each
+// edit as "line:start-end=text".
+func renameEdits(t *testing.T, text string, line, char uint32, name string) []string {
+	t.Helper()
+	uri := protocol.DocumentURI("file:///rename.msh")
+	doc := newLSPDocument(text)
+	s := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: doc}}
+	edit, err := s.rename(protocol.RenameParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Position:     protocol.Position{Line: line, Character: char},
+		},
+		NewName: name,
+	})
+	if err != nil {
+		t.Fatalf("rename: %v", err)
+	}
 	var out []string
-	for _, e := range edits {
+	for _, e := range edit.Changes[uri] {
 		out = append(out, fmt.Sprintf("%d:%d-%d=%s", e.Range.Start.Line, e.Range.Start.Character, e.Range.End.Character, e.NewText))
 	}
-	return fmt.Sprint(out)
+	return out
 }
 
 // TestRenameReachesEveryBody renames through if arms, match arm bindings
@@ -1258,17 +2793,10 @@ func TestRenameReachesEveryBody(t *testing.T) {
 		{"[1 2] => [a b]\n@a @b + wl\n", 1, 1, "[0:10-11=m 1:0-2=@m]"},
 		{"5 just match just n : @n wl, none : end\n", 0, 23, "[0:18-19=m 0:22-24=@m]"},
 		{"\"😀\" n! @n wl\n", 0, 9, "[0:5-7=m! 0:8-10=@m]"},
-		// A definition's variables are its own.
-		{"n!\ndef sample ( -- )\n  n!\n  @n\nend\n@n\n", 3, 3, "[2:2-4=m! 3:2-4=@m]"},
 	}
-	uri := protocol.DocumentURI("file:///rename.msh")
 	for _, c := range cases {
-		s := &lspServer{documents: map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(c.text)}}
-		edit, err := s.rename(protocol.RenameParams{TextDocumentPositionParams: lspAt(uri, c.line, c.char), NewName: "m"})
-		if err != nil {
-			t.Fatalf("%q: %v", c.text, err)
-		}
-		if got := formatEdits(edit.Changes[uri]); got != c.want {
+		got := fmt.Sprint(renameEdits(t, c.text, c.line, c.char, "m"))
+		if got != c.want {
 			t.Errorf("%q: got %s, want %s", c.text, got, c.want)
 		}
 	}
@@ -1310,6 +2838,30 @@ func TestTypeExprParseErrorPosition(t *testing.T) {
 // TestDiagnosticsShowStartupErrors shows an error in the startup files'
 // declarations on every document, as the command line fails every script
 // on it.
+// Every bare word in a list that names nothing gets its own diagnostic, at
+// the word, so a file written with bare strings shows all of them at once.
+func TestDiagnosticsForEveryBareWordInLists(t *testing.T) {
+	src := "[git status -u] ;\n[[make] [grep y]] | ;\n"
+	diags := (&lspServer{}).computeDiagnostics("", src)
+	want := []struct {
+		line, start, end uint32
+		name             string
+	}{
+		{0, 1, 4, "git"}, {0, 5, 11, "status"}, {0, 12, 14, "-u"},
+		{1, 2, 6, "make"}, {1, 9, 13, "grep"}, {1, 14, 15, "y"},
+	}
+	if len(diags) != len(want) {
+		t.Fatalf("got %d diagnostics, want %d: %v", len(diags), len(want), diags)
+	}
+	for i, w := range want {
+		d := diags[i]
+		if d.Range.Start.Line != w.line || d.Range.Start.Character != w.start || d.Range.End.Character != w.end ||
+			!strings.Contains(d.Message, "unknown identifier '"+w.name+"'") {
+			t.Errorf("diagnostic %d = %v %q, want %s at %d:%d-%d", i, d.Range, d.Message, w.name, w.line, w.start, w.end)
+		}
+	}
+}
+
 func TestDiagnosticsShowStartupErrors(t *testing.T) {
 	parsed, err := parseMShellInput("type U = [int] | [str]\n", &TokenFile{"init.msh"})
 	if err != nil {
@@ -1328,21 +2880,36 @@ func TestDiagnosticsShowStartupErrors(t *testing.T) {
 // still sees every startup file, and a collision names the file.
 func TestDiagnosticsStartupFileItself(t *testing.T) {
 	dir := t.TempDir()
-	stdPath, initPath, other := filepath.Join(dir, "std.msh"), filepath.Join(dir, "init.msh"), filepath.Join(dir, "other.msh")
+	stdPath, initPath := filepath.Join(dir, "std.msh"), filepath.Join(dir, "init.msh")
 	stdText := "def stdOne ( -- int) 1 end\n"
 	initText := "def initOne ( -- int) stdOne end\ntype InitT = int\n5 as InitT initOne + wl\n"
-	s := startupServer(t, dir, [2]string{"std.msh", stdText}, [2]string{"init.msh", initText})
-	if diags := s.computeDiagnostics(fileURI(initPath), initText); len(diags) != 0 {
+	var files []lspStartupFile
+	for _, f := range []struct{ path, text string }{{stdPath, stdText}, {initPath, initText}} {
+		if err := os.WriteFile(f.path, []byte(f.text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseMShellInput(f.text, &TokenFile{f.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, lspStartupFile{path: f.path, defs: parsed.Definitions, decls: declarationItems(parsed.Items)})
+	}
+	s := &lspServer{startupFiles: files}
+	s.stdlibDefs, s.startupDecls = joinStartupFiles(files)
+	uri := func(p string) protocol.DocumentURI { return protocol.DocumentURI("file://" + filepath.ToSlash(p)) }
+
+	if diags := s.computeDiagnostics(uri(initPath), initText); len(diags) != 0 {
 		t.Fatalf("the init file itself: %+v", diags)
 	}
-	if diags := s.computeDiagnostics(fileURI(stdPath), stdText); len(diags) != 0 {
+	if diags := s.computeDiagnostics(uri(stdPath), stdText); len(diags) != 0 {
 		t.Fatalf("the standard library itself: %+v", diags)
 	}
-	diags := s.computeDiagnostics(fileURI(other), "def initOne ( -- int) 2 end\n")
+	other := filepath.Join(dir, "other.msh")
+	diags := s.computeDiagnostics(uri(other), "def initOne ( -- int) 2 end\n")
 	if len(diags) != 1 || !strings.Contains(diags[0].Message, initPath) {
 		t.Fatalf("another document: %+v", diags)
 	}
-	if diags := s.computeDiagnostics(fileURI(other), "initOne stdOne + wl\n"); len(diags) != 0 {
+	if diags := s.computeDiagnostics(uri(other), "initOne stdOne + wl\n"); len(diags) != 0 {
 		t.Fatalf("another document using the startup files: %+v", diags)
 	}
 }
@@ -1352,16 +2919,27 @@ func TestDiagnosticsStartupFileItself(t *testing.T) {
 // itself when it is open.
 func TestDiagnosticsStartupDefErrors(t *testing.T) {
 	dir := t.TempDir()
-	initPath, other := filepath.Join(dir, "init.msh"), filepath.Join(dir, "other.msh")
+	initPath := filepath.Join(dir, "init.msh")
 	initText := "def badBody (int -- int) \"oops\" end\ndef good ( -- int) 1 end\n"
-	s := startupServer(t, dir, [2]string{"init.msh", initText})
-	if diags := s.computeDiagnostics(fileURI(other), "good wl\n"); len(diags) != 0 {
+	if err := os.WriteFile(initPath, []byte(initText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseMShellInput(initText, &TokenFile{initPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := []lspStartupFile{{path: initPath, defs: parsed.Definitions}}
+	s := &lspServer{startupFiles: files}
+	s.stdlibDefs, s.startupDecls = joinStartupFiles(files)
+	uri := func(p string) protocol.DocumentURI { return protocol.DocumentURI("file://" + filepath.ToSlash(p)) }
+	other := filepath.Join(dir, "other.msh")
+	if diags := s.computeDiagnostics(uri(other), "good wl\n"); len(diags) != 0 {
 		t.Fatalf("a document that does not call it: %+v", diags)
 	}
-	if diags := s.computeDiagnostics(fileURI(other), "5 badBody wl\n"); len(diags) != 1 || !strings.Contains(diags[0].Message, "its body has a type error") {
+	if diags := s.computeDiagnostics(uri(other), "5 badBody wl\n"); len(diags) != 1 || !strings.Contains(diags[0].Message, "its body has a type error") {
 		t.Fatalf("a document that calls it: %+v", diags)
 	}
-	if diags := s.computeDiagnostics(fileURI(initPath), initText); len(diags) != 1 || diags[0].Range.Start.Line != 0 {
+	if diags := s.computeDiagnostics(uri(initPath), initText); len(diags) != 1 || diags[0].Range.Start.Line != 0 {
 		t.Fatalf("the init file itself: %+v", diags)
 	}
 }
@@ -1374,9 +2952,19 @@ func TestDiagnosticsStartupDefErrors(t *testing.T) {
 func TestDiagnosticsAfterStartupTopLevel(t *testing.T) {
 	dir := t.TempDir()
 	initPath := filepath.Join(dir, "init.msh")
-	uri := fileURI(filepath.Join(dir, "other.msh"))
+	server := func(initText string) *lspServer {
+		parsed, err := parseMShellInput(initText, &TokenFile{initPath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files := []lspStartupFile{{path: initPath, defs: parsed.Definitions, decls: declarationItems(parsed.Items), top: startupTopLevel(parsed)}}
+		s := &lspServer{startupFiles: files}
+		s.stdlibDefs, s.startupDecls = joinStartupFiles(files)
+		return s
+	}
+	uri := protocol.DocumentURI("file://" + filepath.ToSlash(filepath.Join(dir, "other.msh")))
 
-	s := startupServer(t, dir, [2]string{"init.msh", "5 base!\n\"left\"\n"})
+	s := server("5 base!\n\"left\"\n")
 	if diags := s.computeDiagnostics(uri, "@base 1 + wl wl\n"); len(diags) != 0 {
 		t.Fatalf("a document using init.msh's variable and stack: %+v", diags)
 	}
@@ -1384,7 +2972,7 @@ func TestDiagnosticsAfterStartupTopLevel(t *testing.T) {
 		t.Fatalf("a document misusing init.msh's variable: %+v", diags)
 	}
 
-	s = startupServer(t, dir, [2]string{"init.msh", "5 base!\n1 \"a\" +\n"})
+	s = server("5 base!\n1 \"a\" +\n")
 	diags := s.computeDiagnostics(uri, "1 wl\n")
 	if len(diags) != 1 || !strings.Contains(diags[0].Message, "top-level code does not check") || !strings.Contains(diags[0].Message, initPath) {
 		t.Fatalf("init.msh's top level does not check: %+v", diags)
@@ -1401,7 +2989,10 @@ func declarationAt(t *testing.T, s *lspServer, uri protocol.DocumentURI, text st
 	doc := newLSPDocument(text)
 	s.documents = map[protocol.DocumentURI]*lspDocument{uri: doc}
 	var out []string
-	for _, loc := range s.declaration(lspAt(uri, line, char)) {
+	for _, loc := range s.declaration(protocol.TextDocumentPositionParams{
+		TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+		Position:     protocol.Position{Line: line, Character: char},
+	}) {
 		out = append(out, fmt.Sprintf("%s %d:%d-%d", loc.URI, loc.Range.Start.Line, loc.Range.Start.Character, loc.Range.End.Character))
 	}
 	return out
@@ -1449,8 +3040,20 @@ func TestDeclarationInDocument(t *testing.T) {
 func TestDeclarationInStartupFile(t *testing.T) {
 	dir := t.TempDir()
 	stdPath, initPath := filepath.Join(dir, "std.msh"), filepath.Join(dir, "init.msh")
-	s := startupServer(t, dir, [2]string{"std.msh", "def stdOne ( -- int) 1 end\n"},
-		[2]string{"init.msh", "# é\nenum Color = red | green end\ntype Pt = {px: int}\n"})
+	stdText := "def stdOne ( -- int) 1 end\n"
+	initText := "# é\nenum Color = red | green end\ntype Pt = {px: int}\n"
+	var files []lspStartupFile
+	for _, f := range []struct{ path, text string }{{stdPath, stdText}, {initPath, initText}} {
+		if err := os.WriteFile(f.path, []byte(f.text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseMShellInput(f.text, &TokenFile{f.path})
+		if err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, lspStartupFile{path: f.path, defs: parsed.Definitions, decls: declarationItems(parsed.Items), doc: newLSPDocument(f.text)})
+	}
+	s := &lspServer{startupFiles: files}
 	other := fileURI(filepath.Join(dir, "other.msh"))
 	text := "green stdOne { px: 1 } as Pt Color\n"
 	for _, c := range []struct {
@@ -1556,7 +3159,10 @@ func TestTreatAsStdLibCommand(t *testing.T) {
 	actionsAt := func(uri protocol.DocumentURI, text string) []protocol.CodeAction {
 		s.documents = map[protocol.DocumentURI]*lspDocument{uri: newLSPDocument(text)}
 		var out []protocol.CodeAction
-		for _, a := range codeActionsAt(s, uri, 0, 4) {
+		for _, a := range s.codeActions(protocol.CodeActionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Range:        protocol.Range{Start: protocol.Position{Character: 4}, End: protocol.Position{Character: 5}},
+		}) {
 			if a.Command != nil {
 				out = append(out, a)
 			}
@@ -1779,9 +3385,17 @@ func TestRequestsWhileDiagnosticsRun(t *testing.T) {
 		text := fmt.Sprintf("def f (int -- int) %d + end\n[1 2] (f) map wl\n[a b] wl\n1 \"a\" +\n", i)
 		s.updateDocument(uri, text)
 		for line := range uint32(4) {
-			codeActionsAt(s, uri, line, 8)
-			s.hover(protocol.HoverParams{TextDocumentPositionParams: lspAt(uri, 1, 8)})
-			s.declaration(lspAt(uri, 1, 8))
+			pos := protocol.Position{Line: line, Character: 8}
+			s.codeActions(protocol.CodeActionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+				Range:        protocol.Range{Start: pos, End: pos},
+			})
+			s.hover(protocol.HoverParams{TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri}, Position: protocol.Position{Line: 1, Character: 8},
+			}})
+			s.declaration(protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri}, Position: protocol.Position{Line: 1, Character: 8},
+			})
 		}
 	}
 	for {

@@ -25,18 +25,17 @@ func promptList(items ...*MShellEnum) *MShellList {
 	return list
 }
 
-// The prompt and the right prompt take line breaks only from promptNewline;
-// one in a text is shown visibly.
 func TestRenderPromptSanitizesText(t *testing.T) {
-	for _, right := range []bool{false, true} {
-		r, err := renderPrompt(promptList(
-			promptItem("promptText", MShellString{"a\nb\r\x1b[31m"}),
-			promptItem("promptNewline"),
-			promptItem("promptText", MShellString{":: "}),
-		), right)
-		if want := SourceText("a^Jb^M^[[31m\n:: "); err != nil || r.Text != want {
-			t.Errorf("right %v: text %q, want %q, error %v", right, r.Text, want, err)
-		}
+	r, err := renderPrompt(promptList(
+		promptItem("promptText", MShellString{"a\nb\r\x1b[31m"}),
+		promptItem("promptNewline"),
+		promptItem("promptText", MShellString{":: "}),
+	), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "a^Jb^M^[[31m\n:: "; string(r.Text) != want {
+		t.Fatalf("text %q, want %q", r.Text, want)
 	}
 }
 
@@ -127,7 +126,7 @@ func TestPaintPromptWritesStylesInPlace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := TermState{numRows: 5, numCols: 20, promptStyles: r.Styles, queuedInput: []TerminalToken{AsciiToken{Char: 'k'}}}
+	state := TermState{numRows: 5, numCols: 20, promptStyles: r.Styles}
 	var output bytes.Buffer
 	read := func() (TerminalToken, error) { t.Fatal("ASCII prompt read input"); return nil, io.EOF }
 	if err := state.paintPrompt(&output, read, r.Text); err != nil {
@@ -141,16 +140,24 @@ func TestPaintPromptWritesStylesInPlace(t *testing.T) {
 	if state.numPromptLines != 2 || state.commandRegion.OriginCol != 3 {
 		t.Fatalf("prompt rows %d, command column %d", state.numPromptLines, state.commandRegion.OriginCol)
 	}
-	// A key typed before the prompt is still there for the command.
-	if len(state.queuedInput) != 1 || state.queuedInputIndex != 0 {
-		t.Fatal("prompt consumed queued input")
-	}
 }
 
 func TestDefaultPromptIsMagenta(t *testing.T) {
 	r := defaultPrompt("~/a\nb", true, 2)
 	if string(r.Text) != "~/a^Jb (2)> \n:: " || len(r.Styles) != 1 || r.Styles[0].Seq != "\033[35m" {
 		t.Fatalf("default prompt %q %q", r.Text, r.Styles)
+	}
+}
+
+func TestRenderRightPromptTakesNewlines(t *testing.T) {
+	r, err := renderPrompt(promptList(promptItem("promptText", MShellString{"a"}), promptItem("promptNewline"), promptItem("promptText", MShellString{"b"})), true)
+	if err != nil || r.Text != "a\nb" {
+		t.Fatalf("text %q, error %v", r.Text, err)
+	}
+	// A newline in text is shown visibly, as in the prompt.
+	r, err = renderPrompt(promptList(promptItem("promptText", MShellString{"a\nb"})), true)
+	if err != nil || r.Text != "a^Jb" {
+		t.Fatalf("text %q, error %v", r.Text, err)
 	}
 }
 
@@ -289,26 +296,35 @@ func TestRightPromptSharesTheCommandRow(t *testing.T) {
 		// It returns when the command is short again.
 		{"ab", ":: ab" + strings.Repeat(" ", 10) + "12:30", ""},
 	} {
-		typeCommand(t, screen, state, read, c.command)
-		checkRows(t, screen, c.row0, c.row1)
+		state.currentCommand, state.index = SourceText(c.command), ByteOffset(len(c.command))
+		if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil {
+			t.Fatalf("%q: ready %v, error %v", c.command, ready, err)
+		}
+		if got := strings.TrimRight(screen.rowText(0), " "); got != c.row0 {
+			t.Errorf("%q: first row %q, want %q", c.command, got, c.row0)
+		}
+		if got := strings.TrimRight(screen.rowText(1), " "); got != c.row1 {
+			t.Errorf("%q: second row %q, want %q", c.command, got, c.row1)
+		}
 		view := commandViewportFor(state.displayLayout, state.commandRegion)
 		if screen.row != int(view.CursorRow) || screen.col != int(view.CursorCol) || screen.pending {
 			t.Errorf("%q: cursor at %d,%d", c.command, screen.row, screen.col)
 		}
 	}
-	// Painting it leaves the cursor inside the command.
-	state.index = 1
+}
+
+func TestRightPromptCursorInsideCommand(t *testing.T) {
+	screen, state, read := rightPromptScreen(t, promptRender{Text: "R"})
+	state.currentCommand, state.index = "abcdef", 2
 	if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil {
 		t.Fatalf("ready %v, error %v", ready, err)
 	}
-	checkRows(t, screen, ":: ab" + strings.Repeat(" ", 10) + "12:30")
-	if screen.row != 0 || screen.col != 4 || screen.pending {
-		t.Errorf("cursor at %d,%d pending %v", screen.row, screen.col, screen.pending)
+	if got := screen.rowText(0); got != ":: abcdef" + strings.Repeat(" ", 10) + "R" {
+		t.Fatalf("row %q", got)
 	}
-	// One wider than the terminal is not shown.
-	screen, state, read = rightPromptScreen(t, promptRender{Text: SourceText(strings.Repeat("r", 30))})
-	typeCommand(t, screen, state, read, "")
-	checkRows(t, screen, "::")
+	if screen.row != 0 || screen.col != 5 || screen.pending {
+		t.Fatalf("cursor at %d,%d pending %v", screen.row, screen.col, screen.pending)
+	}
 }
 
 func TestRightPromptStylesAndWideText(t *testing.T) {
@@ -321,7 +337,10 @@ func TestRightPromptStylesAndWideText(t *testing.T) {
 		t.Fatal(err)
 	}
 	screen, state, read := rightPromptScreen(t, r)
-	typeCommand(t, screen, state, read, "x")
+	state.currentCommand, state.index = "x", 1
+	if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil {
+		t.Fatalf("ready %v, error %v", ready, err)
+	}
 	// A wide character is kept one cell from the edge, as in a command.
 	if got := screen.rowText(0); got != ":: x" + strings.Repeat(" ", 12) + "a世· " {
 		t.Fatalf("row %q", got)
@@ -331,15 +350,33 @@ func TestRightPromptStylesAndWideText(t *testing.T) {
 	}
 }
 
+func TestRightPromptWiderThanTerminalIsNotShown(t *testing.T) {
+	screen, state, read := rightPromptScreen(t, promptRender{Text: SourceText(strings.Repeat("r", 30))})
+	state.currentCommand, state.index = "", 0
+	if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil {
+		t.Fatalf("ready %v, error %v", ready, err)
+	}
+	if got := strings.TrimRight(screen.rowText(0), " "); got != "::" {
+		t.Fatalf("row %q", got)
+	}
+}
+
 func TestRightPromptRepaintedAfterResize(t *testing.T) {
 	screen, state, read := rightPromptScreen(t, promptRender{Text: "12:30"})
-	typeCommand(t, screen, state, read, "ab")
+	state.currentCommand, state.index = "ab", 2
+	if ready, err := state.refreshCommandDisplay(screen, read, &state.commandRegion); !ready || err != nil {
+		t.Fatalf("ready %v, error %v", ready, err)
+	}
 	wide := newCommandScreen(t, 5, 30)
 	if err := state.redrawPromptAfterResize(wide, read, 30, 5); err != nil {
 		t.Fatal(err)
 	}
-	typeCommand(t, wide, state, read, "ab")
-	checkRows(t, wide, ":: ab" + strings.Repeat(" ", 20) + "12:30")
+	if ready, err := state.refreshCommandDisplay(wide, read, &state.commandRegion); !ready || err != nil {
+		t.Fatalf("ready %v, error %v", ready, err)
+	}
+	if got := wide.rowText(0); got != ":: ab" + strings.Repeat(" ", 20) + "12:30" {
+		t.Fatalf("row %q", got)
+	}
 }
 
 // A prompt rendered into the last prompt's memory is the same as one

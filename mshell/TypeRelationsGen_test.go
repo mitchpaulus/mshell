@@ -739,10 +739,10 @@ func (g *typeGen) differentKindsOnly(arms []coreSlot) bool {
 // when the same join is folded over them two at a time in some order. A
 // fold can commit some new arms before it meets others, which no single
 // rule for all the arms does. There are about 10 in a million sets and none
-// in the default 5000; more means the join of all the arms lost a case.
+// in the default 20000; more means the join of all the arms lost a case.
 // MSH_JOIN_ORDER_SETS sets how many sets of arms to try.
 func TestJoinOrderIndependentRandom(t *testing.T) {
-	const defaultSets = 5000
+	const defaultSets = 20000
 	n := defaultSets
 	if s := os.Getenv("MSH_JOIN_ORDER_SETS"); s != "" {
 		fmt.Sscan(s, &n)

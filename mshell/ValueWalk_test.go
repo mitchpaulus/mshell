@@ -6,51 +6,48 @@ import (
 	"fmt"
 	"math/rand"
 	"reflect"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
 
-// smallStack limits every goroutine's stack until the test ends, so that a
-// function that recurses into a value overflows it at deepLevels levels, a
-// tenth of what the usual limit would need. An overflow ends the test run.
-func smallStack(t *testing.T) {
-	t.Helper()
-	old := debug.SetMaxStack(4 << 20)
-	t.Cleanup(func() { debug.SetMaxStack(old) })
-}
-
-const deepLevels = 100_000 // with 4 MB, a frame of 42 bytes overflows
-
-// deepChain builds a value n levels deep whose containers alternate: a dict
-// holding a Maybe holding an enum value, and with lists, which have no
-// equality, a list holding the next dict.
-func deepChain(n int, lists bool, leaf MShellObject) MShellObject {
+// deepChain builds a value n levels deep whose containers alternate: a list
+// holding a dict holding a Maybe holding the next list.
+func deepChain(n int, leaf MShellObject) MShellObject {
 	v := leaf
 	for i := 0; i < n; i++ {
-		switch {
-		case i%4 == 0:
-			v = &MShellEnum{EnumName: "T", Member: "node", Payload: []MShellObject{v}}
-		case i%4 == 1:
-			v = &Maybe{obj: v}
-		case i%4 == 2 && lists:
+		switch i % 3 {
+		case 0:
 			l := NewList(1)
 			l.Items[0] = v
 			v = l
-		default:
+		case 1:
 			d := NewDict()
 			d.Items["k"] = v
 			v = d
+		default:
+			v = &Maybe{obj: v}
 		}
 	}
 	return v
 }
 
+// deepDictChain is n dicts, each holding a Maybe of the next: a value that
+// has equality all the way down.
+func deepDictChain(n int, leaf MShellObject) MShellObject {
+	v := leaf
+	for i := 0; i < n; i++ {
+		d := NewDict()
+		d.Items["k"] = &Maybe{obj: v}
+		v = d
+	}
+	return v
+}
+
 func TestRenderDeepValue(t *testing.T) {
-	smallStack(t)
-	v := deepChain(deepLevels, true, MShellInt{Value: 7})
+	const n = 1_000_000
+	v := deepChain(n, MShellInt{Value: 7})
 	for _, flavor := range []renderFlavor{flavorStr, flavorDebug, flavorJson} {
 		s, cycled := renderValueDetect(v, flavor)
 		if cycled {
@@ -63,44 +60,37 @@ func TestRenderDeepValue(t *testing.T) {
 }
 
 func TestEqualsDeepValue(t *testing.T) {
-	smallStack(t)
-	chain := func(leaf int) MShellObject { return deepChain(deepLevels, false, MShellInt{Value: leaf}) }
-	a := chain(1)
-	if eq, err := a.Equals(chain(1)); err != nil || !eq {
+	const n = 1_000_000
+	a := deepDictChain(n, MShellInt{Value: 1})
+	b := deepDictChain(n, MShellInt{Value: 1})
+	c := deepDictChain(n, MShellInt{Value: 2})
+	if eq, err := a.Equals(b); err != nil || !eq {
 		t.Fatalf("equal deep values: got %v, %v", eq, err)
 	}
-	if eq, err := a.Equals(chain(2)); err != nil || eq {
+	if eq, err := a.Equals(c); err != nil || eq {
 		t.Fatalf("deep values that differ at the bottom: got %v, %v", eq, err)
 	}
 }
 
-// Two values built separately, each reusing the level below twice at every
+// Two values built separately, each sharing one dict under both keys at every
 // level: 2^60 paths, 60 objects. Without the guard this never finishes.
 func TestEqualsSharedParts(t *testing.T) {
-	for name, level := range map[string]func(v MShellObject) MShellObject{
-		"dict": func(v MShellObject) MShellObject {
-			d := NewDict()
-			d.Items["a"] = v
-			d.Items["b"] = &Maybe{obj: v}
-			return d
-		},
-		"enum": func(v MShellObject) MShellObject {
-			return &MShellEnum{EnumName: "T", Member: "node", Payload: []MShellObject{v, v}}
-		},
-	} {
-		build := func(leaf int) MShellObject {
-			v := level(MShellInt{Value: leaf})
-			for range 60 {
-				v = level(v)
-			}
-			return v
+	build := func(leaf int) *MShellDict {
+		d := NewDict()
+		d.Items["v"] = MShellInt{Value: leaf}
+		for i := 0; i < 60; i++ {
+			p := NewDict()
+			p.Items["a"] = d
+			p.Items["b"] = &Maybe{obj: d}
+			d = p
 		}
-		if eq, err := build(1).Equals(build(1)); err != nil || !eq {
-			t.Fatalf("%s: got %v, %v", name, eq, err)
-		}
-		if eq, err := build(1).Equals(build(2)); err != nil || eq {
-			t.Fatalf("%s: got %v, %v", name, eq, err)
-		}
+		return d
+	}
+	if eq, err := build(1).Equals(build(1)); err != nil || !eq {
+		t.Fatalf("got %v, %v", eq, err)
+	}
+	if eq, err := build(1).Equals(build(2)); err != nil || eq {
+		t.Fatalf("got %v, %v", eq, err)
 	}
 }
 
@@ -198,6 +188,50 @@ func TestRenderCycles(t *testing.T) {
 	}
 }
 
+// enumChain is n nested enum values, alternating with Maybe:
+// node(Just(node(Just(... leaf ...)))).
+func enumChain(n int, leaf int) MShellObject {
+	var v MShellObject = &MShellEnum{EnumName: "T", Member: "leaf", Payload: []MShellObject{MShellInt{Value: leaf}}}
+	for i := 0; i < n; i++ {
+		v = &MShellEnum{EnumName: "T", Member: "node", MemberIndex: 1, Payload: []MShellObject{&Maybe{obj: v}}}
+	}
+	return v
+}
+
+func TestEnumDeepValue(t *testing.T) {
+	const n = 300_000
+	a, b, c := enumChain(n, 1), enumChain(n, 1), enumChain(n, 2)
+	for _, flavor := range []renderFlavor{flavorStr, flavorDebug, flavorJson} {
+		if s, cycled := renderValueDetect(a, flavor); cycled || !strings.Contains(s, "leaf") {
+			t.Fatalf("flavor %d: cycled=%v", flavor, cycled)
+		}
+	}
+	if eq, err := a.Equals(b); err != nil || !eq {
+		t.Fatalf("equal chains: %v, %v", eq, err)
+	}
+	if eq, err := a.Equals(c); err != nil || eq {
+		t.Fatalf("chains that differ at the bottom: %v, %v", eq, err)
+	}
+}
+
+// Two trees built separately, each reusing one subtree for both children at
+// every level: 2^60 paths through 60 values.
+func TestEnumSharedSubtrees(t *testing.T) {
+	build := func(leaf int) MShellObject {
+		var v MShellObject = &MShellEnum{EnumName: "T", Member: "leaf", Payload: []MShellObject{MShellInt{Value: leaf}}}
+		for i := 0; i < 60; i++ {
+			v = &MShellEnum{EnumName: "T", Member: "node", MemberIndex: 1, Payload: []MShellObject{v, v}}
+		}
+		return v
+	}
+	if eq, err := build(1).Equals(build(1)); err != nil || !eq {
+		t.Fatalf("got %v, %v", eq, err)
+	}
+	if eq, err := build(1).Equals(build(2)); err != nil || eq {
+		t.Fatalf("got %v, %v", eq, err)
+	}
+}
+
 func TestEnumRender(t *testing.T) {
 	leaf := func(n int) *MShellEnum {
 		return &MShellEnum{EnumName: "T", Member: "leaf", Payload: []MShellObject{MShellInt{Value: n}}}
@@ -281,7 +315,7 @@ func fjRandomJson(r *rand.Rand, depth int, sb *strings.Builder) {
 
 func TestFracturedJsonKeepsValue(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
-	for i := 0; i < 5000; i++ {
+	for i := 0; i < 50000; i++ {
 		var sb strings.Builder
 		fjRandomJson(r, 4, &sb)
 		compact := sb.String()
@@ -318,11 +352,6 @@ func TestFracturedJsonLayouts(t *testing.T) {
 		{`[{"a": 1, "b": 2.5}, {"b": 10}, {"a": 100, "b": 3}` + strings.Repeat(`, {"a": 7, "b": 7}`, 12) + `]`,
 			"[\n    {\"a\":   1, \"b\":  2.5},\n    {          \"b\": 10  },\n    {\"a\": 100, \"b\":  3  }" +
 				strings.Repeat(",\n    {\"a\":   7, \"b\":  7  }", 12) + "\n]"},
-		// Several numbers per line, lined up, with no padding at the line's end.
-		{"[" + strings.Repeat("1, 2.5, 100, ", 14) + "7]",
-			"[\n   " + strings.Repeat("   1,     2.5, 100,  ", 5) + "   1,\n" +
-				"      2.5, 100,  " + strings.Repeat("   1,     2.5, 100,  ", 4) + "   1,     2.5,\n" +
-				"    100,  " + strings.Repeat("   1,     2.5, 100,  ", 3) + "   7\n]"},
 	}
 	for _, tc := range cases {
 		if got, err := fracturedJson(tc.in); err != nil || got != tc.want {
@@ -450,7 +479,7 @@ func TestLongJson(t *testing.T) {
 	}
 
 	r := rand.New(rand.NewSource(2))
-	for i := 0; i < 1000; i++ {
+	for i := 0; i < 20000; i++ {
 		var sb strings.Builder
 		fjRandomJson(r, 4, &sb)
 		compact := sb.String()

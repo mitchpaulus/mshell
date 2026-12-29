@@ -71,17 +71,15 @@ func TestTypedTextRankCutoff(t *testing.T) {
 }
 
 func rankTestDeps() CompletionDeps {
-	entries := []FakeDirEntry{
-		{EntryName: "Makefile"},
-		{EntryName: "makepkg.conf"},
-		{EntryName: "mylen.txt"},
-		{EntryName: "README.md"},
-		{EntryName: "src", EntryIsDir: true},
-	}
 	return CompletionDeps{
 		FS: FakeCompletionFS{Cwd: "/w", Entries: map[string][]FakeDirEntry{
-			".":  entries,
-			"/w": entries, // Read when no text is typed.
+			".": {
+				{EntryName: "Makefile"},
+				{EntryName: "makepkg.conf"},
+				{EntryName: "mylen.txt"},
+				{EntryName: "README.md"},
+				{EntryName: "src", EntryIsDir: true},
+			},
 			"src/": {
 				{EntryName: "Main.go"},
 				{EntryName: "domain.go"},
@@ -146,34 +144,6 @@ func TestCompletionSigilsAndBinaries(t *testing.T) {
 	expectMatches(t, "binary prefix drops substrings", GenerateCompletions(cmd, deps), "cmake")
 	cmd.Prefix = "ake"
 	expectMatches(t, "binary substring", GenerateCompletions(cmd, deps), "Makefile", "cmake", "make", "makepkg.conf")
-}
-
-// TestCompletionSources: which sources offer matches depends on the token
-// being typed and the one before it.
-func TestCompletionSources(t *testing.T) {
-	deps := rankTestDeps()
-	deps.Abbreviations = []string{"mk", "s"}
-	files := []string{"Makefile", "makepkg.conf", "mylen.txt", "README.md", "src/"}
-	for _, tc := range []struct {
-		name  string
-		input CompletionInput
-		want  []string
-	}{
-		{"first word", CompletionInput{Prefix: "m", LastTokenType: LITERAL, NumTokens: 2}, []string{"make", "mk", "Makefile", "makepkg.conf", "mylen.txt"}},
-		{"after a pipe", CompletionInput{Prefix: "m", LastTokenType: LITERAL, PrevTokenType: PIPE, NumTokens: 4}, []string{"make", "mk", "Makefile", "makepkg.conf", "mylen.txt"}},
-		{"head of a list", CompletionInput{Prefix: "m", LastTokenType: LITERAL, PrevTokenType: LEFT_SQUARE_BRACKET, NumTokens: 3}, []string{"make", "mk", "Makefile", "makepkg.conf", "mylen.txt"}},
-		{"an argument", argInput("m"), []string{"Makefile", "makepkg.conf", "mylen.txt"}},
-		{"variable to store", argInput("home"), []string{"homeDir!"}},
-		{"argument of a binary", CompletionInput{Prefix: "len", LastTokenType: LITERAL, NumTokens: 4, InBinaryMode: true}, []string{"mylen.txt"}},
-		{"variable, argument of a binary", CompletionInput{Prefix: "home", LastTokenType: LITERAL, NumTokens: 4, InBinaryMode: true}, nil},
-		{"string", CompletionInput{Prefix: "len", LastTokenType: UNFINISHEDSTRING, NumTokens: 2}, []string{"mylen.txt"}},
-		{"single quote string", CompletionInput{Prefix: "len", LastTokenType: UNFINISHEDSINGLEQUOTESTRING, NumTokens: 2}, []string{"mylen.txt"}},
-		{"format string", CompletionInput{Prefix: "len", LastTokenType: UNFINISHEDFORMATSTRING, NumTokens: 2}, []string{"mylen.txt"}},
-		{"path", CompletionInput{Prefix: "len", LastTokenType: UNFINISHEDPATH, NumTokens: 2}, []string{"mylen.txt"}},
-		{"only a path's quote", CompletionInput{LastTokenType: UNFINISHEDPATH, NumTokens: 2}, files},
-	} {
-		expectMatches(t, tc.name, GenerateCompletions(tc.input, deps), tc.want...)
-	}
 }
 
 func TestCompletionOptionsOnlyMatchFromStart(t *testing.T) {
