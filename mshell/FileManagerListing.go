@@ -57,6 +57,9 @@ const (
 	maxListingRest = 5 * time.Second
 )
 
+// maxListingReads bounds the reads that hang, each of another directory.
+const maxListingReads = 32
+
 // listingRead is one read of a directory.
 type listingRead struct {
 	dir             string
@@ -141,6 +144,7 @@ func (fm *FileManager) leaveListing() {
 	fm.inCloudSyncRoot = false
 	fm.entries = nil
 	fm.resetEntrySizes()
+	fm.sizes.leave()
 	fm.searchActive = false
 	fm.searchMatches = fm.searchMatches[:0]
 }
@@ -149,7 +153,12 @@ func (fm *FileManager) leaveListing() {
 // one is going on. When that ends, takeListing starts the next.
 func (fm *FileManager) readListing() {
 	l := &fm.listing
-	if !l.stale || l.reading[l.dir] || len(l.reading) >= 32 {
+	if !l.stale || l.reading[l.dir] {
+		return
+	}
+	if len(l.reading) >= maxListingReads {
+		// The next read that ends starts this one.
+		fm.statusMsg = "Too many other directories are still being read."
 		return
 	}
 	if l.done == nil {

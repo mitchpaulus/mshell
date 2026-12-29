@@ -13,7 +13,11 @@ import (
 type fmSizes struct {
 	generation uint64
 	pending    map[string]bool
-	active     int
+	active     int // calls for the directory shown
+	// visit counts the directories shown, and left the calls that are still
+	// out for earlier ones: those that hang must not use up this one's.
+	visit uint64
+	left  int
 	done       chan fmSize
 	// undrawn is set when a size changed since the last frame, and draw
 	// ends the wait for more sizes to draw with it.
@@ -33,7 +37,7 @@ type entrySize struct {
 }
 
 type fmSize struct {
-	generation uint64
+	generation, visit uint64
 	name, path string
 	bytes      int64
 }
@@ -63,7 +67,17 @@ func (fm *FileManager) recordSize(name string, size entrySize) bool {
 	return !known || last.bytes != size.bytes
 }
 
-const maxSizeReads = 8
+const (
+	maxSizeReads = 8  // at a time for one directory
+	maxSizeCalls = 64 // at a time in all, with those that hang
+)
+
+// leave is for when another directory will be shown.
+func (s *fmSizes) leave() {
+	s.visit++
+	s.left += s.active
+	s.active = 0
+}
 
 func (fm *FileManager) scheduleSizes() {
 	if fm.showingWindowsVolumes || fm.mode == fmModeHelp {
@@ -71,11 +85,11 @@ func (fm *FileManager) scheduleSizes() {
 	}
 	s := &fm.sizes
 	if s.done == nil {
-		s.done = make(chan fmSize, maxSizeReads)
+		s.done = make(chan fmSize, maxSizeCalls)
 		s.pending = make(map[string]bool)
 	}
 	end := min(len(fm.entries), fm.offset+fm.visibleRows())
-	for i := fm.offset; i < end && s.active < maxSizeReads; i++ {
+	for i := fm.offset; i < end && s.active < maxSizeReads && s.active+s.left < maxSizeCalls; i++ {
 		entry := fm.entries[i]
 		if entry.IsDir() {
 			continue
@@ -90,9 +104,9 @@ func (fm *FileManager) scheduleSizes() {
 		path := fm.selectedEntryPath(entry)
 		s.pending[path] = true
 		s.active++
-		gen, done := s.generation, s.done
+		gen, visit, done := s.generation, s.visit, s.done
 		go func() {
-			done <- fmSize{gen, name, path, readEntryBytes(entry, path)}
+			done <- fmSize{gen, visit, name, path, readEntryBytes(entry, path)}
 		}()
 	}
 }
@@ -100,7 +114,11 @@ func (fm *FileManager) scheduleSizes() {
 func (fm *FileManager) takeSizes(result fmSize) {
 	s := &fm.sizes
 	for {
-		s.active--
+		if result.visit == s.visit {
+			s.active--
+		} else {
+			s.left--
+		}
 		// A reload invalidates the answer, but keep the slot for this path
 		// until the old call ends so one stuck link cannot use every slot.
 		delete(s.pending, result.path)

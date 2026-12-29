@@ -8,20 +8,26 @@ RedrawOnChange ==
     /\ active /\ resized
     /\ IF layout # actual THEN Draw
        ELSE resized' = FALSE /\ UNCHANGED <<layout, intact, preview>>
-    /\ UNCHANGED <<active, reading, key, actual, job>>
+    /\ UNCHANGED <<active, input, actual, job>>
 
-\* Tell the reader to read again before handling the key.
+\* The goroutine reads the input itself instead of reporting it.
 ReadAhead ==
-    /\ active /\ key # "none" /\ key' = "none"
-    /\ active' = (key = "stay") /\ reading' = TRUE
-    /\ UNCHANGED <<actual, resized, layout, intact, job, preview>>
+    /\ asked /\ typed # "none" /\ key = "none" /\ asked' = FALSE
+    /\ key' = typed /\ typed' = "none"
+    /\ UNCHANGED <<active, ready, stuck, screen>>
+
+\* Read after a report without looking again.
+TrustReport ==
+    /\ active /\ ready /\ key = "none" /\ ready' = FALSE
+    /\ key' = typed /\ typed' = "none" /\ stuck' = (typed = "none")
+    /\ UNCHANGED <<active, asked, screen>>
 
 \* Wait for the preview worker before leaving.
 JoinWorker ==
     /\ active /\ key # "none" /\ key' = "none"
     /\ key = "leave" => job = "none"
-    /\ active' = (key = "stay") /\ reading' = active'
-    /\ UNCHANGED <<actual, resized, layout, intact, job, preview>>
+    /\ active' = (key = "stay")
+    /\ UNCHANGED <<asked, ready, typed, stuck, screen>>
 
 \* Keep the preview when the size changes.
 KeepPreview ==
@@ -31,5 +37,5 @@ KeepPreview ==
 \* Take a result without checking what it was made for.
 AcceptOld ==
     /\ active /\ job # "none" /\ job' = "none" /\ preview' = job
-    /\ UNCHANGED <<active, reading, key, actual, resized, layout, intact>>
+    /\ UNCHANGED <<active, input, actual, resized, layout, intact>>
 =========================================================================

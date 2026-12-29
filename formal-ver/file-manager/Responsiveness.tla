@@ -1,6 +1,7 @@
 ------------------------ MODULE Responsiveness ------------------------
 \* One frame in the writer, one replaceable frame, one suspended command.
-\* None of the external services has a fairness assumption.
+\* None of the external services has a fairness assumption. A quit discards
+\* the job, so this is about jobs that only read. FileOps.tla has the others.
 VARIABLES key, writing, queued, job, active
 vars == <<key, writing, queued, job, active>>
 
@@ -17,7 +18,7 @@ Handle ==
     /\ active' = (key # "quit")
     /\ queued' = active'
     /\ IF key \in {"cancel", "quit"} THEN job' = "none"
-       ELSE IF key = "work" /\ job = "none" THEN job' \in {"disk", "preview", "socket"}
+       ELSE IF key = "work" /\ job = "none" THEN job' \in {"listing", "preview", "socket"}
        ELSE job' = job
     /\ UNCHANGED writing
 

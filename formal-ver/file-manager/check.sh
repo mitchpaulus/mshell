@@ -32,7 +32,7 @@ model() {
 mistake() {
     printf 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANT %s <- %s\n%s %s\n' "$2" "$3" "$4" "$5" > "$3.cfg"
     if tlc "$3" "$1" ||
-        ! grep -Eq "Invariant $5 is violated|Temporal properties were violated|Temporal property $5 was violated" "$3.log"; then
+        ! grep -Eq "Invariant $5 is violated|Temporal properties were violated|Temporal property $5 was violated|Action property $5 is violated" "$3.log"; then
         cat "$3.log"
         echo "Expected $3 to violate $5" >&2
         return 1
@@ -50,7 +50,8 @@ finish() {
 
 model FileManager & pids="$pids $!"
 mistake Mistakes Redraw RedrawOnChange PROPERTY Convergence & pids="$pids $!"
-mistake Mistakes Dispatch ReadAhead INVARIANT Ownership & pids="$pids $!"
+mistake Mistakes Notice ReadAhead INVARIANT Ownership & pids="$pids $!"
+mistake Mistakes Receive TrustReport INVARIANT Unblocked & pids="$pids $!"
 mistake Mistakes Dispatch JoinWorker PROPERTY InputProgress & pids="$pids $!"
 mistake Mistakes Draw KeepPreview INVARIANT Fresh & pids="$pids $!"
 mistake Mistakes Deliver AcceptOld INVARIANT Fresh & pids="$pids $!"
@@ -61,11 +62,18 @@ mistake ResponsivenessMistakes Dispatch WaitForOutput PROPERTY InputProgress & p
 mistake ResponsivenessMistakes Dispatch WaitForJob PROPERTY InputProgress & pids="$pids $!"
 finish
 
+model FileOps & pids="$pids $!"
+mistake FileOpsMistakes Leave LeaveNow INVARIANT Kept & pids="$pids $!"
+mistake FileOpsMistakes Leave LeaveWaiting INVARIANT Kept & pids="$pids $!"
+mistake FileOpsMistakes Act QuitOnError INVARIANT Told & pids="$pids $!"
+finish
+
 model PaneSync & pids="$pids $!"
 mistake PaneSyncMistakes Join NoGate INVARIANT Saved & pids="$pids $!"
 mistake PaneSyncMistakes Apply SaveLater INVARIANT Saved & pids="$pids $!"
 mistake PaneSyncMistakes StopHub MissHubLoss PROPERTY EditProgress & pids="$pids $!"
 mistake PaneSyncMistakes StopHub NoResend PROPERTY EditProgress & pids="$pids $!"
+mistake PaneSyncMistakes Edit StayApart PROPERTY EditRetries & pids="$pids $!"
 finish
 
 model Listing & pids="$pids $!"

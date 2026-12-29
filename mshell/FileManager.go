@@ -283,6 +283,7 @@ type FileManager struct {
 	sizes  fmSizes
 	queued []TerminalToken
 	busy, cancelled bool
+	onlyMoving bool // the rest of the program running only moves around
 	jobNotice <-chan time.Time
 	quoteKeys *keymap[*fmBindingEntry] // stable bindings while a user quotation runs
 	quoteLimit <-chan struct{} // timeout requested by runUserQuote
@@ -292,6 +293,7 @@ type FileManager struct {
 
 	// Status message (shown once at bottom, cleared on first keypress)
 	statusMsg string
+	unseen    bool // it is a failure that no frame has shown yet (fail)
 
 	// The evaluator whose key bindings and definitions the file manager
 	// uses, and the context its quotes run in (FileManagerInput.go).
@@ -871,6 +873,7 @@ func (fm *FileManager) loop() {
 			fm.takeHeldListing()
 		}
 		fm.refresh()
+		fm.unseen = false
 		if fm.handleNextInput() {
 			return
 		}
@@ -2353,6 +2356,7 @@ func gitRelativePath(absPath string) (string, error) {
 
 func (fm *FileManager) clipboardPaste() {
 	if !fm.shareReady() {
+		fm.fail(fm.statusMsg)
 		return
 	}
 	cutPaths, copyPaths := fm.share.contents.clipboard.lists()
@@ -2402,7 +2406,7 @@ func (fm *FileManager) pasteClipboardPaths(op string, paths []string) bool {
 					version = true
 				}
 			} else if !errors.Is(err, fs.ErrNotExist) {
-				fm.statusMsg = "Paste: " + err.Error()
+				fm.fail("Paste: " + err.Error())
 				return false
 			}
 		}

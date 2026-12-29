@@ -842,10 +842,11 @@ On some network drives, changes made by another computer are not reported.
 </p>
 
 <p>
-While a file operation is taking time, you can still move the cursor, go to the parent directory or quit with the usual single keys.
-Other commands wait their turn.
+While a file operation is taking time, you can still move the cursor with the usual single keys.
+Other commands wait their turn, also quitting and going to the parent directory, so typing <code>pq</code> finishes the paste and then quits.
+If the operation fails, the file manager stays open to show why.
 Press Escape to stop waiting and discard queued keys.
-Going to the parent directory also stops the wait.
+When only a directory is still loading, you can quit or go to the parent directory at once.
 Changes already made stay in place, and a system call that has started may still finish.
 An editor or a command given the terminal takes input itself until it returns.
 </p>

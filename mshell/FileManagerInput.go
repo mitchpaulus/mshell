@@ -149,7 +149,7 @@ func (fm *FileManager) handleNextInput() bool {
 // handleToken handles one token: a paste goes to the prompt line, and a
 // key to the bindings. It reports whether the file manager should end.
 func (fm *FileManager) handleToken(token TerminalToken) bool {
-	fm.cancelled = false
+	fm.cancelled, fm.onlyMoving = false, false
 	// Switch keymaps only between tokens, never under a resolver.
 	select {
 	case <-fm.quoteReturning:
@@ -161,7 +161,7 @@ func (fm *FileManager) handleToken(token TerminalToken) bool {
 	case EofTerminalToken:
 		return true
 	case PasteToken:
-		fm.statusMsg = ""
+		fm.clearStatus()
 		fm.popup = false
 		fm.keys.event(now)
 		fm.paste(t.Text)
@@ -172,7 +172,7 @@ func (fm *FileManager) handleToken(token TerminalToken) bool {
 		// A late reply to a query, or a sequence that is no key.
 		return false
 	}
-	fm.statusMsg = ""
+	fm.clearStatus()
 	if t, ok := token.(KeyToken); ok && t.EscOf != 0 && !fm.keyUsed(code) {
 		if fm.resolveKey(NamedEscape, now) {
 			return true
@@ -180,6 +180,13 @@ func (fm *FileManager) handleToken(token TerminalToken) bool {
 		code = t.EscOf
 	}
 	return fm.resolveKey(code, now)
+}
+
+// clearStatus takes away the message of the last key, once it was drawn.
+func (fm *FileManager) clearStatus() {
+	if !fm.unseen {
+		fm.statusMsg = ""
+	}
 }
 
 // keyUsed reports whether a binding of the current mode starts with key,
@@ -387,11 +394,12 @@ func (fm *FileManager) stateValue(snap fmSnapshot, keys []KeyCode) *MShellDict {
 // run in the mode it finds stops the program. It reports whether the file
 // manager should end.
 func (fm *FileManager) runProgram(program []fmOp, key KeyCode) bool {
-	for _, op := range program {
+	for i, op := range program {
 		if !op.runsIn(fm.mode) {
 			fm.statusMsg = fmt.Sprintf("'%s' cannot run in %s; the rest of the binding did not run.", op.name(), fmModeNames[fm.mode])
 			return false
 		}
+		fm.onlyMoving = !slices.ContainsFunc(program[i:], func(op fmOp) bool { return !op.movesAround() })
 		if fm.mode == fmModeNormal && fm.listing.loading {
 			switch op.kind {
 			case fmOpQuit, fmOpQuitNoCd, fmOpParent, fmOpCd, fmOpReload, fmOpHelp,
@@ -420,6 +428,10 @@ func (fm *FileManager) runOp(op fmOp, key KeyCode) fmOpResult {
 	if fm.mode == fmModeHelp && op.isMove() {
 		fm.helpMove(op)
 		return fmNext
+	}
+	if op.ends() && fm.unseen {
+		fm.unseen = false // the next one quits
+		return fmStop
 	}
 	switch op.kind {
 	case fmOpEdit:
@@ -1039,6 +1051,9 @@ func (fm *FileManager) ask(lines func() []string) (KeyCode, bool) {
 	fm.question = lines
 	defer func() { fm.question = nil }()
 	fm.render()
+	if len(fm.queued) == 0 && fm.input.i >= fm.input.n {
+		fm.unseen = false
+	}
 	return fm.readQuestionKey()
 }
 
@@ -1060,6 +1075,11 @@ func (fm *FileManager) askBookmark(set bool) {
 	}
 	c := byte(r)
 	if set {
+		// The bookmarks file has a directory on each line.
+		if strings.Contains(fm.currentDir, "\n") {
+			fm.fail("A bookmark cannot hold a name with a line break.")
+			return
+		}
 		fm.editShare(shareEdit{shareEditBookmark, c, []string{fm.currentDir}})
 		return
 	}

@@ -29,7 +29,7 @@ func TestFmUndrainedTerminal(t *testing.T) {
 	if err := pty.Setsize(master, &pty.Winsize{Rows: 4000, Cols: 80}); err != nil {
 		t.Fatal(err)
 	}
-	fm := fmTestManager(t, "")
+	fm := fmTestManager(t, "", manyFiles(9)...)
 	fm.ttyOut, fm.stdInFd, fm.resized = tty, int(tty.Fd()), newResizeReports()
 	fm.reader, err = watchTerminal(fm.stdInFd, fm.resized)
 	if err != nil {
@@ -50,8 +50,12 @@ func TestFmUndrainedTerminal(t *testing.T) {
 	if _, err := io.ReadFull(master, make([]byte, 512)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := master.WriteString("q"); err != nil {
-		t.Fatal(err)
+	// Each move draws, so that frames also wait behind the stalled one.
+	for _, key := range []string{"j", "j", "j", "q"} {
+		if _, err := master.WriteString(key); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 	select {
 	case <-done:
@@ -301,5 +305,95 @@ func TestFmNavigateWhileClipboardToolStalls(t *testing.T) {
 	x.forget()
 	x.send("yf")
 	x.waitFrame("second wait", has("Working..."))
+	x.send("\x1b")
+	x.waitFrame("the second stop", has("Stopped waiting"))
 	x.quit()
+}
+
+// Quitting or going to the parent does not drop what was asked for before,
+// and a failure keeps the file manager open to show it.
+func TestFmLeavingFinishesWork(t *testing.T) {
+	for _, keys := range []string{"pq", "phq", "xyq", "jxyq"} {
+		t.Run(keys, func(t *testing.T) {
+			src, shared := t.TempDir(), t.TempDir()
+			var clipboard strings.Builder
+			for _, name := range manyFiles(50) {
+				path := filepath.Join(src, name)
+				if err := os.WriteFile(path, make([]byte, 20000), 0644); err != nil {
+					t.Fatal(err)
+				}
+				clipboard.WriteString("copy\t" + path + "\n")
+			}
+			os.WriteFile(filepath.Join(shared, clipboardFileName), []byte(clipboard.String()), 0644)
+			read, release := slowReads(t, func(dir string) bool { return filepath.Base(dir) == "slow" })
+			x := startFmTerminalWith(t, read, shared, 12, 80, "slow/", "victim")
+			x.must(os.WriteFile(filepath.Join(x.path("slow"), "a"), nil, 0644))
+			x.must(os.WriteFile(filepath.Join(x.path("slow"), "b"), nil, 0644))
+			x.waitFrame("the clipboard", has("COPY 50 files", "victim"))
+			gone := ""
+			switch keys {
+			case "xyq":
+				gone = x.path("victim")
+				x.send("j")
+				x.waitFrame("the cursor on victim", cursorOn("victim"))
+			case "jxyq": // while the directory loads
+				gone = filepath.Join(x.path("slow"), "b")
+				x.send("l")
+				x.waitFrame("that it is loading", has("loading..."))
+			}
+			x.send(keys)
+			if keys == "jxyq" {
+				time.Sleep(100 * time.Millisecond)
+				release()
+			}
+			select {
+			case <-x.ended:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the file manager did not end")
+			}
+			if gone != "" {
+				if _, err := os.Lstat(gone); err == nil {
+					t.Error("the confirmed delete was dropped")
+				}
+				return
+			}
+			for _, name := range manyFiles(50) {
+				if info, err := os.Stat(x.path(name)); err != nil || info.Size() != 20000 {
+					t.Fatalf("the paste was cut short: %v", err)
+				}
+			}
+		})
+	}
+	shared := t.TempDir()
+	os.WriteFile(filepath.Join(shared, clipboardFileName), []byte("copy\t/no/such/file\n"), 0644)
+	x := startFmTerminalWith(t, nil, shared, 12, 80, "a")
+	x.waitFrame("the clipboard", has("COPY 1 file"))
+	x.send("pq")
+	x.waitFrame("the failure", has("Paste: "))
+	x.quit()
+}
+
+// Size calls that hang in one directory leave another its sizes.
+func TestFmStuckSizesElsewhere(t *testing.T) {
+	fm := fmTestManager(t, "", manyFiles(maxSizeReads)...)
+	release := make(chan struct{})
+	defer close(release)
+	for i, e := range fm.entries {
+		fm.entries[i] = &slowSizeEntry{DirEntry: e, started: make(chan struct{}), release: release}
+	}
+	fm.scheduleSizes()
+	fm.currentDir = t.TempDir()
+	if err := os.WriteFile(filepath.Join(fm.currentDir, "a"), []byte("12345"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	loadTestListing(fm)
+	fm.scheduleSizes()
+	select {
+	case size := <-fm.sizes.done:
+		fm.takeSizes(size)
+	case <-time.After(2 * time.Second):
+	}
+	if fm.totalFileSize != 5 {
+		t.Fatalf("%d bytes, want 5", fm.totalFileSize)
+	}
 }

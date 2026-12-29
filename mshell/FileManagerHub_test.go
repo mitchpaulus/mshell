@@ -404,6 +404,16 @@ func TestHubGoesAway(t *testing.T) {
 	}
 }
 
+// The bookmarks file has a directory on each line, so one with a line break
+// would come back as other bookmarks.
+func TestBookmarkLineBreak(t *testing.T) {
+	fm := &FileManager{rows: 20, cols: 80, currentDir: "/x\nb /etc"}
+	feedInput(fm, "ma")
+	if len(fm.share.contents.bookmarks) != 0 || fm.statusMsg == "" {
+		t.Fatalf("bookmarks %q, message %q", fm.share.contents.bookmarks, fm.statusMsg)
+	}
+}
+
 func TestReplaceFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file")

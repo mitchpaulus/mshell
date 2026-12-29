@@ -503,7 +503,7 @@ func (s *fmShare) edit(e shareEdit) bool {
 
 func (fm *FileManager) editShare(e shareEdit) {
 	if !fm.share.edit(e) {
-		fm.statusMsg = "Clipboard and bookmarks: too many unsaved changes. Edit skipped."
+		fm.fail("Clipboard and bookmarks: too many unsaved changes. Edit skipped.")
 	}
 }
 
@@ -621,7 +621,7 @@ func (fm *FileManager) shareReady() bool {
 func (fm *FileManager) clipboardPaths(paths []string) []string {
 	fit := slices.DeleteFunc(slices.Clone(paths), func(p string) bool { return strings.Contains(p, "\n") })
 	if len(fit) < len(paths) {
-		fm.statusMsg = "The clipboard cannot hold a name with a line break."
+		fm.fail("The clipboard cannot hold a name with a line break.")
 	}
 	return fit
 }

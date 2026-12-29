@@ -122,7 +122,7 @@ Next ==
 Spec ==
     /\ Init /\ [][Next]_vars
     /\ WF_vars(See) /\ WF_vars(Report) /\ WF_vars(Take)
-    /\ WF_vars(Read) /\ WF_vars(Rest) /\ WF_vars(Size)
+    /\ WF_vars(Read) /\ WF_vars(Rest)
 
 \* The listing shown is for the directory the pane is on.
 Matches == shownDir = dir
@@ -131,8 +131,9 @@ Matches == shownDir = dir
 Settled(d) ==
     <>[](dir = d) /\ <>[][~\E part \in Parts : Change(d, part)]_vars
 
-\* The listing then becomes right, if reading d ends. Reading some other
-\* directory may hang.
+\* The listing then becomes right, if reading d and its sizes ends. Reading
+\* some other directory may hang. The bounds on calls that hang at the same
+\* time (maxListingReads, maxSizeCalls) are left out.
 Convergence ==
-    \A d \in Dirs : WF_vars(Done(d)) /\ Settled(d) => <>[](shown = {})
+    \A d \in Dirs : WF_vars(Done(d)) /\ WF_vars(Size) /\ Settled(d) => <>[](shown = {})
 =========================================================================

@@ -2,6 +2,7 @@
 
 - [FileManager.tla](FileManager.tla): the event loop of one file manager.
 - [Responsiveness.tla](Responsiveness.tla) checks input progress with stalled output and background work.
+- [FileOps.tla](FileOps.tla) checks that leaving does not drop a paste, delete or other operation without a word.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
 - [Replies.tla](Replies.tla) checks what a pane can infer from a reply and when it may quit without a warning.
 - [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
@@ -17,8 +18,9 @@ It checks each model.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
 
 TLC checks finite models. It does not run the Go code or establish that the Go code implements each step.
-The tables below pair the new counterexamples with Go regression tests.
-Run those from `mshell/` with `go test -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile)'` on Linux.
+The tables below pair the counterexamples with Go regression tests.
+Run those from `mshell/` with `go test -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile|TerminalRead)'` on Linux.
+For each row, a named test was seen to fail with the mistake made in the Go code. Do the same for a new row.
 
 ## Event loop
 
@@ -29,13 +31,14 @@ The UI loop constructs complete frames and owns the input lexer.
 A readiness worker waits for the terminal, a writer sends the frames and two workers can make previews for different paths.
 The model treats those workers as one outstanding request for a given preview.
 
-| Mistake | What goes wrong |
-| --- | --- |
-| RedrawOnChange | The terminal shrinks and grows back before the UI looks. The size looks unchanged, so the damage stays. |
-| ReadAhead | The reader is reading again when a child gets the terminal, and takes the child's input. |
-| JoinWorker | A preview hangs, and so does leaving. |
-| KeepPreview | A preview made for the old size is shown at the new one. |
-| AcceptOld | A preview requested before a resize arrives after it and is kept. |
+| Mistake | What goes wrong | Go test |
+| --- | --- | --- |
+| RedrawOnChange | The terminal shrinks and grows back before the UI looks. The size looks unchanged, so the damage stays. | TestFmResizeRedraws |
+| ReadAhead | The worker reads the input itself. When a child has the terminal, that is the child's input. | None. Only the UI loop has code that reads. |
+| TrustReport | A child took the input that was reported, and the UI loop blocks in a read. | TestTerminalReadAfterChild |
+| JoinWorker | A preview hangs, and so does leaving. | TestFmStalledPreviewDoesNotBlockNewSelection |
+| KeepPreview | A preview made for the old size is shown at the new one. | TestFmResizeRemakesPreview |
+| AcceptOld | A preview requested before a resize arrives after it and is kept. | TestFmResizeDropsLatePreview |
 
 ### What the Go code must do
 
@@ -68,13 +71,37 @@ The model treats those workers as one outstanding request for a given preview.
 The writer can stall forever and the UI can replace the queued frame on every redraw.
 The job represents a dependency on a filesystem, preview or socket.
 It has no obligation to finish.
-The model checks that the UI can still handle a key and discard pending work on quit.
+The model checks that the UI can still handle a key, and that a quit does not wait for a job that only reads.
+Operations that a quit must not discard are in `FileOps`.
 It abstracts away type-ahead and the time allotted for terminal restoration and saving edits after the UI closes.
 
 | Mistake | What goes wrong | Go tests |
 | --- | --- | --- |
 | WaitForOutput | A full frame queue prevents dispatch. | TestFmUndrainedTerminal |
 | WaitForJob | A stalled service prevents dispatch. | TestFmSizeDoesNotBlockDrawing, TestFmStalledPreviewDoesNotBlockNewSelection, TestFmSilentUnixHub, TestFmReloadAndQuitWhileReadStuck, TestFmNavigateWhileClipboardToolStalls, TestFmCancelStalledBinding |
+
+## File operations
+
+[FileOps.tla](FileOps.tla) models a paste, a delete, a rename or a copy to the system clipboard, followed by a key to quit or go to the parent.
+The Go code is in `mshell/FileManagerJobs.go`.
+
+- `Kept`: only Escape or an error ends an operation early.
+- `Told`: when the file manager is gone, the operation is finished or the user saw why not.
+- `KeyProgress`: the queued key gets its turn if the disk answers. If it does not, Escape stops the wait.
+
+| Mistake | What goes wrong | Go test |
+| --- | --- | --- |
+| LeaveNow | `pq` quits before the paste is done, and says nothing. | TestFmLeavingFinishesWork |
+| LeaveWaiting | `xyq` typed while the directory loads quits without the delete. | TestFmLeavingFinishesWork |
+| QuitOnError | `pq` closes the screen on the error of the paste. | TestFmLeavingFinishesWork |
+
+What the Go code must do:
+
+- Quit and go to the parent at once only when what waits, and every key queued before, just moves around (`canLeave`).
+- Report every operation that was not done with `fail`, which holds a quit typed before the message was drawn.
+
+Left out: the end of the terminal or of the process, which stops an operation where it is,
+what the operation does to the files, and the question about a name that exists.
 
 ## Pane sync
 
@@ -85,12 +112,13 @@ Panes connect to it over a socket, send it edits, and get the new contents back.
 Idle panes wait on the socket. Joining retries a busy lock until the connection deadline or cancellation.
 Only the hub uses the file, which is there so that the contents outlive it.
 
-| Mistake | What goes wrong |
-| --- | --- |
-| NoGate | Two panes each start a hub, and one hub's save drops the other's edits. |
-| SaveLater | A pane shows an edit, the hub crashes, and the edit is gone. |
-| MissHubLoss | The hub crashes, and its panes never connect to the next one. |
-| NoResend | The hub crashes before saving an edit, and the pane does not send it again. |
+| Mistake | What goes wrong | Go test |
+| --- | --- | --- |
+| NoGate | Two panes each start a hub, and one hub's save drops the other's edits. | TestHubManyPanes |
+| SaveLater | A pane shows an edit, the hub crashes, and the edit is gone. | TestHubCannotSave |
+| MissHubLoss | The hub crashes, and its panes never connect to the next one. | TestHubKilled |
+| NoResend | The hub crashes before saving an edit, and the pane does not send it again. | TestHubKilled |
+| StayApart | A pane that gave up on hubs does not try again at the next edit. | TestHubCannotStart |
 
 ### What the Go code must do
 
@@ -109,7 +137,9 @@ Only the hub uses the file, which is there so that the contents outlive it.
 - **StopHub**: the hub finishes saving before it closes its socket, so two hubs never use the file at once.
   When a pane's connection closes, it joins again and sends the edits that were not confirmed.
   The hub also holds a lock of its own while it runs, so there is one at most even if someone removes its socket.
-  If hubs keep going away, or none can start, the pane says so, works on its own, and tries again at its next edit.
+  The hub stays for a moment after the last pane left. Otherwise panes that come and go quickly keep connecting to a hub that is stopping.
+- **GiveUp**: if hubs keep going away, or none can start, the pane says so, works on its own, and tries again at its next edit.
+  Until then it does not see what other panes do, so `Convergence` holds only for panes that did not give up.
 
 ### Replies and closing a pane
 
@@ -156,15 +186,15 @@ A report says that something changed, and whether names may have.
 If so the pane reads the directory again, and otherwise only the sizes of the files in view.
 Only Linux tells the two apart. Elsewhere every report is taken as a change of names.
 
-| Mistake | What goes wrong |
-| --- | --- |
-| WatchLate | A file appears after the read and before the watch starts, and is never shown. |
-| ClearLate | A file appears during a read, and its report is thrown away when the read ends. |
-| ShowAny | A slow read ends after the user has left, and replaces the listing of the new directory. |
-| OneRead | A read of a dead network drive hangs, and no other directory can be shown. |
-| NamesLate | A new file is reported before the watch says that names changed, so only sizes are read. |
-| SizesDuringRead | A file is written during a read, and the older size in that read replaces the new one. |
-| DeafRest | A file appears while the pane rests after a slow read, and is never shown. |
+| Mistake | What goes wrong | Go test |
+| --- | --- | --- |
+| WatchLate | A file appears after the read and before the watch starts, and is never shown. | TestFmChangesAroundRead |
+| ClearLate | A file appears during a read, and its report is thrown away when the read ends. | TestFmLateReads |
+| ShowAny | A slow read ends after the user has left, and replaces the listing of the new directory. | TestFmLateReads |
+| OneRead | A read of a dead network drive hangs, and no other directory can be shown. | TestFmLateReads |
+| NamesLate | A new file is reported before the watch says that names changed, so only sizes are read. | TestFmFollowsDirectory |
+| SizesDuringRead | A file is written during a read, and the older size in that read replaces the new one. | None. Linux reads the sizes again after every read, and elsewhere every report is taken as a change of names. |
+| DeafRest | A file appears while the pane rests after a slow read, and is never shown. | TestFmChangesAroundRead |
 
 ### What the Go code must do
 
@@ -188,7 +218,11 @@ A previewed folder has a watch of its own, and its preview is made again after a
 
 ### Assumptions behind the listing
 
-`Listing` assumes a watched change reaches the pane and that pending key sequences eventually finish.
+`Listing` assumes a watched change reaches the pane, that pending key sequences eventually finish,
+and that reading the directory shown and its sizes ends.
+Calls that hang elsewhere do not matter until there are too many of them:
+after 32 directory reads the pane says so and reads no other directory until one ends, and after 64 size calls it shows no new sizes.
+Within one directory, 8 size calls that hang keep the other sizes from being read.
 Two smaller models check the steps on either side of the read.
 
 `Watcher` follows events for the listing and preview through the kernel queue, a batch and the UI channels.

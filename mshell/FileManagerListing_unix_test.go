@@ -239,6 +239,30 @@ func TestFmSlowDirectory(t *testing.T) {
 	x.quit()
 }
 
+// A change right after a read, or during the rest after a slow one, shows.
+func TestFmChangesAroundRead(t *testing.T) {
+	var reads atomic.Int32
+	x := startFmTerminalWith(t, func(dir string) ([]os.DirEntry, error) {
+		entries, err := readFmDirectory(dir)
+		if filepath.Base(dir) == "dir" {
+			switch reads.Add(1) {
+			case 1:
+				os.WriteFile(filepath.Join(dir, "between"), nil, 0644)
+			case 2:
+				time.Sleep(400 * time.Millisecond)
+			}
+		}
+		return entries, err
+	}, "", 12, 80, "dir/")
+	x.waitFrame("dir", has("dir"))
+	x.send("l")
+	x.waitFrame("the file made after the read", has("between"))
+	time.Sleep(50 * time.Millisecond)
+	x.must(os.WriteFile(filepath.Join(x.path("dir"), "resting"), nil, 0644))
+	x.waitFrame("the file made during the rest", has("resting"))
+	x.quit()
+}
+
 // Leaving does not wait for a read that hangs.
 func TestFmQuitDuringSlowRead(t *testing.T) {
 	var slow atomic.Bool
@@ -248,6 +272,7 @@ func TestFmQuitDuringSlowRead(t *testing.T) {
 	slow.Store(true)
 	x.send("l")
 	x.waitFrame("that it is loading", has("loading..."))
+	x.send("j") // a move that waits for the entries is no reason to stay
 	x.quit()
 }
 

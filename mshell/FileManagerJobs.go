@@ -23,7 +23,7 @@ func fmWork[T any](fm *FileManager, work func(context.Context) T) (T, bool) {
 	select {
 	case fmJobSlots <- struct{}{}:
 	default:
-		fm.statusMsg = "Too many file operations are still waiting."
+		fm.fail("Too many file operations are still waiting.")
 		fm.cancelled = true
 		return zero, false
 	}
@@ -123,20 +123,56 @@ func (fm *FileManager) waitJob(done <-chan struct{}, ready func() bool) bool {
 	return false
 }
 
+// fail says why something the user asked for was not done. A quit that was
+// typed before the message is drawn does not close the screen on it.
+func (fm *FileManager) fail(message string) {
+	fm.statusMsg, fm.unseen = message, true
+}
+
+// loneOp is the op of a binding that is one key and one op.
+func (fm *FileManager) loneOp(key KeyCode) (op fmOp, ok bool) {
+	nodes := fm.bindingTable().tries[fmModeNormal].nodes
+	i, ok := nodes[0].next[key]
+	if !ok {
+		return op, false
+	}
+	e := nodes[i].entry
+	if e == nil || e.idleBefore != 0 || e.fn != nil || len(e.ops) != 1 || len(nodes[i].next) != 0 {
+		return op, false
+	}
+	return e.ops[0], true
+}
+
+// canLeave reports whether quitting or going to the parent may cut short
+// what is waiting: only when that, and every key queued behind it, just
+// moves around. Anything else the user asked for is finished first, or
+// stopped with Escape (formal-ver/file-manager/FileOps.tla).
+func (fm *FileManager) canLeave() bool {
+	if !fm.onlyMoving {
+		return false
+	}
+	for _, token := range fm.queued {
+		key, ok := keyOfToken(token)
+		if !ok {
+			return false
+		}
+		if op, ok := fm.loneOp(key); !ok || !op.isMove() {
+			return false
+		}
+	}
+	return true
+}
+
+// busyKey handles a key that need not wait for the command under way. The
+// others are queued.
 func (fm *FileManager) busyKey(key KeyCode) bool {
 	if fm.mode != fmModeNormal {
 		return false
 	}
-	nodes := fm.bindingTable().tries[fmModeNormal].nodes
-	i, ok := nodes[0].next[key]
-	if !ok {
+	op, ok := fm.loneOp(key)
+	if !ok || (op.ends() || op.kind == fmOpParent) && !fm.canLeave() {
 		return false
 	}
-	e := nodes[i].entry
-	if e == nil || e.idleBefore != 0 || e.fn != nil || len(e.ops) != 1 || len(nodes[i].next) != 0 {
-		return false
-	}
-	op := e.ops[0]
 	switch {
 	case op.ends():
 		fm.runOp(op, key)
@@ -171,7 +207,7 @@ func (fm *FileManager) fileOp(label string, work func(context.Context) error) bo
 	}
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
-			fm.statusMsg = label + ": " + err.Error()
+			fm.fail(label + ": " + err.Error())
 		}
 		return false
 	}

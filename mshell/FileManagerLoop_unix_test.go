@@ -237,6 +237,62 @@ func TestFmResizeRemakesPreview(t *testing.T) {
 	x.quit()
 }
 
+// A preview asked for before a resize and made after it is not shown.
+func TestFmResizeDropsLatePreview(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	orig := makePreview
+	makePreview = func(req previewRequest) ([]string, imagePreview) {
+		once.Do(func() {
+			close(started)
+			<-release
+		})
+		time.Sleep(50 * time.Millisecond) // long enough to draw the one before
+		return []string{fmt.Sprintf("for %d columns", req.maxCols)}, imagePreview{}
+	}
+	defer func() { makePreview = orig }()
+	x := startFmTerminal(t, 12, 80, "a")
+	<-started
+	x.forget()
+	x.resize(12, 100)
+	x.waitFrame("the new size", has("1 file"))
+	close(release)
+	x.waitDrawn("the new preview", has("for 100 columns"))
+	x.waitDrawn("only the new preview", not(has("for 80 columns")))
+	x.quit()
+}
+
+// A program given the terminal can take the input that was reported. The UI
+// loop must then not wait in a read.
+func TestTerminalReadAfterChild(t *testing.T) {
+	terminal, tty, err := pty.Open()
+	if err != nil {
+		t.Skip("cannot open a pseudo terminal:", err)
+	}
+	defer terminal.Close()
+	defer tty.Close()
+	r, err := watchTerminal(int(tty.Fd()), newResizeReports())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.stop()
+	r.ask <- struct{}{}
+	terminal.WriteString("x\n")
+	<-r.ready
+	tty.Read(make([]byte, 16))
+	back := make(chan struct{})
+	go func() {
+		r.read(make([]byte, 16))
+		close(back)
+	}()
+	select {
+	case <-back:
+	case <-time.After(time.Second):
+		terminal.WriteString("\n")
+		t.Fatal("the read waits for input")
+	}
+}
+
 // While a question waits for its answer the screen still follows the
 // window, with the question over it, and the answer is still taken.
 func TestFmResizeDuringQuestion(t *testing.T) {

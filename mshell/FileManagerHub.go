@@ -34,6 +34,10 @@ const hubProtocol = 1
 const (
 	hubStartTimeout = 5 * time.Second  // for a hub to say that it listens
 	hubFirstPane    = 10 * time.Second // for the first pane to connect
+	// hubLinger is how long the hub stays after the last pane left. A pane
+	// that connects just as it stops must join again, and gives up when that
+	// keeps happening, as it did when panes came and went quickly.
+	hubLinger = 100 * time.Millisecond
 	hubReady        = "ready"
 )
 
@@ -237,7 +241,7 @@ func (h *hub) serve(listener net.Listener) {
 			switch {
 			case e.left:
 				if delete(h.panes, e.pane); len(h.panes) == 0 {
-					return
+					unused = time.After(hubLinger)
 				}
 			case e.edit != nil:
 				h.apply(e.pane, *e.edit)
