@@ -8,9 +8,9 @@ package main
 // report from the directory's watch asks for one more read.
 
 import (
+	"bytes"
 	"os"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 )
@@ -40,7 +40,22 @@ type fmListing struct {
 	watcher *dirWatcher // nil when nothing is watched
 	watch   *dirWatch   // of dir, or of a directory above it
 	changed chan struct{}
+
+	// A directory that keeps changing, such as one with a growing log, is
+	// read again only after a rest that is longer the longer a read takes.
+	// asked is set when the user or an operation wants the read: that is
+	// never put off.
+	asked bool
+	after time.Time        // when the next read may start
+	rest  <-chan time.Time // that moment, when a read waits for it
 }
+
+// A rest is this many times as long as the read before it, so following one
+// directory takes at most a fifth of the time, up to maxListingRest.
+const (
+	listingRest    = 4
+	maxListingRest = 5 * time.Second
+)
 
 // listingRead is one read of a directory.
 type listingRead struct {
@@ -50,6 +65,7 @@ type listingRead struct {
 	err             error
 	inCloudSyncRoot bool
 	watch           *dirWatch // started for this read, or nil
+	took            time.Duration
 }
 
 // stopWatching stops watching the directories shown.
@@ -78,8 +94,41 @@ func (fm *FileManager) loadDirectory() {
 	fm.dropPreviews()
 	fm.folderStatesRequested = false
 	fm.takeHeldListing()
-	l.stale = true
+	l.stale, l.asked = true, true
 	fm.readListing()
+}
+
+// directoryChanged follows a report of the listing's watch. After writes
+// to files the entries are the same, and only sizes are read again.
+func (fm *FileManager) directoryChanged() {
+	l := &fm.listing
+	// During a read, the report can be of the watch that read started.
+	if l.watch.live(l.dir) && !l.reading[l.dir] && !l.watch.entries.Swap(false) {
+		fm.sizes.generation++
+		for name, size := range fm.entrySizes {
+			size.old = true
+			fm.entrySizes[name] = size
+		}
+		fm.previewUnsure = true
+		if fm.hasTerminal {
+			fm.refresh()
+		}
+		return
+	}
+	l.stale = l.dir != ""
+	fm.followListing()
+}
+
+// followListing reads the directory again after a change, now or once the
+// rest after the last read ends.
+func (fm *FileManager) followListing() {
+	l := &fm.listing
+	wait := time.Until(l.after)
+	if l.asked || wait <= 0 {
+		fm.readListing()
+	} else if l.stale && l.rest == nil {
+		l.rest = time.After(wait)
+	}
 }
 
 // leaveListing forgets the entries shown, to show something else.
@@ -87,6 +136,7 @@ func (fm *FileManager) leaveListing() {
 	l := &fm.listing
 	l.watch.stop()
 	l.dir, l.watch, l.err, l.loading, l.stale, l.want = "", nil, nil, false, false, ""
+	l.asked, l.after, l.rest = false, time.Time{}, nil
 	fm.showingWindowsVolumes = false
 	fm.inCloudSyncRoot = false
 	fm.entries = nil
@@ -107,7 +157,7 @@ func (fm *FileManager) readListing() {
 		l.changed = make(chan struct{}, 1)
 		l.reading = map[string]bool{}
 	}
-	l.stale = false
+	l.stale, l.asked, l.rest = false, false, nil
 	l.reading[l.dir] = true
 	dir, watcher, watched := l.dir, l.watcher, l.watch.live(l.dir)
 	done, changed, ended := l.done, l.changed, fm.ended
@@ -116,6 +166,7 @@ func (fm *FileManager) readListing() {
 		readDir = readFmDirectory
 	}
 	go func() {
+		start := time.Now()
 		read := listingRead{dir: dir}
 		// The watch starts before the read, so no change falls in between.
 		if !watched && watcher != nil {
@@ -124,6 +175,7 @@ func (fm *FileManager) readListing() {
 		read.entries, read.err = readDir(dir)
 		read.inCloudSyncRoot = isCloudSyncRoot(dir)
 		read.sizes = listingSizes(dir, read.entries)
+		read.took = time.Since(start)
 		select {
 		case done <- read:
 		case <-ended:
@@ -135,20 +187,50 @@ func (fm *FileManager) readListing() {
 // readFmDirectory reads the entries of a directory in the order they are
 // shown: directories first.
 func readFmDirectory(dir string) ([]os.DirEntry, error) {
-	entries, err := os.ReadDir(dir)
+	// os.ReadDir would sort by name first.
+	f, err := os.Open(dir)
 	if err != nil {
 		return nil, err
 	}
-	entries = filterIgnoredFileManagerEntries(entries)
-	sort.SliceStable(entries, func(i, j int) bool {
-		iDir := entries[i].IsDir()
-		jDir := entries[j].IsDir()
-		if iDir != jDir {
-			return iDir
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	return sortFmEntries(filterIgnoredFileManagerEntries(entries)), nil
+}
+
+// sortFmEntries gives entries in the order they are shown. The keys are
+// made once and lie in one array, so a comparison follows no pointers.
+func sortFmEntries(entries []os.DirEntry) []os.DirEntry {
+	type row struct {
+		start, end int
+		file       bool
+		entry      os.DirEntry
+	}
+	keys := make([]byte, 0, 32*len(entries))
+	rows := make([]row, len(entries))
+	for i, e := range entries {
+		start := len(keys)
+		keys = appendVersionKey(keys, e.Name())
+		rows[i] = row{start, len(keys), !e.IsDir(), e}
+	}
+	slices.SortFunc(rows, func(a, b row) int {
+		if a.file != b.file {
+			if b.file {
+				return -1
+			}
+			return 1
 		}
-		return VersionSortComparer(strings.ToLower(entries[i].Name()), strings.ToLower(entries[j].Name())) < 0
+		if c := bytes.Compare(keys[a.start:a.end], keys[b.start:b.end]); c != 0 {
+			return c
+		}
+		return strings.Compare(a.entry.Name(), b.entry.Name())
 	})
-	return entries, nil
+	for i := range rows {
+		entries[i] = rows[i].entry
+	}
+	return entries
 }
 
 // arriveListing takes a read that ended while the UI loop waited.
@@ -213,8 +295,8 @@ func (fm *FileManager) takeListing(read listingRead) {
 	fm.inCloudSyncRoot = read.inCloudSyncRoot
 	fm.entries = read.entries
 	fm.countEntries()
-	for path, size := range read.sizes {
-		fm.recordSize(path, size)
+	for name, size := range read.sizes {
+		fm.recordSize(name, entrySize{bytes: size})
 	}
 	fm.previewUnsure = true
 	if fm.searchActive {
@@ -229,7 +311,9 @@ func (fm *FileManager) takeListing(read listingRead) {
 	fm.clampCursor()
 	fm.offset = min(fm.offset, max(0, len(fm.entries)-fm.visibleRows()))
 	fm.adjustScroll()
-	fm.readListing()
+	// The watch rests by itself too, which is enough after a quick read.
+	l.after = time.Now().Add(min(listingRest*read.took, maxListingRest) - watchPause)
+	fm.followListing()
 }
 
 // hasNewFolder reports whether entries has a folder that old does not.
@@ -243,8 +327,10 @@ func hasNewFolder(old, entries []os.DirEntry) bool {
 	return slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.IsDir() && !known[e.Name()] })
 }
 
-// countEntries counts the entries for the directory summary.
+// countEntries counts the entries for the directory summary. The sizes known
+// are kept until they are read again.
 func (fm *FileManager) countEntries() {
+	sizes := fm.entrySizes
 	fm.resetEntrySizes()
 	for _, entry := range fm.entries {
 		if entry.IsDir() {
@@ -252,6 +338,11 @@ func (fm *FileManager) countEntries() {
 			continue
 		}
 		fm.fileCount++
+		if len(sizes) > 0 {
+			if size, known := sizes[entry.Name()]; known {
+				fm.recordSize(entry.Name(), entrySize{size.bytes, true})
+			}
+		}
 	}
 }
 

@@ -90,12 +90,19 @@ func (fm *FileManager) event(done <-chan struct{}) bool {
 		fm.takePreview(result)
 	case sizes := <-fm.sizes.done:
 		fm.takeSizes(sizes)
+	case <-fm.sizes.draw:
+		fm.sizes.draw = nil
+		if fm.sizes.undrawn && fm.hasTerminal {
+			fm.render()
+		}
 	case states := <-fm.folderStateChan:
 		fm.takeFolderStates(states)
 	case read := <-fm.listing.done:
 		fm.arriveListing(read)
 	case <-fm.listing.changed:
-		fm.listing.stale = fm.listing.dir != ""
+		fm.directoryChanged()
+	case <-fm.listing.rest:
+		fm.listing.rest = nil
 		fm.readListing()
 	case <-fm.share.newsChan():
 		fm.takeShare()
@@ -125,6 +132,7 @@ func (fm *FileManager) takeResize() {
 		return // takeTerminal asks for the size
 	}
 	fm.updateSize()
+	fm.output.redrawAll()
 	fm.refresh()
 }
 

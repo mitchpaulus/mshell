@@ -33,14 +33,23 @@ type dirWatch struct {
 	// nothing more, such as after the directory was removed.
 	ended atomic.Bool
 	stopped atomic.Bool
+	// entries is set, before the report, when entries came, went or changed
+	// name, or when the system does not say. Otherwise files were written.
+	entries atomic.Bool
 	// stopWatch ends the watch. released is closed once the system holds
 	// nothing open for it, or is nil when that is at once.
 	stopWatch func()
 	released  <-chan struct{}
 }
 
-// report says that the directory changed. A report not yet taken covers it.
+// report says that the directory changed.
 func (w *dirWatch) report() {
+	w.entries.Store(true)
+	w.send()
+}
+
+// send makes a report. One not yet taken covers it.
+func (w *dirWatch) send() {
 	if w.stopped.Load() {
 		return
 	}

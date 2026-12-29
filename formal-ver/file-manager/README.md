@@ -152,7 +152,9 @@ The Go code is in `mshell/FileManagerListing.go` and `mshell/DirWatch.go`.
 
 Each file manager watches the directories it shows, with the system's own directory watch.
 The hub has no part in this: a pane's watch also reports what other panes and other programs do.
-A report only says that something changed, and the pane then reads the directory again.
+A report says that something changed, and whether names may have.
+If so the pane reads the directory again, and otherwise only the sizes of the files in view.
+Only Linux tells the two apart. Elsewhere every report is taken as a change of names.
 
 | Mistake | What goes wrong |
 | --- | --- |
@@ -160,6 +162,9 @@ A report only says that something changed, and the pane then reads the directory
 | ClearLate | A file appears during a read, and its report is thrown away when the read ends. |
 | ShowAny | A slow read ends after the user has left, and replaces the listing of the new directory. |
 | OneRead | A read of a dead network drive hangs, and no other directory can be shown. |
+| NamesLate | A new file is reported before the watch says that names changed, so only sizes are read. |
+| SizesDuringRead | A file is written during a read, and the older size in that read replaces the new one. |
+| DeafRest | A file appears while the pane rests after a slow read, and is never shown. |
 
 ### What the Go code must do
 
@@ -169,6 +174,10 @@ A report only says that something changed, and the pane then reads the directory
 - **Change**: treat an error, lost events, or the end of a watch as a report, and start the watch again.
   Read once more after any number of reports, so a busy directory causes no queue.
   A watch rests for a tenth of a second after a report.
+- **See, Report**: note that names changed before reporting. After lost events, assume they did.
+- **Take**: after writes alone, read the sizes again, but during a read of the directory, read it once more.
+- **Rest**: after a slow read, wait up to four times as long as it took, and at most 5 seconds, before following a change.
+  A read the user or an operation asks for does not wait.
 - **Done**: drop a read of a directory that the pane has left.
   While a key sequence is pending, wait for it to end: it can put the cursor back by its position.
 - After **Go**, actions needing the entries can wait for the first read while the event loop continues.

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"time"
 )
 
 // Stat calls are independent of both directory reads and previews. A link
@@ -14,11 +15,26 @@ type fmSizes struct {
 	pending    map[string]bool
 	active     int
 	done       chan fmSize
+	// undrawn is set when a size changed since the last frame, and draw
+	// ends the wait for more sizes to draw with it.
+	undrawn bool
+	draw    <-chan time.Time
+}
+
+// sizeRenderInterval is how long arriving sizes wait to be drawn together.
+const sizeRenderInterval = 30 * time.Millisecond
+
+// entrySize is the size of a file in bytes, or -1 when it cannot be read.
+// One from before the directory was last read is shown until it is read
+// again, so a directory that keeps changing does not flicker.
+type entrySize struct {
+	bytes int64
+	old   bool
 }
 
 type fmSize struct {
 	generation uint64
-	path       string
+	name, path string
 	bytes      int64
 }
 
@@ -36,12 +52,15 @@ func readEntryBytes(entry os.DirEntry, path string) int64 {
 	return -1
 }
 
-func (fm *FileManager) recordSize(path string, size int64) {
-	fm.entrySizes[path] = size
-	fm.knownSizes++
-	if size > 0 {
-		fm.totalFileSize += size
+// recordSize keeps the size of a file, and reports whether it is news.
+func (fm *FileManager) recordSize(name string, size entrySize) bool {
+	last, known := fm.entrySizes[name]
+	fm.entrySizes[name] = size
+	if !known {
+		fm.knownSizes++
 	}
+	fm.totalFileSize += max(size.bytes, 0) - max(last.bytes, 0)
+	return !known || last.bytes != size.bytes
 }
 
 const maxSizeReads = 8
@@ -61,37 +80,43 @@ func (fm *FileManager) scheduleSizes() {
 		if entry.IsDir() {
 			continue
 		}
-		path := fm.selectedEntryPath(entry)
-		if _, known := fm.entrySizes[path]; known || s.pending[path] {
+		name := entry.Name()
+		if size, known := fm.entrySizes[name]; known && !size.old {
 			continue
 		}
+		if s.pending[string(fm.entryPath(name))] {
+			continue
+		}
+		path := fm.selectedEntryPath(entry)
 		s.pending[path] = true
 		s.active++
 		gen, done := s.generation, s.done
 		go func() {
-			done <- fmSize{gen, path, readEntryBytes(entry, path)}
+			done <- fmSize{gen, name, path, readEntryBytes(entry, path)}
 		}()
 	}
 }
 
 func (fm *FileManager) takeSizes(result fmSize) {
 	s := &fm.sizes
-	changed := false
 	for {
 		s.active--
 		// A reload invalidates the answer, but keep the slot for this path
 		// until the old call ends so one stuck link cannot use every slot.
 		delete(s.pending, result.path)
-		if result.generation == s.generation {
-			fm.recordSize(result.path, result.bytes)
-			changed = true
+		if result.generation == s.generation && fm.recordSize(result.name, entrySize{bytes: result.bytes}) {
+			s.undrawn = true
 		}
 		select {
 		case result = <-s.done:
 		default:
 			fm.scheduleSizes()
-			if changed && fm.hasTerminal {
+			switch {
+			case !s.undrawn || !fm.hasTerminal:
+			case s.active == 0:
 				fm.render()
+			case s.draw == nil:
+				s.draw = time.After(sizeRenderInterval)
 			}
 			return
 		}
@@ -107,8 +132,7 @@ func listingSizes(dir string, entries []os.DirEntry) map[string]int64 {
 	sizes := make(map[string]int64)
 	for _, e := range entries {
 		if !e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
-			path := filepath.Join(dir, e.Name())
-			sizes[path] = readEntryBytes(e, path)
+			sizes[e.Name()] = readEntryBytes(e, filepath.Join(dir, e.Name()))
 		}
 	}
 	return sizes

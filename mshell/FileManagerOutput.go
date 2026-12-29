@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"sync"
 	"time"
@@ -8,12 +9,16 @@ import (
 	"golang.org/x/term"
 )
 
+// fmFrame is one whole screen: text, with the image, which never changes
+// once made, drawn at split.
 type fmFrame struct {
-	before, image, text []byte
+	text  []byte
+	split int
+	image []byte
 }
 
 func (f fmFrame) write(out *os.File) error {
-	for _, part := range [][]byte{f.before, f.image, f.text} {
+	for _, part := range [...][]byte{f.text[:f.split], f.image, f.text[f.split:]} {
 		if len(part) != 0 {
 			if _, err := out.Write(part); err != nil {
 				return err
@@ -35,6 +40,13 @@ type fmOutput struct {
 	wake    chan struct{}
 	done    chan struct{}
 	expire  func()
+	// free are the text buffers of frames written or dropped. There are at
+	// most three: being drawn, waiting, and being written.
+	free [][]byte
+
+	// shown is a copy of the last frame handed over, to leave out one that
+	// is the same. Only the UI loop uses it.
+	shown fmFrame
 }
 
 func startFmOutput(tty *os.File) *fmOutput {
@@ -64,11 +76,18 @@ func startFmOutput(tty *os.File) *fmOutput {
 			if frame.write(out) != nil {
 				w.failed = true
 			}
+			if frame.text != nil {
+				w.mu.Lock()
+				w.free = append(w.free, frame.text)
+				w.mu.Unlock()
+			}
 		}
 	}()
 	return w
 }
 
+// writeFrame hands a frame to the writer, unless it is the one shown. The
+// frame's text is fm.screen, which gets another buffer.
 func (fm *FileManager) writeFrame(frame fmFrame) {
 	w := fm.output
 	if w == nil {
@@ -76,10 +95,32 @@ func (fm *FileManager) writeFrame(frame fmFrame) {
 		frame.write(fm.ttyOut)
 		return
 	}
+	if w.shown.same(frame) {
+		return
+	}
+	w.shown.text = append(w.shown.text[:0], frame.text...)
+	w.shown.split, w.shown.image = frame.split, frame.image
 	w.mu.Lock()
+	next := w.frame.text // never written, as this frame replaces it
+	if n := len(w.free); next == nil && n > 0 {
+		next, w.free = w.free[n-1], w.free[:n-1]
+	}
 	w.frame = frame
 	w.mu.Unlock()
+	fm.screen = *bytes.NewBuffer(next)
 	signalOnce(w.wake)
+}
+
+func (f fmFrame) same(g fmFrame) bool {
+	return f.split == g.split && len(f.image) == len(g.image) &&
+		(len(f.image) == 0 || &f.image[0] == &g.image[0]) && bytes.Equal(f.text, g.text)
+}
+
+// redrawAll makes the next frame drawn even if it is the one shown.
+func (w *fmOutput) redrawAll() {
+	if w != nil {
+		w.shown = fmFrame{}
+	}
 }
 
 func (fm *FileManager) control(sequence string) {

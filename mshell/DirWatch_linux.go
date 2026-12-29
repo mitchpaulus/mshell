@@ -130,7 +130,7 @@ func (w *dirWatcher) run() {
 			continue
 		}
 		for _, d := range hit {
-			d.report()
+			d.send()
 		}
 		time.Sleep(watchPause)
 	}
@@ -156,6 +156,9 @@ func (w *dirWatcher) take(buf []byte, hit []*dirWatch) []*dirWatch {
 		if mask&unix.IN_Q_OVERFLOW != 0 {
 			// Events were lost, of any directory.
 			for _, all := range w.watches {
+				for _, d := range all {
+					d.entries.Store(true)
+				}
 				add(all)
 			}
 			continue
@@ -163,6 +166,11 @@ func (w *dirWatcher) take(buf []byte, hit []*dirWatch) []*dirWatch {
 		if mask&(unix.IN_IGNORED|unix.IN_MOVE_SELF) != 0 {
 			for _, d := range w.watches[wd] {
 				d.ended.Store(true)
+			}
+		}
+		if mask&(unix.IN_MODIFY|unix.IN_CLOSE_WRITE) == 0 {
+			for _, d := range w.watches[wd] {
+				d.entries.Store(true)
 			}
 		}
 		add(w.watches[wd])

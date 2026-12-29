@@ -202,7 +202,7 @@ func TestFormatColumnSize(t *testing.T) {
 		{1 << 62, "4.0E"},
 	}
 	for _, c := range cases {
-		got := formatColumnSize(c.size)
+		got := string(appendColumnSize(nil, c.size))
 		if got != c.want {
 			t.Errorf("formatColumnSize(%d) = %q, want %q", c.size, got, c.want)
 		}
@@ -215,7 +215,7 @@ func TestFormatColumnSize(t *testing.T) {
 func TestSizeColorDiffersByUnit(t *testing.T) {
 	seen := map[string]string{}
 	for _, size := range []string{"556", "5.4K", "12M", "3.0G", "1.0T"} {
-		color := sizeColor(size)
+		color := sizeColor([]byte(size))
 		if other, ok := seen[color]; ok {
 			t.Errorf("sizeColor(%q) = sizeColor(%q)", size, other)
 		}
@@ -268,7 +268,7 @@ func TestEntrySize(t *testing.T) {
 	finishTestSizes(fm)
 	got := map[string]string{}
 	for _, entry := range fm.entries {
-		got[entry.Name()] = fm.entrySize(entry)
+		got[entry.Name()] = string(fm.appendEntrySize(nil, entry))
 	}
 	want := map[string]string{"a.txt": "2.0K", "sub": ""}
 	if !reflect.DeepEqual(got, want) {
@@ -426,18 +426,18 @@ func TestDirectorySummary(t *testing.T) {
 	// Outside Windows, sizes cost a stat call each, so the total waits until
 	// every file has been drawn.
 	if runtime.GOOS != "windows" {
-		if got, want := fm.directorySummary(), "1 directory, 2 files"; got != want {
+		if got, want := string(fm.appendDirectorySummary(nil)), "1 directory, 2 files"; got != want {
 			t.Fatalf("summary before drawing = %q, want %q", got, want)
 		}
 	}
 	finishTestSizes(fm)
-	if got, want := fm.directorySummary(), "1 directory, 2 files, 2.0 KiB"; got != want {
+	if got, want := string(fm.appendDirectorySummary(nil)), "1 directory, 2 files, 2.0 KiB"; got != want {
 		t.Fatalf("summary = %q, want %q", got, want)
 	}
 
 	fm.currentDir = t.TempDir()
 	loadTestListing(fm)
-	if got, want := fm.directorySummary(), "empty directory"; got != want {
+	if got, want := string(fm.appendDirectorySummary(nil)), "empty directory"; got != want {
 		t.Fatalf("empty summary = %q, want %q", got, want)
 	}
 }

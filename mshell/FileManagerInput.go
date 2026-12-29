@@ -877,10 +877,24 @@ func (fm *FileManager) writeLine(buf *bytes.Buffer) int {
 // fmModeHeadings head the help screen's list of each mode's bindings.
 var fmModeHeadings = [fmModeCount]string{"Browsing", "The prompt line", "The help screen"}
 
-// helpLines are the lines of the help screen: every binding in force, by
-// mode, and then every binding that is not, with the reason.
+// fmHelpText is the help screen's lines for one version of a keymap.
+type fmHelpText struct {
+	of      *keymap[*fmBindingEntry]
+	version int
+	lines   []string
+}
+
+// helpLines are the lines of the help screen. Every key there needs them.
 func (fm *FileManager) helpLines() []string {
-	entries := fm.bindingTable().entries
+	if km := fm.bindingTable(); fm.help.of != km || fm.help.version != km.version {
+		fm.help = fmHelpText{km, km.version, makeHelpLines(km.entries)}
+	}
+	return fm.help.lines
+}
+
+// makeHelpLines gives every binding in force, by mode, and then every
+// binding that is not, with the reason.
+func makeHelpLines(entries []*fmBindingEntry) []string {
 	width := 0
 	for _, e := range entries {
 		if e.inert == "" {

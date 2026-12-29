@@ -1,6 +1,7 @@
 package main
 
 import (
+	"sync/atomic"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -36,5 +37,22 @@ func TestDirWatchLastLargeBatch(t *testing.T) {
 	case <-changed:
 	case <-time.After(2 * time.Second):
 		t.Fatal("the last batch was never reported")
+	}
+}
+
+// A file that grows gets its new size without reading the directory again.
+func TestFmGrowingFile(t *testing.T) {
+	var reads atomic.Int32
+	x := startFmTerminalWith(t, func(dir string) ([]os.DirEntry, error) {
+		reads.Add(1)
+		return readFmDirectory(dir)
+	}, "", 12, 80, "a.log", "b")
+	x.waitFrame("the sizes", has("2 files, 6 B"))
+	before := reads.Load()
+	x.must(os.WriteFile(x.path("a.log"), make([]byte, 3000), 0644))
+	x.waitFrame("the new size", has("2.9 KiB"))
+	x.quit()
+	if n := reads.Load(); n != before {
+		t.Errorf("the directory was read %d more times", n-before)
 	}
 }

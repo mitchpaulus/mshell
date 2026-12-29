@@ -16,7 +16,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +37,8 @@ type previewRequest struct {
 	imageH int
 	// Width over height of one image pixel on screen.
 	pixelAspect float64
+	// maxCols is the most of a line that any preview pane can show.
+	maxCols int
 	// known is the stamp of the preview shown already, if there is one.
 	known previewStamp
 	// watcher is set to have a folder watched. The watch reports to changed.
@@ -161,7 +162,7 @@ func (fm *FileManager) cloudState(entry os.DirEntry) cloudFileState {
 		return cloudFileNotManaged
 	}
 	if entry.IsDir() {
-		if state, ok := fm.folderCloudStates[fm.selectedEntryPath(entry)]; ok {
+		if state, ok := fm.folderCloudStates[string(fm.entryPath(entry.Name()))]; ok {
 			return state
 		}
 	}
@@ -222,10 +223,9 @@ type FileManager struct {
 	folderStateChan       chan []folderState // what the worker found
 	folderStatesRequested bool // the current listing's folders were sent to the worker
 
-	// File sizes in bytes by path, -1 when the size cannot be read. Filled as
-	// entries are drawn, since sizes need a stat call per file outside
-	// Windows. Cached until the directory is reloaded.
-	entrySizes map[string]int64
+	// File sizes by name. Filled as entries are drawn, since sizes need a
+	// stat call per file outside Windows.
+	entrySizes map[string]entrySize
 
 	// Directory summary for the bottom row. The total size is shown only once
 	// every file's size is in entrySizes: always on Windows, where sizes come
@@ -268,6 +268,17 @@ type FileManager struct {
 	ttyOut *os.File // where TUI output goes (may differ from stdout)
 
 	output *fmOutput
+	// What drawing uses again for every frame, so it allocates nothing:
+	// the frame, a name being shortened, and a path (entryPath).
+	screen  bytes.Buffer
+	label   []byte
+	path    []byte
+	pathDir string // the directory in path, of pathLen bytes
+	pathLen int
+
+	// lower holds the entries' names in lower case (lowerNames).
+	lower fmLowerNames
+	help  fmHelpText
 	probe  []byte // terminal replies until DA1, nil after negotiation
 	sizes  fmSizes
 	queued []TerminalToken
@@ -559,7 +570,14 @@ var makePreview = func(req previewRequest) ([]string, imagePreview) {
 		lines, sixel := previewImage(req.path, req.imageW, req.imageH, req.pixelAspect)
 		return lines, imagePreview{sixel: sixel, imageW: req.imageW}
 	}
-	return computePreview(req.entry, req.path, req.maxLines, req.onlineOnly), imagePreview{}
+	lines := computePreview(req.entry, req.path, req.maxLines, req.onlineOnly)
+	if req.maxCols > 0 {
+		// A line can be a whole file. Every frame would measure all of it.
+		for i := range lines {
+			lines[i] = truncateMiddle(lines[i], req.maxCols)
+		}
+	}
+	return lines, imagePreview{}
 }
 
 // storageProviderStateLookupFactory creates the folder status lookup. Tests
@@ -698,7 +716,10 @@ func (fm *FileManager) schedulePreview() {
 		return
 	}
 	entry := fm.entries[fm.cursor]
-	path := fm.selectedEntryPath(entry)
+	path := fm.previewFor
+	if string(fm.entryPath(entry.Name())) != path {
+		path = fm.selectedEntryPath(entry)
+	}
 	fm.followPreview(path)
 
 	imageW, imageH := fm.imagePreviewSize()
@@ -724,6 +745,7 @@ func (fm *FileManager) schedulePreview() {
 		imageW:      imageW,
 		imageH:      imageH,
 		pixelAspect: fm.sixel.pixelAspect,
+		maxCols:     fm.cols,
 	}
 	if _, ok := fm.previewCache[path]; ok {
 		req.known = fm.previewStamps[path]
@@ -814,10 +836,10 @@ func (fm *FileManager) dropImagePreview(path string) {
 // selectedImage returns the sixel data to draw for the selected entry, or nil
 // if there is none or it was made for a different pane width.
 func (fm *FileManager) selectedImage() []byte {
-	if len(fm.entries) == 0 || fm.cursor >= len(fm.entries) {
+	if len(fm.previewImages) == 0 || fm.cursor >= len(fm.entries) {
 		return nil
 	}
-	image, ok := fm.previewImages[fm.selectedEntryPath(fm.entries[fm.cursor])]
+	image, ok := fm.previewImages[string(fm.entryPath(fm.entries[fm.cursor].Name()))]
 	if !ok {
 		return nil
 	}
@@ -858,7 +880,7 @@ func (fm *FileManager) loop() {
 // resetEntrySizes clears the size cache and the directory summary.
 func (fm *FileManager) resetEntrySizes() {
 	fm.sizes.generation++
-	fm.entrySizes = make(map[string]int64)
+	fm.entrySizes = make(map[string]entrySize)
 	fm.dirCount = 0
 	fm.fileCount = 0
 	fm.knownSizes = 0
@@ -893,6 +915,27 @@ func (fm *FileManager) selectedEntryPath(entry os.DirEntry) string {
 		return windowsVolumeRoot(entry.Name())
 	}
 	return filepath.Join(fm.currentDir, entry.Name())
+}
+
+// entryPath is selectedEntryPath in a buffer that the next call uses again.
+func (fm *FileManager) entryPath(name string) []byte {
+	if fm.showingWindowsVolumes {
+		fm.pathLen = 0
+		fm.path = append(append(fm.path[:0], name...), '\\')
+		return fm.path
+	}
+	if fm.pathLen == 0 || fm.pathDir != fm.currentDir {
+		fm.path, fm.pathDir = fm.path[:0], fm.currentDir
+		if fm.currentDir != "" {
+			fm.path = append(fm.path, filepath.Clean(fm.currentDir)...)
+			if !os.IsPathSeparator(fm.path[len(fm.path)-1]) {
+				fm.path = append(fm.path, filepath.Separator)
+			}
+		}
+		fm.pathLen = len(fm.path)
+	}
+	fm.path = append(fm.path[:fm.pathLen], name...)
+	return fm.path
 }
 
 func (fm *FileManager) showWindowsVolumes() {
@@ -964,6 +1007,7 @@ func (fm *FileManager) adjustScroll() {
 
 func (fm *FileManager) leftPaneWidth() int {
 	clipboard := &fm.share.contents.clipboard
+	clips := clipboard.cut.len()+clipboard.copy.len() > 0
 
 	maxLen := 0
 	visible := fm.visibleRows()
@@ -977,9 +1021,11 @@ func (fm *FileManager) leftPaneWidth() int {
 		if fm.entries[i].IsDir() {
 			nameLen++ // for '/'
 		}
-		entryPath := fm.selectedEntryPath(fm.entries[i])
-		if clipboard.cut.has(entryPath) || clipboard.copy.has(entryPath) {
-			nameLen += 2 // indent for clipboard entries
+		if clips {
+			path := fm.entryPath(name)
+			if clipboard.cut.hasBytes(path) || clipboard.copy.hasBytes(path) {
+				nameLen += 2 // indent for clipboard entries
+			}
 		}
 		if nameLen > maxLen {
 			maxLen = nameLen
@@ -1011,39 +1057,39 @@ func (fm *FileManager) showSizeColumn(leftW int, markerW int) bool {
 	return leftW-1-2-markerW-sizeCols >= minNameColsWithSize
 }
 
-// entrySize returns the formatted size of a file, or "" for a directory or a
-// file whose size cannot be read. Symbolic links show the size of their target.
-// On Windows the size comes from the directory listing, so reading it never
-// downloads a cloud only file.
-func (fm *FileManager) entrySize(entry os.DirEntry) string {
+// appendEntrySize appends the size of a file as the size column shows it, or
+// nothing for a directory or a file whose size cannot be read. Symbolic links
+// show the size of their target. On Windows the size comes from the directory
+// listing, so reading it never downloads a cloud only file.
+func (fm *FileManager) appendEntrySize(b []byte, entry os.DirEntry) []byte {
 	if entry.IsDir() {
-		return ""
+		return b
 	}
-	size, known := fm.entrySizes[fm.selectedEntryPath(entry)]
-	if !known || size < 0 {
-		return ""
+	size, known := fm.entrySizes[entry.Name()]
+	if !known || size.bytes < 0 {
+		return b
 	}
-	return formatColumnSize(size)
+	return appendColumnSize(b, size.bytes)
 }
 
-// directorySummary describes the current directory for the bottom row, such
+// appendDirectorySummary describes the current directory for the bottom row, such
 // as "3 directories, 12 files, 4.5 MiB". The total size is left off until
 // every file's size is known, so showing it never costs extra stat calls.
-func (fm *FileManager) directorySummary() string {
+func (fm *FileManager) appendDirectorySummary(b []byte) []byte {
 	if fm.showingWindowsVolumes {
-		return ""
+		return b
 	}
 	switch {
 	case fm.listing.loading:
-		return "loading..."
+		return append(b, "loading..."...)
 	case fm.busy:
-		return "Working... (Esc to cancel)"
-	case errors.Is(fm.listing.err, fs.ErrNotExist):
-		return "this directory does not exist"
+		return append(b, "Working... (Esc to cancel)"...)
+	case fm.listing.err != nil && errors.Is(fm.listing.err, fs.ErrNotExist):
+		return append(b, "this directory does not exist"...)
 	case fm.listing.err != nil:
-		return "cannot read this directory"
+		return append(b, "cannot read this directory"...)
 	case fm.dirCount == 0 && fm.fileCount == 0:
-		return "empty directory"
+		return append(b, "empty directory"...)
 	}
 	dirNoun := "directories"
 	if fm.dirCount == 1 {
@@ -1053,39 +1099,41 @@ func (fm *FileManager) directorySummary() string {
 	if fm.fileCount == 1 {
 		fileNoun = "file"
 	}
-	summary := fmt.Sprintf("%d %s, %d %s", fm.dirCount, dirNoun, fm.fileCount, fileNoun)
+	b = append(append(strconv.AppendInt(b, int64(fm.dirCount), 10), ' '), dirNoun...)
+	b = append(append(strconv.AppendInt(append(b, ", "...), int64(fm.fileCount), 10), ' '), fileNoun...)
 	if fm.fileCount > 0 && fm.knownSizes >= fm.fileCount {
-		summary += ", " + formatPreviewSize(fm.totalFileSize)
+		b = appendPreviewSize(append(b, ", "...), fm.totalFileSize)
 	}
-	return summary
+	return b
 }
 
-// formatColumnSize formats a byte count in at most four columns, like ls -h:
+// appendColumnSize formats a byte count in at most four columns, like ls -h:
 // bytes as a plain number, then K, M, G, T, P in powers of 1024, with one
 // decimal below 10.
-func formatColumnSize(size int64) string {
+func appendColumnSize(b []byte, size int64) []byte {
 	if size < 1024 {
-		return strconv.FormatInt(size, 10)
+		return strconv.AppendInt(b, size, 10)
 	}
 	value := float64(size)
-	for _, unit := range []string{"K", "M", "G", "T", "P", "E"} {
+	for _, unit := range []byte("KMGTPE") {
 		value /= 1024
 		// Move to the next unit where rounding would reach four digits.
-		if value < 999.5 || unit == "E" {
+		if value < 999.5 || unit == 'E' {
+			decimals := 0
 			if value < 9.95 {
-				return fmt.Sprintf("%.1f%s", value, unit)
+				decimals = 1
 			}
-			return fmt.Sprintf("%.0f%s", value, unit)
+			return append(strconv.AppendFloat(b, value, 'f', decimals, 64), unit)
 		}
 	}
-	return ""
+	return b
 }
 
-// sizeColor returns the color for a size from formatColumnSize, so each unit
+// sizeColor returns the color for a size from appendColumnSize, so each unit
 // stands out from the next: bytes are dim, then kilobytes plain, megabytes
 // cyan, gigabytes yellow, and anything larger magenta.
-func sizeColor(size string) string {
-	if size == "" {
+func sizeColor(size []byte) string {
+	if len(size) == 0 {
 		return "\033[39m"
 	}
 	switch size[len(size)-1] {
@@ -1103,54 +1151,91 @@ func sizeColor(size string) string {
 
 // truncateMiddle truncates s to maxRunes by replacing the middle with "..".
 func truncateMiddle(s string, maxRunes int) string {
-	maxRunes = max(maxRunes, 0)
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
+	start, end, cut := truncatedParts(s, maxRunes)
+	if !cut {
 		return s
 	}
-	if maxRunes <= 2 {
-		return string(runes[:maxRunes])
+	if end == len(s) && maxRunes <= 2 {
+		return s[:start]
 	}
-	// Split available space: more on the left
-	leftLen := (maxRunes - 2 + 1) / 2
-	rightLen := maxRunes - 2 - leftLen
-	return string(runes[:leftLen]) + ".." + string(runes[len(runes)-rightLen:])
+	return s[:start] + ".." + s[end:]
 }
 
-func (fm *FileManager) writeHighlightedName(buf *bytes.Buffer, name string, isDir bool, isCursor bool) {
-	if !fm.searchActive || len(fm.searchTerm) == 0 {
-		buf.WriteString(name)
+// truncatedParts gives what truncateMiddle keeps of s: s[:start] and
+// s[end:], and whether it leaves anything out.
+func truncatedParts[T string | []byte](s T, maxRunes int) (start, end int, cut bool) {
+	maxRunes = max(maxRunes, 0)
+	if len(s) <= maxRunes || runesLen(s, maxRunes) == len(s) {
+		return len(s), len(s), false
+	}
+	if maxRunes <= 2 {
+		return runesLen(s, maxRunes), len(s), true
+	}
+	// Split available space: more on the left
+	left := (maxRunes - 2 + 1) / 2
+	end = len(s)
+	for range maxRunes - 2 - left {
+		if s[end-1] < utf8.RuneSelf {
+			end--
+			continue
+		}
+		_, n := utf8.DecodeLastRune([]byte(s[max(0, end-utf8.UTFMax):end]))
+		end -= n
+	}
+	return runesLen(s, left), end, true
+}
+
+// runesLen is how many bytes the first n runes of s take, or all of s.
+func runesLen[T string | []byte](s T, n int) int {
+	i := 0
+	for ; n > 0 && i < len(s); n-- {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRune([]byte(s[i:min(len(s), i+utf8.UTFMax)]))
+		i += size
+	}
+	return i
+}
+
+// writeTruncated writes s as truncateMiddle gives it.
+func writeTruncated(buf *bytes.Buffer, s string, maxRunes int) {
+	start, end, cut := truncatedParts(s, maxRunes)
+	buf.WriteString(s[:start])
+	if cut && maxRunes > 2 {
+		buf.WriteString("..")
+		buf.WriteString(s[end:])
+	}
+}
+
+// spaces is written in parts by writeSpaces.
+const spaces = "                                                                "
+
+func writeSpaces(buf *bytes.Buffer, n int) {
+	for ; n > len(spaces); n -= len(spaces) {
+		buf.WriteString(spaces)
+	}
+	if n > 0 {
+		buf.WriteString(spaces[:n])
+	}
+}
+
+// writeHighlightedName writes a name with the first match of the search in it
+// highlighted.
+func (fm *FileManager) writeHighlightedName(buf *bytes.Buffer, name []byte, isDir bool, isCursor bool) {
+	start, end := -1, -1
+	if fm.searchActive && len(fm.searchTerm) > 0 {
+		start, end = matchLowered(name, fm.searchTerm)
+	}
+	if start < 0 {
+		buf.Write(name)
 		return
 	}
-
-	nameLower := strings.ToLower(name)
-	matchStart := strings.Index(nameLower, fm.searchTerm)
-	if matchStart < 0 {
-		buf.WriteString(name)
-		return
-	}
-
-	runes := []rune(name)
-	termRunes := utf8.RuneCountInString(fm.searchTerm)
-
-	// Find rune index of match start
-	runeIdx := 0
-	byteIdx := 0
-	for runeIdx < len(runes) && byteIdx < matchStart {
-		byteIdx += utf8.RuneLen(runes[runeIdx])
-		runeIdx++
-	}
-	matchRuneStart := runeIdx
-	matchRuneEnd := matchRuneStart + termRunes
-	if matchRuneEnd > len(runes) {
-		matchRuneEnd = len(runes)
-	}
-
-	// Write pre-match
-	buf.WriteString(string(runes[:matchRuneStart]))
+	buf.Write(name[:start])
 	// Highlight: yellow background
 	buf.WriteString("\033[33;1m")
-	buf.WriteString(string(runes[matchRuneStart:matchRuneEnd]))
+	buf.Write(name[start:end])
 	// Restore previous style
 	buf.WriteString("\033[22;39m")
 	if isDir {
@@ -1160,11 +1245,69 @@ func (fm *FileManager) writeHighlightedName(buf *bytes.Buffer, name string, isDi
 		buf.WriteString("\033[7m")
 	}
 	// Write post-match
-	buf.WriteString(string(runes[matchRuneEnd:]))
+	buf.Write(name[end:])
 }
 
+// matchLowered finds the first match of term, which is in lower case, in
+// name in lower case, and gives the bytes of name that it is, or -1.
+func matchLowered(name []byte, term string) (start, end int) {
+	ascii := true
+	for _, c := range name {
+		ascii = ascii && c < utf8.RuneSelf
+	}
+	if !ascii {
+		// Lower case can take another number of bytes.
+		at := strings.Index(strings.ToLower(string(name)), term)
+		if at < 0 {
+			return -1, -1
+		}
+		for start < at && start < len(name) {
+			_, n := utf8.DecodeRune(name[start:])
+			start += n
+		}
+		return start, start + runesLen(name[start:], utf8.RuneCountInString(term))
+	}
+next:
+	for start = 0; start+len(term) <= len(name); start++ {
+		for i := range len(term) {
+			c := name[start+i]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != term[i] {
+				continue next
+			}
+		}
+		return start, start + len(term)
+	}
+	return -1, -1
+}
+
+// writeMove moves the terminal's cursor to a row and column, from 1.
+func writeMove(buf *bytes.Buffer, row, col int) {
+	b := append(buf.AvailableBuffer(), "\033["...)
+	b = append(strconv.AppendInt(b, int64(row), 10), ';')
+	buf.Write(append(strconv.AppendInt(b, int64(col), 10), 'H'))
+}
+
+// appendCount appends how many files are cut or copied, for the header.
+func appendCount(b []byte, what string, n int) []byte {
+	if n == 0 {
+		return b
+	}
+	b = append(strconv.AppendInt(append(b, what...), int64(n), 10), " file"...)
+	if n != 1 {
+		b = append(b, 's')
+	}
+	return b
+}
+
+// render draws the whole screen. It runs for every key, so it allocates
+// nothing once its buffers have grown.
 func (fm *FileManager) render() {
-	var buf bytes.Buffer
+	buf := &fm.screen
+	buf.Reset()
+	fm.sizes.undrawn = false
 
 	// Hide the cursor, move it to top-left, clear screen
 	buf.WriteString("\033[?25l\033[H\033[2J")
@@ -1184,58 +1327,44 @@ func (fm *FileManager) render() {
 	}
 
 	clipboard := &fm.share.contents.clipboard
-
-	// Header row
-	headerDir := fm.currentDir
-	if fm.showingWindowsVolumes {
-		headerDir = "Windows volumes"
-	}
-	header := fmt.Sprintf(" %s@%s: %s", fm.username, fm.hostname, headerDir)
+	cuts, copies, selects := clipboard.cut.len(), clipboard.copy.len(), fm.selected.len()
 
 	// Clipboard status suffix
-	clipStatus := ""
-	if n := clipboard.cut.len(); n > 0 {
-		noun := "file"
-		if n != 1 {
-			noun = "files"
-		}
-		clipStatus = fmt.Sprintf(" CUT %d %s", n, noun)
-	}
-	if n := clipboard.copy.len(); n > 0 {
-		noun := "file"
-		if n != 1 {
-			noun = "files"
-		}
-		clipStatus += fmt.Sprintf(" COPY %d %s", n, noun)
-	}
-	if fm.selected.len() > 0 {
-		clipStatus += fmt.Sprintf(" SELECTED %d", fm.selected.len())
+	var clipBuf [96]byte
+	clipStatus := appendCount(clipBuf[:0], " CUT ", cuts)
+	clipStatus = appendCount(clipStatus, " COPY ", copies)
+	if selects > 0 {
+		clipStatus = strconv.AppendInt(append(clipStatus, " SELECTED "...), int64(selects), 10)
 	}
 
-	headerRunes := utf8.RuneCountInString(header)
-	clipStatusRunes := utf8.RuneCountInString(clipStatus)
-
+	// Header row
+	header := append(append(fm.label[:0], ' '), fm.username...)
+	header = append(append(append(header, '@'), fm.hostname...), ": "...)
+	if fm.showingWindowsVolumes {
+		header = append(header, "Windows volumes"...)
+	} else {
+		header = append(header, fm.currentDir...)
+	}
+	headerRunes := utf8.RuneCount(header)
+	if headerRunes+len(clipStatus) > fm.cols {
+		headerRunes = fm.cols - len(clipStatus)
+		header = truncateLabel(header, headerRunes)
+	}
 	buf.WriteString("\033[7m") // reverse video
-	if headerRunes+clipStatusRunes > fm.cols {
-		header = truncateMiddle(header, fm.cols-clipStatusRunes)
-		headerRunes = fm.cols - clipStatusRunes
-	}
-	buf.WriteString(header)
+	buf.Write(header)
+	fm.label = header
 	// Pad between header and clip status
-	pad := fm.cols - headerRunes - clipStatusRunes
-	if pad > 0 {
-		buf.WriteString(strings.Repeat(" ", pad))
-	}
-	if clipStatus != "" {
+	writeSpaces(buf, fm.cols-headerRunes-len(clipStatus))
+	if len(clipStatus) > 0 {
 		buf.WriteString("\033[36m") // cyan
-		buf.WriteString(clipStatus)
+		buf.Write(clipStatus)
 		buf.WriteString("\033[39m") // reset fg, keep reverse
 	}
 	buf.WriteString("\033[0m")
 
 	if fm.mode == fmModeHelp {
-		fm.renderHelp(&buf)
-		fm.drawBoxes(&buf)
+		fm.renderHelp(buf)
+		fm.drawBoxes(buf)
 		fm.writeFrame(fmFrame{text: buf.Bytes()})
 		return
 	}
@@ -1251,21 +1380,27 @@ func (fm *FileManager) render() {
 		// Left pane entry
 		if idx < len(fm.entries) {
 			entry := fm.entries[idx]
-			name := entry.Name()
-			if entry.IsDir() {
-				name += "/"
+			isDir := entry.IsDir()
+			name := append(fm.label[:0], entry.Name()...)
+			if isDir {
+				name = append(name, '/')
 			}
+			fm.label = name
 
-			entryPath := fm.selectedEntryPath(entry)
-			inCut := clipboard.cut.has(entryPath)
-			inCopy := clipboard.copy.has(entryPath)
+			inCut, inCopy, isSelected := false, false, false
+			if cuts+copies+selects > 0 {
+				path := fm.entryPath(entry.Name())
+				inCut = clipboard.cut.hasBytes(path)
+				inCopy = clipboard.copy.hasBytes(path)
+				isSelected = fm.selected.hasBytes(path)
+			}
 			inClip := inCut || inCopy
 			indent := 0
 			if inClip {
 				indent = 2
 			}
 
-			nameRunes := utf8.RuneCountInString(name)
+			nameRunes := utf8.RuneCount(name)
 
 			if idx == fm.cursor {
 				buf.WriteString("\033[7m") // reverse video for selected
@@ -1276,7 +1411,7 @@ func (fm *FileManager) render() {
 				// Paint the slot first so the selected row's highlight covers it,
 				// then draw the marker and jump to the name column. The jump keeps
 				// the name aligned however wide the terminal draws the marker.
-				buf.WriteString(strings.Repeat(" ", markerW))
+				writeSpaces(buf, markerW)
 				marker, color := cloudStateMarker(fm.cloudState(entry))
 				if marker != "" {
 					buf.WriteString("\033[2G")
@@ -1286,60 +1421,56 @@ func (fm *FileManager) render() {
 					buf.WriteString(marker)
 					buf.WriteString("\033[39m")
 				}
-				fmt.Fprintf(&buf, "\033[%dG", 1+markerW)
+				buf.WriteString("\033[")
+				buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(1+markerW), 10))
+				buf.WriteByte('G')
 			}
 
-			if inCut {
-				buf.WriteString("\033[31m") // red
-			} else if inCopy {
-				buf.WriteString("\033[32m") // green
-			} else if entry.IsDir() {
-				buf.WriteString("\033[34m") // blue for directories
+			nameColor := ""
+			switch {
+			case inCut:
+				nameColor = "\033[31m" // red
+			case inCopy:
+				nameColor = "\033[32m" // green
+			case isDir:
+				nameColor = "\033[34m" // blue for directories
 			}
+			buf.WriteString(nameColor)
 
 			availW := leftW - 1 - indent - markerW - sizeW // 1 for the space before the name
 			if availW < 0 {
 				availW = 0
 			}
 			if nameRunes > availW {
-				name = truncateMiddle(name, availW)
+				name = truncateLabel(name, availW)
 				nameRunes = availW
 			}
-			if fm.selected.has(entryPath) {
+			if isSelected {
 				// A selected entry is marked in the space before its name.
 				buf.WriteString("\033[35m*")
-				switch {
-				case inCut:
-					buf.WriteString("\033[31m")
-				case inCopy:
-					buf.WriteString("\033[32m")
-				case entry.IsDir():
-					buf.WriteString("\033[34m")
-				default:
-					buf.WriteString("\033[39m")
+				if nameColor == "" {
+					nameColor = "\033[39m"
 				}
+				buf.WriteString(nameColor)
 			} else {
-				buf.WriteString(" ")
+				buf.WriteByte(' ')
 			}
-			if indent > 0 {
-				buf.WriteString(strings.Repeat(" ", indent))
-			}
-			fm.writeHighlightedName(&buf, name, entry.IsDir(), idx == fm.cursor)
+			writeSpaces(buf, indent)
+			fm.writeHighlightedName(buf, name, isDir, idx == fm.cursor)
 			// Pad to leftW
-			padLeft := availW - nameRunes
-			if padLeft > 0 {
-				buf.WriteString(strings.Repeat(" ", padLeft))
-			}
+			writeSpaces(buf, availW-nameRunes)
 
 			if sizeW > 0 {
 				// Colored by unit on normal rows. The selected row is reverse
 				// video, where the name's color is the highlight, so leave it
 				// alone to keep the highlight one color across the row.
-				size := fm.entrySize(entry)
+				var sizeBuf [24]byte
+				size := fm.appendEntrySize(sizeBuf[:0], entry)
 				if idx != fm.cursor {
 					buf.WriteString(sizeColor(size))
 				}
-				fmt.Fprintf(&buf, "%*s", sizeW, size)
+				writeSpaces(buf, sizeW-len(size))
+				buf.Write(size)
 				if idx != fm.cursor {
 					buf.WriteString("\033[39m")
 				}
@@ -1349,7 +1480,7 @@ func (fm *FileManager) render() {
 				buf.WriteString("\033[0m")
 			}
 		} else {
-			buf.WriteString(strings.Repeat(" ", leftW))
+			writeSpaces(buf, leftW)
 		}
 
 		// Separator
@@ -1357,12 +1488,7 @@ func (fm *FileManager) render() {
 
 		// Right pane
 		if row < len(previewLines) {
-			line := previewLines[row]
-			lineRunes := utf8.RuneCountInString(line)
-			if lineRunes > rightW {
-				line = truncateMiddle(line, rightW)
-			}
-			buf.WriteString(line)
+			writeTruncated(buf, previewLines[row], rightW)
 		}
 	}
 
@@ -1371,10 +1497,9 @@ func (fm *FileManager) render() {
 	var frame fmFrame
 	if image := fm.selectedImage(); image != nil && !fm.popup && fm.question == nil {
 		buf.WriteString("\0337") // save cursor position
-		fmt.Fprintf(&buf, "\033[%d;%dH", imagePreviewRow, leftW+5)
+		writeMove(buf, imagePreviewRow, leftW+5)
 		// The immutable image can be several MiB. Hand it straight to the writer.
-		frame.before, frame.image = buf.Bytes(), image
-		buf = bytes.Buffer{}
+		frame.split, frame.image = buf.Len(), image
 		buf.WriteString("\0338") // restore cursor position
 	}
 
@@ -1384,31 +1509,41 @@ func (fm *FileManager) render() {
 	if fm.mode == fmModeInsert {
 		if fm.statusMsg != "" {
 			buf.WriteString("\r\n")
-			fm.writeStatus(&buf)
+			fm.writeStatus(buf)
 		}
 		buf.WriteString("\r\n")
-		cursorCol = fm.writeLine(&buf)
+		cursorCol = fm.writeLine(buf)
 	} else if fm.statusMsg != "" {
 		buf.WriteString("\r\n")
-		fm.writeStatus(&buf)
-	} else if summary := fm.directorySummary(); summary != "" {
-		buf.WriteString("\r\n")
-		summary = " " + summary
-		if utf8.RuneCountInString(summary) > fm.cols {
-			summary = string([]rune(summary)[:fm.cols])
+		fm.writeStatus(buf)
+	} else {
+		summary := fm.appendDirectorySummary(append(fm.label[:0], ' '))
+		fm.label = summary
+		if len(summary) > 1 {
+			buf.WriteString("\r\n\033[90m") // dim gray
+			buf.Write(summary[:runesLen(summary, fm.cols)])
+			buf.WriteString("\033[0m")
 		}
-		buf.WriteString("\033[90m") // dim gray
-		buf.WriteString(summary)
-		buf.WriteString("\033[0m")
 	}
 
-	fm.drawBoxes(&buf)
+	fm.drawBoxes(buf)
 	if cursorCol > 0 && fm.question == nil {
-		fmt.Fprintf(&buf, "\033[%d;%dH\033[?25h", fm.rows, cursorCol)
+		writeMove(buf, fm.rows, cursorCol)
+		buf.WriteString("\033[?25h")
 	}
 
 	frame.text = buf.Bytes()
 	fm.writeFrame(frame)
+}
+
+// truncateLabel is truncateMiddle in the label's own bytes.
+func truncateLabel(label []byte, maxRunes int) []byte {
+	start, end, cut := truncatedParts(label, maxRunes)
+	if !cut || maxRunes <= 2 {
+		return label[:start]
+	}
+	// At least three bytes are left out, so the dots fit in between.
+	return append(append(label[:start], ".."...), label[end:]...)
 }
 
 // writeStatus writes the status message, in one row.
@@ -1500,15 +1635,14 @@ func (fm *FileManager) getPreview() []string {
 		return nil
 	}
 
-	entry := fm.entries[fm.cursor]
-	path := fm.selectedEntryPath(entry)
-
-	if cached, ok := fm.previewCache[path]; ok {
+	if cached, ok := fm.previewCache[string(fm.entryPath(fm.entries[fm.cursor].Name()))]; ok {
 		return cached
 	}
 
-	return []string{" Loading..."}
+	return loadingPreview
 }
+
+var loadingPreview = []string{" Loading..."}
 
 func computePreview(entry os.DirEntry, path string, maxLines int, onlineOnly bool) []string {
 	// Reading a cloud only file would download it, which can take a long time
@@ -1518,19 +1652,10 @@ func computePreview(entry os.DirEntry, path string, maxLines int, onlineOnly boo
 	}
 
 	if entry.IsDir() {
-		subEntries, err := os.ReadDir(path)
+		subEntries, err := readFmDirectory(path)
 		if err != nil {
 			return []string{" (cannot read)"}
 		}
-		subEntries = filterIgnoredFileManagerEntries(subEntries)
-		sort.SliceStable(subEntries, func(i, j int) bool {
-			iDir := subEntries[i].IsDir()
-			jDir := subEntries[j].IsDir()
-			if iDir != jDir {
-				return iDir
-			}
-			return VersionSortComparer(strings.ToLower(subEntries[i].Name()), strings.ToLower(subEntries[j].Name())) < 0
-		})
 		var lines []string
 		for i, e := range subEntries {
 			if i >= maxLines {
@@ -1582,32 +1707,36 @@ func computePreview(entry os.DirEntry, path string, maxLines int, onlineOnly boo
 	}
 	defer f.Close()
 
-	probe := make([]byte, 512)
-	n, _ := f.Read(probe)
-	if n > 0 && bytes.ContainsRune(probe[:n], 0) {
-		return []string{" (binary file)"}
-	}
-
-	// Read the start of the file for the text preview. The pane shows at
-	// most a screen of lines, so there is no need to read more.
-	f.Seek(0, 0)
-	data, err := io.ReadAll(io.LimitReader(f, maxTextPreviewBytes))
-	if err != nil {
-		return []string{" (cannot read)"}
-	}
-
-	allLines := strings.Split(string(data), "\n")
-	var lines []string
-	for i, line := range allLines {
-		if i >= maxLines {
+	// Read the start of the file for the text preview, until there are
+	// enough lines. The pane shows at most a screen of them.
+	data := make([]byte, 0, 32<<10)
+	for newlines := 0; newlines < max(maxLines, 1) && len(data) < maxTextPreviewBytes; {
+		data = slices.Grow(data, 32<<10)
+		n, err := f.Read(data[len(data):min(cap(data), maxTextPreviewBytes)])
+		if len(data) == 0 && bytes.IndexByte(data[:min(n, 512)], 0) >= 0 {
+			return []string{" (binary file)"}
+		}
+		newlines += bytes.Count(data[len(data):len(data)+n], newline)
+		data = data[:len(data)+n]
+		if err == io.EOF {
 			break
 		}
+		if err != nil {
+			return []string{" (cannot read)"}
+		}
+	}
+
+	var lines []string
+	for more := true; more && len(lines) < maxLines; {
+		var line []byte
+		line, data, more = bytes.Cut(data, newline)
 		// Replace tabs with spaces for display
-		line = strings.ReplaceAll(line, "\t", "    ")
-		lines = append(lines, " "+line)
+		lines = append(lines, " "+strings.ReplaceAll(string(line), "\t", "    "))
 	}
 	return lines
 }
+
+var newline = []byte{'\n'}
 
 // maxTextPreviewBytes is the most read from a file for its text preview.
 const maxTextPreviewBytes = 1 << 20
@@ -1863,19 +1992,19 @@ func truncatePreviewLines(lines []string, maxLines int) []string {
 	return truncated
 }
 
-func formatPreviewSize(size int64) string {
-	if size < 1024 {
-		return fmt.Sprintf("%d B", size)
-	}
+func formatPreviewSize(size int64) string { return string(appendPreviewSize(nil, size)) }
 
-	value := float64(size)
-	for _, unit := range []string{"KiB", "MiB", "GiB", "TiB"} {
-		value /= 1024
-		if value < 1024 {
-			return fmt.Sprintf("%.1f %s", value, unit)
-		}
+func appendPreviewSize(b []byte, size int64) []byte {
+	if size < 1024 {
+		return append(strconv.AppendInt(b, size, 10), " B"...)
 	}
-	return fmt.Sprintf("%.1f PiB", value/1024)
+	value := float64(size) / 1024
+	units := "KMGTP"
+	for value >= 1024 && len(units) > 1 {
+		value, units = value/1024, units[1:]
+	}
+	b = append(strconv.AppendFloat(b, value, 'f', 1, 64), ' ', units[0])
+	return append(b, "iB"...)
 }
 
 // updateSearchLive follows the search line as it changes: the matches are
@@ -1918,11 +2047,46 @@ func (fm *FileManager) commitSearch(query string) {
 
 func (fm *FileManager) buildSearchMatches() {
 	fm.searchMatches = fm.searchMatches[:0]
-	for i, e := range fm.entries {
-		if strings.Contains(strings.ToLower(e.Name()), fm.searchTerm) {
-			fm.searchMatches = append(fm.searchMatches, i)
-		}
+	if fm.searchTerm == "" || strings.Contains(fm.searchTerm, "\x00") {
+		return
 	}
+	names := fm.lowerNames()
+	for i, at := 0, 0; ; {
+		found := strings.Index(names.text[at:], fm.searchTerm)
+		if found < 0 {
+			return
+		}
+		at += found
+		for names.ends[i] <= at {
+			i++
+		}
+		fm.searchMatches = append(fm.searchMatches, i)
+		at = names.ends[i]
+	}
+}
+
+// fmLowerNames are the names of entries in lower case, in one string that a
+// search scans once: each with a NUL after it, which no name has, at ends.
+type fmLowerNames struct {
+	entries []os.DirEntry // which ones
+	text    string
+	ends    []int
+}
+
+func (fm *FileManager) lowerNames() *fmLowerNames {
+	l := &fm.lower
+	if len(l.entries) == len(fm.entries) && (len(l.entries) == 0 || &l.entries[0] == &fm.entries[0]) {
+		return l
+	}
+	l.entries, l.ends = fm.entries, l.ends[:0]
+	var text strings.Builder
+	for _, e := range fm.entries {
+		text.WriteString(strings.ToLower(e.Name()))
+		text.WriteByte(0)
+		l.ends = append(l.ends, text.Len())
+	}
+	l.text = text.String()
+	return l
 }
 
 func (fm *FileManager) searchNext() {
@@ -2406,6 +2570,11 @@ type pathSet struct {
 
 func (s *pathSet) has(path string) bool {
 	_, ok := s.at[path]
+	return ok
+}
+
+func (s *pathSet) hasBytes(path []byte) bool {
+	_, ok := s.at[string(path)]
 	return ok
 }
 

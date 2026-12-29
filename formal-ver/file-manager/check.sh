@@ -73,6 +73,9 @@ mistake ListingMistakes Read WatchLate PROPERTY Convergence & pids="$pids $!"
 mistake ListingMistakes Done ClearLate PROPERTY Convergence & pids="$pids $!"
 mistake ListingMistakes Done ShowAny INVARIANT Matches & pids="$pids $!"
 mistake ListingMistakes Read OneRead PROPERTY Convergence & pids="$pids $!"
+mistake ListingMistakes See NamesLate PROPERTY Convergence & pids="$pids $!"
+mistake ListingMistakes Take SizesDuringRead PROPERTY Convergence & pids="$pids $!"
+mistake ListingMistakes Take DeafRest PROPERTY Convergence & pids="$pids $!"
 finish
 
 model PendingKeys & pids="$pids $!"
