@@ -81,7 +81,7 @@ func (w *dirWatcher) watch(dir string, changed chan<- struct{}) (*dirWatch, erro
 		return nil, &os.PathError{Op: "watch", Path: dir, Err: err}
 	}
 	d := &dirWatch{dir: dir, changed: changed}
-	d.stopWatch = func() { w.remove(int32(wd), d) }
+	d.stopWatch = func() { go w.remove(int32(wd), d) }
 	if ended {
 		d.ended.Store(true)
 		d.report()

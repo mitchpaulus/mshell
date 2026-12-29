@@ -3,11 +3,13 @@
 package main
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,21 +21,27 @@ func shortHubDir() (string, error) {
 	return dir, ensureHistoryDir(dir)
 }
 
-// lockFile takes the lock that is the file at path, and waits for it if it
+// lockFileContext takes the lock that is the file at path, and waits for it if it
 // is taken. The system releases it when the process ends.
-func lockFile(path string) (unlock func(), err error) {
+func lockFileContext(ctx context.Context, path string) (unlock func(), err error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err = unix.Flock(int(file.Fd()), unix.LOCK_EX)
+		err = unix.Flock(int(file.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
 			return func() { file.Close() }, nil
 		}
-		if err != unix.EINTR {
+		if err != unix.EINTR && err != unix.EWOULDBLOCK {
 			file.Close()
 			return nil, &os.PathError{Op: "lock", Path: path, Err: err}
+		}
+		select {
+		case <-ctx.Done():
+			file.Close()
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 }

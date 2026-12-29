@@ -52,6 +52,11 @@ func startFmTerminal(t *testing.T, rows, cols uint16, files ...string) *fmTermin
 // directories, or sharing with the hub for the files in shareDir.
 func startFmTerminalWith(t *testing.T, readDir func(string) ([]os.DirEntry, error), shareDir string, rows, cols uint16, files ...string) *fmTerminal {
 	t.Helper()
+	return startFmTerminalSession(t, readDir, shareDir, "", rows, cols, files...)
+}
+
+func startFmTerminalSession(t *testing.T, readDir func(string) ([]os.DirEntry, error), shareDir, bindings string, rows, cols uint16, files ...string) *fmTerminal {
+	t.Helper()
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
 	terminal, tty, err := pty.Open()
 	if err != nil {
@@ -60,12 +65,15 @@ func startFmTerminalWith(t *testing.T, readDir func(string) ([]os.DirEntry, erro
 	if err := pty.Setsize(terminal, &pty.Winsize{Rows: rows, Cols: cols}); err != nil {
 		t.Fatal(err)
 	}
-	fm := fmTestManager(t, "", files...)
+	fm := fmTestManager(t, bindings, files...)
 	fm.ttyOut, fm.stdInFd = tty, int(tty.Fd())
 	fm.rows, fm.cols = int(rows), int(cols)
 	fm.resized = newResizeReports()
 	fm.input = &StdinReaderState{array: make([]byte, 1024), read: fm.waitInput}
-	fm.reader = startTerminalReader(tty.Read)
+	fm.reader, err = watchTerminal(fm.stdInFd, fm.resized)
+	if err != nil {
+		t.Fatal(err)
+	}
 	fm.ended = make(chan struct{})
 	fm.previewChanged = make(chan struct{}, 1)
 	watcher, err := newDirWatcher()
@@ -74,7 +82,7 @@ func startFmTerminalWith(t *testing.T, readDir func(string) ([]os.DirEntry, erro
 	}
 	fm.listing.watcher = watcher
 	fm.listing.readDir = readDir
-	fm.loadDirectory()
+	loadTestListing(fm)
 	if shareDir != "" {
 		fm.share.link = startShareLink(func() (net.Conn, error) { return joinHub(shareDir) })
 	}
@@ -89,7 +97,7 @@ func startFmTerminalWith(t *testing.T, readDir func(string) ([]os.DirEntry, erro
 		}()
 		defer close(fm.ended)
 		defer fm.stopWatching()
-		defer close(fm.reader.ask)
+		defer fm.reader.stop()
 		if err := fm.takeTerminal(); err != nil {
 			t.Error(err)
 			return
@@ -219,7 +227,7 @@ func TestFmResizeRemakesPreview(t *testing.T) {
 	for i := range 50 {
 		fmt.Fprintf(&text, "line%02d\n", i)
 	}
-	if err := os.WriteFile(filepath.Join(x.fm.currentDir, "a"), []byte(text.String()), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(x.fm.startedIn, "a"), []byte(text.String()), 0644); err != nil {
 		t.Fatal(err)
 	}
 	x.send("\x1b[15~") // F5 reloads
@@ -241,7 +249,7 @@ func TestFmResizeDuringQuestion(t *testing.T) {
 	x.send("\x1b")
 	x.waitFrame("no question", func(f string) bool { return has("file17")(f) && !has("Confirm")(f) })
 	x.quit()
-	if _, err := os.Stat(filepath.Join(x.fm.currentDir, "file00")); err != nil {
+	if _, err := os.Stat(filepath.Join(x.fm.startedIn, "file00")); err != nil {
 		t.Fatalf("Escape did not keep the file: %v", err)
 	}
 }
@@ -297,7 +305,8 @@ func TestFmProcess(t *testing.T) {
 	})
 
 	x.waitDrawn("startup query", has("\x1b[c"))
-	x.send("\x1b[?62c")
+	x.send("j\x1b[?62c")
+	x.waitFrame("the key before DA1", cursorOn("file01"))
 	x.waitFrame("the first entries", func(f string) bool { return has("file07")(f) && !has("file08")(f) })
 	x.resize(20, 80)
 	x.waitFrame("more entries", func(f string) bool { return has("file17")(f) && !has("file18")(f) })

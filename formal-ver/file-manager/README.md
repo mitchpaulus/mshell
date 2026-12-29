@@ -1,6 +1,7 @@
 # File manager models
 
 - [FileManager.tla](FileManager.tla): the event loop of one file manager.
+- [Responsiveness.tla](Responsiveness.tla) checks input progress with stalled output and background work.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
 - [Replies.tla](Replies.tla) checks what a pane can infer from a reply and when it may quit without a warning.
 - [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
@@ -17,14 +18,16 @@ Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module a
 
 TLC checks finite models. It does not run the Go code or establish that the Go code implements each step.
 The tables below pair the new counterexamples with Go regression tests.
-Run those from `mshell/` with `go test -run 'Test(FmLateReadDuringCopy|DirWatchLastLargeBatch|HubConcurrentAnswers|HubCoalescedAnswer|HubCannotSave|HubLongHistoryPath|ReplaceFile)'` on Linux.
+Run those from `mshell/` with `go test -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile)'` on Linux.
 
 ## Event loop
 
 [FileManager.tla](FileManager.tla) models the event loop of the file manager, both built in and as `msh fm`.
 The Go code is in `mshell/FileManagerLoop.go`.
 
-There is one UI loop, which does all the drawing, one goroutine that reads the terminal, and one preview worker.
+The UI loop constructs complete frames and owns the input lexer.
+A readiness worker waits for the terminal, a writer sends the frames and two workers can make previews for different paths.
+The model treats those workers as one outstanding request for a given preview.
 
 | Mistake | What goes wrong |
 | --- | --- |
@@ -42,9 +45,9 @@ There is one UI loop, which does all the drawing, one goroutine that reads the t
 - **Redraw**: after a report, clear it, then query the size, then draw a full frame, even if the size is the same.
   In another order, a resize in between is missed.
   If the query fails, keep the last size.
-- **Receive, Dispatch**: the reader hands over what it read and waits.
-  The UI loop tells it to read again only after handling that, and only if it still has the terminal.
-  Leaving always starts from something read, so there is never a read to cancel.
+- **Receive, Dispatch**: the worker reports readiness without consuming bytes.
+  The UI reads only while it owns input and checks readiness again after a foreground command.
+  Terminal capability replies go through the same lexer as keys.
 - **Questions** wait in the same place as everything else, with the open question kept as UI state.
   Reading the terminal directly would stop redraws until the answer.
 - **Dispatch** must not wait for the preview worker, and a stream of other events must not keep a key waiting.
@@ -59,13 +62,27 @@ There is one UI loop, which does all the drawing, one goroutine that reads the t
 - Leaving for a reason other than input, such as a signal. That would need a way to cancel a read.
 - How long anything takes, errors from the terminal, and the Go code itself.
 
+## Stalled services
+
+[Responsiveness.tla](Responsiveness.tla) separates submitting a frame from writing it.
+The writer can stall forever and the UI can replace the queued frame on every redraw.
+The job represents a dependency on a filesystem, preview or socket.
+It has no obligation to finish.
+The model checks that the UI can still handle a key and discard pending work on quit.
+It abstracts away type-ahead and the time allotted for terminal restoration and saving edits after the UI closes.
+
+| Mistake | What goes wrong | Go tests |
+| --- | --- | --- |
+| WaitForOutput | A full frame queue prevents dispatch. | TestFmUndrainedTerminal |
+| WaitForJob | A stalled service prevents dispatch. | TestFmSizeDoesNotBlockDrawing, TestFmStalledPreviewDoesNotBlockNewSelection, TestFmSilentUnixHub, TestFmReloadAndQuitWhileReadStuck, TestFmNavigateWhileClipboardToolStalls, TestFmCancelStalledBinding |
+
 ## Pane sync
 
 The Go code is in `mshell/FileManagerShare.go`, the pane's side, and `mshell/FileManagerHub.go`.
 
 One background process, the hub, holds the clipboard and the bookmarks.
 Panes connect to it over a socket, send it edits, and get the new contents back.
-Everything waits on a socket or a lock, so nothing polls.
+Idle panes wait on the socket. Joining retries a busy lock until the connection deadline or cancellation.
 Only the hub uses the file, which is there so that the contents outlive it.
 
 | Mistake | What goes wrong |
@@ -123,7 +140,8 @@ The actual file and messages hold the current contents.
 
 - Replay can still repeat a saved edit after another pane has changed the same path.
   The checks establish which edits reached disk, with no guarantee of exactly-once delivery.
-- A hub can hang without stopping. Panes keep working, but do not see each other's edits.
+- A hub can hang without stopping. A pane times out an unanswered initial snapshot or outstanding edit and reconnects.
+  Pending edits are bounded by count and memory.
 - File replacement and socket addresses depend on the OS.
   `TestReplaceFile` checks that a save leaves an unrelated sibling file alone.
   `TestHubLongHistoryPath` checks sharing and isolation when only the socket moves to a shorter path.
@@ -153,7 +171,9 @@ A report only says that something changed, and the pane then reads the directory
   A watch rests for a tenth of a second after a report.
 - **Done**: drop a read of a directory that the pane has left.
   While a key sequence is pending, wait for it to end: it can put the cursor back by its position.
-- After **Go**, the UI loop waits up to a quarter of a second for the read, so that keys typed ahead find the new listing.
+- After **Go**, actions needing the entries can wait for the first read while the event loop continues.
+  Parent navigation, reload and quit can run immediately.
+  Size results belong to a listing generation and only update its cache.
 
 A previewed folder has a watch of its own, and its preview is made again after a report.
 

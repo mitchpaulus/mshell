@@ -7,6 +7,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -58,16 +59,24 @@ func hubSocketPath(dir string) (string, error) {
 	return filepath.Join(short, fmt.Sprintf("%x", id[:16])), nil
 }
 
+func lockFile(path string) (func(), error) {
+	return lockFileContext(context.Background(), path)
+}
+
 // ----- Joining -----
 
 // joinHub connects to the hub for the files in dir, and starts it if there
 // is none. A lock makes this one step, so two panes do not both start one.
 func joinHub(dir string) (net.Conn, error) {
+	return joinHubContext(context.Background(), dir)
+}
+
+func joinHubContext(ctx context.Context, dir string) (net.Conn, error) {
 	dir, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	unlock, err := lockFile(filepath.Join(dir, "fm-join.lock"))
+	unlock, err := lockFileContext(ctx, filepath.Join(dir, "fm-join.lock"))
 	if err != nil {
 		return nil, err
 	}
@@ -76,17 +85,21 @@ func joinHub(dir string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if conn, err := net.Dial("unix", socket); err == nil {
+	dial := net.Dialer{Timeout: time.Second}
+	if conn, err := dial.DialContext(ctx, "unix", socket); err == nil {
 		return conn, nil
 	}
-	if err := startHub(dir); err != nil {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := startHub(ctx, dir); err != nil {
 		return nil, fmt.Errorf("cannot start the process that shares them between panes: %w", err)
 	}
-	return net.Dial("unix", socket)
+	return dial.DialContext(ctx, "unix", socket)
 }
 
 // startHub starts a hub process, and waits until it listens.
-func startHub(dir string) error {
+func startHub(ctx context.Context, dir string) error {
 	exe, err := hubExecutable()
 	if err != nil {
 		return err
@@ -119,6 +132,8 @@ func startHub(dir string) error {
 			return errors.New("it stopped")
 		}
 		return errors.New(line)
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-time.After(hubStartTimeout):
 		hub.Process.Kill()
 		return errors.New("it does not answer")
@@ -183,6 +198,7 @@ type hub struct {
 // hubPane is the hub's side of a connection.
 type hubPane struct {
 	conn net.Conn
+	left chan struct{}
 	wake chan struct{} // holds one report that there is something to send
 
 	mu      sync.Mutex
@@ -244,7 +260,7 @@ func (h *hub) accept(listener net.Listener) {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		p := &hubPane{conn: conn, wake: make(chan struct{}, 1)}
+		p := &hubPane{conn: conn, left: make(chan struct{}), wake: make(chan struct{}, 1)}
 		go p.write(h.stopped)
 		go h.read(p)
 	}
@@ -273,6 +289,7 @@ func (h *hub) read(p *hubPane) {
 		h.send(hubEvent{pane: p, edit: &edit})
 	}
 	p.conn.Close()
+	close(p.left)
 	h.send(hubEvent{pane: p, left: true})
 }
 
@@ -315,6 +332,8 @@ func (p *hubPane) write(stopped chan struct{}) {
 		select {
 		case <-stopped:
 			return
+		case <-p.left:
+			return
 		case <-p.wake:
 		}
 		p.mu.Lock()
@@ -322,6 +341,7 @@ func (p *hubPane) write(stopped chan struct{}) {
 		head := appendString(binary.AppendUvarint(nil, p.handled), p.problem)
 		p.encoded, p.problem = nil, ""
 		p.mu.Unlock()
+		p.conn.SetWriteDeadline(time.Now().Add(hubReplyTimeout))
 		if encoded != nil && writeShareFrame(p.conn, head, encoded) != nil {
 			return
 		}

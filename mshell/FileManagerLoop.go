@@ -5,7 +5,7 @@ package main
 //
 // Only the UI loop, the goroutine that runs the file manager, changes its
 // state and draws. Other goroutines send it what they have, and it takes
-// that in waitInput, the one place where it waits.
+// that in event, while waiting for input or a command.
 
 import (
 	"bytes"
@@ -15,68 +15,105 @@ import (
 	"golang.org/x/term"
 )
 
-type terminalRead struct {
-	n   int
-	err error
-}
-
-// terminalReader reads the terminal in a goroutine, so the UI loop can wait
-// for other things meanwhile. It reads only when asked, once for each time,
-// and the UI loop asks only in waitInput. So nothing is reading while the UI
-// loop does anything else, such as giving the terminal to an editor.
+// The worker waits for readiness only. The UI authorizes each actual read.
+// Idle waits are interruptible, including when a job finishes before a key.
 type terminalReader struct {
-	ask  chan []byte // the buffer to read into; closed at the end
-	done chan terminalRead
+	ask     chan struct{}
+	ready   chan struct{}
+	waiting bool
+	read    func([]byte) (int, error)
+	stop    func()
 }
 
-func startTerminalReader(read func([]byte) (int, error)) *terminalReader {
-	r := &terminalReader{ask: make(chan []byte), done: make(chan terminalRead, 1)}
+func startTerminalReader(wait func() bool, read func([]byte) (int, error), stop, cleanup func()) *terminalReader {
+	r := &terminalReader{ask: make(chan struct{}, 1), ready: make(chan struct{}, 1), read: read}
 	go func() {
-		for buf := range r.ask {
-			n, err := read(buf)
-			r.done <- terminalRead{n, err}
+		defer cleanup()
+		for range r.ask {
+			if !wait() {
+				return
+			}
+			r.ready <- struct{}{}
 		}
 	}()
+	r.stop = func() {
+		stop()
+		close(r.ask)
+	}
 	return r
 }
 
-// waitInput waits for input from the terminal and reads it into buf. It
-// handles everything else that happens until then. The lexer reads through
-// it, so that includes the wait for the answer to a question, and for the
-// rest of a key's sequence.
 func (fm *FileManager) waitInput(buf []byte) (int, error) {
-	fm.reader.ask <- buf
 	for {
-		select {
-		case r := <-fm.reader.done:
-			return r.n, r.err
-		case <-fm.resized:
-			fm.takeResize()
-		case result := <-fm.previewChan:
-			fm.takePreview(result)
-		case states := <-fm.folderStateChan:
-			fm.takeFolderStates(states)
-		case read := <-fm.listing.done:
-			fm.arriveListing(read)
-		case <-fm.listing.changed:
-			fm.listing.stale = fm.listing.dir != ""
-			fm.readListing()
-		case <-fm.share.newsChan():
-			fm.takeShare()
-			if fm.hasTerminal {
-				fm.refresh()
+		if fm.event(nil) {
+			if n, err := fm.reader.read(buf); n != 0 || err != nil {
+				return n, err
 			}
-		case <-fm.previewChanged:
-			fm.previewUnsure = true
-			fm.schedulePreview()
 		}
 	}
+}
+
+// event handles one notification and reports whether the terminal is ready.
+// A key already waiting takes precedence over another redraw.
+func (fm *FileManager) event(done <-chan struct{}) bool {
+	r := fm.reader
+	if !r.waiting {
+		r.waiting = true
+		r.ask <- struct{}{}
+	}
+	select {
+	case <-r.ready:
+		r.waiting = false
+		return true
+	default:
+	}
+	select {
+	case <-r.ready:
+		r.waiting = false
+		return true
+	case <-done:
+	case <-fm.quoteLimit:
+		fm.quoteLimit = nil
+		fm.cancelled = true
+	case <-fm.jobNotice:
+		fm.jobNotice, fm.busy = nil, true
+		fm.refresh()
+	case name := <-fm.userNameReady:
+		fm.userNameReady = nil
+		if name != "" && name != fm.username {
+			fm.username = name
+			fm.render()
+		}
+	case <-fm.resized:
+		fm.takeResize()
+	case result := <-fm.previewChan:
+		fm.takePreview(result)
+	case sizes := <-fm.sizes.done:
+		fm.takeSizes(sizes)
+	case states := <-fm.folderStateChan:
+		fm.takeFolderStates(states)
+	case read := <-fm.listing.done:
+		fm.arriveListing(read)
+	case <-fm.listing.changed:
+		fm.listing.stale = fm.listing.dir != ""
+		fm.readListing()
+	case <-fm.share.newsChan():
+		fm.takeShare()
+		if fm.hasTerminal {
+			fm.refresh()
+		}
+	case <-fm.previewChanged:
+		fm.previewUnsure = true
+		fm.schedulePreview()
+	}
+	return false
 }
 
 // refresh draws the screen, and asks for what it is missing.
 func (fm *FileManager) refresh() {
 	fm.schedulePreview()
 	fm.scheduleFolderStates()
+	fm.scheduleSizes()
 	fm.render()
 }
 
@@ -111,8 +148,11 @@ func (fm *FileManager) updateSize() {
 // since it was asked for.
 func (fm *FileManager) takePreview(result previewResult) {
 	path := result.path
-	current := result.gen == fm.previewGen
-	if current && path == fm.previewFor && result.watch != nil {
+	current := result.gen == fm.previewGen && path == fm.previewFor && result.serial >= fm.previewShown
+	if current {
+		fm.previewShown = result.serial
+	}
+	if current && result.watch != nil {
 		fm.previewWatch.stop()
 		fm.previewWatch = result.watch
 	} else {

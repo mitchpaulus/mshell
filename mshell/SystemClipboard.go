@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os/exec"
 	"runtime"
@@ -8,6 +9,10 @@ import (
 )
 
 func writeSystemClipboard(text string) error {
+	return writeSystemClipboardContext(context.Background(), text)
+}
+
+func writeSystemClipboardContext(ctx context.Context, text string) error {
 	candidates := systemClipboardCommands()
 	if len(candidates) == 0 {
 		return fmt.Errorf("no clipboard tool available for this platform")
@@ -19,7 +24,7 @@ func writeSystemClipboard(text string) error {
 			lastErr = err
 			continue
 		}
-		proc := exec.Command(c.cmd, c.args...)
+		proc := exec.CommandContext(ctx, c.cmd, c.args...)
 		proc.Stdin = strings.NewReader(text)
 		if err := proc.Run(); err != nil {
 			lastErr = err

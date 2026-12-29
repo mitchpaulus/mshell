@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-func (x *fmTerminal) path(name string) string { return filepath.Join(x.fm.listing.dir, name) }
+func (x *fmTerminal) path(name string) string { return filepath.Join(x.fm.startedIn, name) }
 
 func (x *fmTerminal) must(err error) {
 	x.t.Helper()
@@ -105,7 +105,7 @@ func TestFmDirectoryComesBack(t *testing.T) {
 // the cursor by the time it is accepted.
 func TestFmRenameKeepsEntry(t *testing.T) {
 	x := startFmTerminal(t, 20, 80, "a", "b")
-	dir := x.fm.listing.dir
+	dir := x.fm.startedIn
 	x.send("r")
 	x.waitFrame("the prompt", has("rename: a"))
 	x.must(os.Remove(x.path("a")))
@@ -189,6 +189,7 @@ func TestFmLateReads(t *testing.T) {
 		t.Fatalf("not loading: %v", names(fm))
 	}
 	feedInput(fm, "h")
+	fm.takeListing(<-fm.listing.done)
 	if fm.currentName() != "slow" {
 		t.Fatalf("back on %q", fm.currentName())
 	}
@@ -267,7 +268,7 @@ func TestFmSharesClipboard(t *testing.T) {
 	b.send(";")
 	b.waitFrame("the question", has("  b  /before"))
 	a.send("mx")
-	b.waitFrame("the bookmark", has("  x  "+a.fm.listing.dir))
+	b.waitFrame("the bookmark", has("  x  "+a.fm.startedIn))
 	b.send("x")
 	b.waitFrame("the bookmarked directory", has("stays"))
 
@@ -277,7 +278,7 @@ func TestFmSharesClipboard(t *testing.T) {
 	b.waitFrame("the copy", has("COPY 1 file"))
 	b.quit()
 	waitHubEnd(t, shared)
-	dir := a.fm.listing.dir
+	dir := a.fm.startedIn
 	if got := fileText(t, shared, clipboardFileName); got != "copy\t"+dir+"/stays\n" {
 		t.Errorf("clipboard file %q", got)
 	}

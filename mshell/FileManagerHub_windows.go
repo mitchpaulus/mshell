@@ -3,11 +3,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/windows"
 )
@@ -29,17 +31,29 @@ func shortHubDir() (string, error) {
 	return dir, nil
 }
 
-// lockFile takes the lock that is the file at path, and waits for it if it
+// lockFileContext takes the lock that is the file at path, and waits for it if it
 // is taken. The system releases it when the process ends.
-func lockFile(path string) (unlock func(), err error) {
+func lockFileContext(ctx context.Context, path string) (unlock func(), err error) {
 	file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, err
 	}
 	handle := windows.Handle(file.Fd())
-	if err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, new(windows.Overlapped)); err != nil {
-		file.Close()
-		return nil, &os.PathError{Op: "lock", Path: path, Err: err}
+	for {
+		err := windows.LockFileEx(handle, windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, new(windows.Overlapped))
+		if err == nil {
+			break
+		}
+		if err != windows.ERROR_LOCK_VIOLATION {
+			file.Close()
+			return nil, &os.PathError{Op: "lock", Path: path, Err: err}
+		}
+		select {
+		case <-ctx.Done():
+			file.Close()
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
 	}
 	return func() {
 		// Closing also unlocks it, but not always at once.

@@ -32,6 +32,7 @@ type dirWatch struct {
 	// ended is set, before the report that says so, when the watch reports
 	// nothing more, such as after the directory was removed.
 	ended atomic.Bool
+	stopped atomic.Bool
 	// stopWatch ends the watch. released is closed once the system holds
 	// nothing open for it, or is nil when that is at once.
 	stopWatch func()
@@ -40,6 +41,9 @@ type dirWatch struct {
 
 // report says that the directory changed. A report not yet taken covers it.
 func (w *dirWatch) report() {
+	if w.stopped.Load() {
+		return
+	}
 	select {
 	case w.changed <- struct{}{}:
 	default:
@@ -48,14 +52,14 @@ func (w *dirWatch) report() {
 
 // stop ends the watch, if there is one.
 func (w *dirWatch) stop() {
-	if w != nil {
+	if w != nil && !w.stopped.Swap(true) {
 		w.stopWatch()
 	}
 }
 
 // live reports whether this is a working watch of dir.
 func (w *dirWatch) live(dir string) bool {
-	return w != nil && w.dir == dir && !w.ended.Load()
+	return w != nil && w.dir == dir && !w.stopped.Load() && !w.ended.Load()
 }
 
 // watchNearest watches dir or, while it does not exist, the nearest

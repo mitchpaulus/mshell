@@ -437,3 +437,96 @@ func TestReplaceFile(t *testing.T) {
 		t.Errorf("left %v", left)
 	}
 }
+
+func TestHubWriterEndsWithPane(t *testing.T) {
+	h := newHub(t.TempDir(), &fmContents{})
+	here, there := net.Pipe()
+	defer there.Close()
+	p := &hubPane{conn: here, left: make(chan struct{}), wake: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	defer close(h.stopped)
+	go func() { p.write(h.stopped); close(done) }()
+	go h.read(p)
+	<-h.events
+	p.tell(h.encoded, false, "")
+	if _, err := readShareFrame(there); err != nil {
+		t.Fatal(err)
+	}
+	there.Close()
+	if !(<-h.events).left {
+		t.Fatal("pane did not leave")
+	}
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("idle writer waited for the whole hub to stop")
+	}
+}
+
+func TestShareStalledJoin(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	s := fmShare{link: startShareLink(func() (net.Conn, error) {
+		close(started)
+		<-release
+		return nil, os.ErrClosed
+	})}
+	<-started
+	if !s.close() {
+		t.Fatal("no changes to save")
+	}
+	select {
+	case <-s.link.done:
+	case <-time.After(time.Second):
+		t.Fatal("closing waited for the join")
+	}
+}
+
+func TestShareBoundedQueue(t *testing.T) {
+	s := fmShare{link: &shareLink{wake: make(chan struct{}, 1)}}
+	for range maxPendingEdits {
+		if !s.edit(copies("a")) {
+			t.Fatal("queue filled early")
+		}
+	}
+	if s.edit(copies("b")) || holds("b")(&s.contents) {
+		t.Fatal("unqueueable edit appeared locally")
+	}
+}
+
+// An established but silent peer must time out both before the initial
+// snapshot and after accepting an edit. A timed-out edit stays pending.
+func TestShareReplyTimeout(t *testing.T) {
+	for _, edit := range []bool{false, true} {
+		here, peer := net.Pipe()
+		defer peer.Close()
+		l := &shareLink{wake: make(chan struct{}, 1), quit: make(chan struct{}), news: make(chan struct{}, 1)}
+		defer close(l.quit)
+		result := make(chan bool, 1)
+		go func() { result <- l.use(here, 150*time.Millisecond) }()
+		if edit {
+			peer.SetDeadline(time.Now().Add(time.Second))
+			if err := writeShareFrame(peer, []byte{0, 0}, encodeContents(&fmContents{})); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-l.news:
+			case <-time.After(time.Second):
+				t.Fatal("missing first snapshot")
+			}
+			s := fmShare{link: l}
+			s.edit(copies("/a"))
+			if _, err := readShareFrame(peer); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case stalled := <-result:
+			if !stalled || edit && len(l.pending) != 1 {
+				t.Fatalf("stalled=%t, pending=%d", stalled, len(l.pending))
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("silent peer blocked the link")
+		}
+	}
+}

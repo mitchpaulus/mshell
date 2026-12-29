@@ -10,6 +10,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -222,7 +223,7 @@ type fmShare struct {
 // shareLink keeps a file manager connected to the hub, in goroutines of its
 // own. The UI loop never waits for it, except where it says so.
 type shareLink struct {
-	join func() (net.Conn, error)
+	join func(context.Context) (net.Conn, error)
 	// news gets a report when latest or problem changed. It holds one.
 	news chan struct{}
 	// wake gets a report when there is an edit to send. It holds one.
@@ -239,14 +240,20 @@ type shareLink struct {
 	saveFailed bool
 	// failed is set while there is no hub to connect to.
 	failed  bool
+	pendingBytes int
 	pending []shareEdit // the edits the hub has not confirmed
 	// sent is how many of pending were sent on this connection, and
 	// confirmed how many edits of it the hub confirmed.
 	sent, confirmed int
+	received bool
 }
 
 // startShareLink connects to the hub that join finds.
 func startShareLink(join func() (net.Conn, error)) *shareLink {
+	return startShareLinkContext(func(context.Context) (net.Conn, error) { return join() })
+}
+
+func startShareLinkContext(join func(context.Context) (net.Conn, error)) *shareLink {
 	l := &shareLink{join: join, news: make(chan struct{}, 1), wake: make(chan struct{}, 1),
 		quit: make(chan struct{}), done: make(chan struct{})}
 	go l.run()
@@ -260,6 +267,47 @@ func signalOnce(c chan struct{}) {
 	}
 }
 
+// Even the directory lookup or opening a lock file can get stuck inside
+// the kernel. A late connection is closed by its creator, never handed to
+// another session. Bound those outstanding calls across built-in sessions.
+var joiningHubs = make(chan struct{}, 8)
+
+func (l *shareLink) connect() (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hubStartTimeout+time.Second)
+	defer cancel()
+	select {
+	case joiningHubs <- struct{}{}:
+	case <-l.quit:
+		return nil, context.Canceled
+	case <-ctx.Done():
+		return nil, errors.New("too many hub connections still waiting")
+	}
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	joined := make(chan result)
+	go func() {
+		defer func() { <-joiningHubs }()
+		conn, err := l.join(ctx)
+		select {
+		case joined <- result{conn, err}:
+		case <-ctx.Done():
+			if conn != nil {
+				conn.Close()
+			}
+		}
+	}()
+	select {
+	case r := <-joined:
+		return r.conn, r.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-l.quit:
+		return nil, context.Canceled
+	}
+}
+
 // run stays connected to a hub until the file manager ends.
 func (l *shareLink) run() {
 	defer close(l.done)
@@ -267,16 +315,21 @@ func (l *shareLink) run() {
 	// confirming an edit.
 	useless := 0
 	for {
-		conn, err := l.join()
+		select {
+		case <-l.quit:
+			return
+		default:
+		}
+		conn, err := l.connect()
 		if err == nil {
 			l.mu.Lock()
 			l.failed = false
 			l.mu.Unlock()
 			start := time.Now()
-			l.use(conn)
+			stalled := l.use(conn, hubReplyTimeout)
 			l.mu.Lock()
 			useless++
-			if l.confirmed > 0 || time.Since(start) >= time.Second {
+			if !stalled && (l.confirmed > 0 || time.Since(start) >= time.Second) {
 				useless = 0
 			}
 			l.mu.Unlock()
@@ -305,12 +358,19 @@ func (l *shareLink) run() {
 	}
 }
 
+const hubReplyTimeout = 5 * time.Second
+
 // use sends edits and takes what the hub tells, until the connection or the
-// file manager ends.
-func (l *shareLink) use(conn net.Conn) {
+// file manager ends. It reports whether the hub stopped making progress.
+func (l *shareLink) use(conn net.Conn, timeout time.Duration) bool {
 	l.mu.Lock()
-	l.sent, l.confirmed = 0, 0
+	l.sent, l.confirmed, l.received = 0, 0, false
 	l.mu.Unlock()
+	// Idle connections have no deadline. Start one for the first snapshot
+	// and again for outstanding edits. Other panes sending updates cannot
+	// indefinitely extend the deadline for our own edit.
+	progress := make(chan struct{}, 1)
+	first := true
 	gone := make(chan struct{})
 	go func() {
 		defer close(gone)
@@ -322,6 +382,7 @@ func (l *shareLink) use(conn net.Conn) {
 			if err != nil || !l.receive(frame) {
 				return
 			}
+			signalOnce(progress)
 		}
 	}()
 	sending := make(chan struct{})
@@ -332,7 +393,11 @@ func (l *shareLink) use(conn net.Conn) {
 			edits := slices.Clone(l.pending[l.sent:])
 			l.sent = len(l.pending)
 			l.mu.Unlock()
+			if len(edits) != 0 {
+				signalOnce(progress)
+			}
 			for _, e := range edits {
+				conn.SetWriteDeadline(time.Now().Add(timeout))
 				if writeShareFrame(conn, encodeEdit(e)) != nil {
 					conn.Close()
 					return
@@ -347,13 +412,37 @@ func (l *shareLink) use(conn net.Conn) {
 			}
 		}
 	}()
-	select {
-	case <-gone:
-	case <-l.quit:
-		conn.Close()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	waiting, confirmed := true, 0
+	for {
+		select {
+		case <-progress:
+			l.mu.Lock()
+			initial, count, outstanding := !l.received, l.confirmed, l.sent != 0
+			l.mu.Unlock()
+			if !initial && !outstanding {
+				timer.Stop()
+				waiting = false
+			} else if !waiting || count != confirmed || first != initial {
+				timer.Reset(timeout)
+				waiting = true
+			}
+			first, confirmed = initial, count
+			continue
+		case <-gone:
+		case <-l.quit:
+			conn.Close()
+		case <-timer.C:
+			conn.Close()
+			<-gone
+			<-sending
+			return true
+		}
+		<-gone
+		<-sending
+		return false
 	}
-	<-gone
-	<-sending
 }
 
 // receive takes a frame of the hub. It reports false if it is not one.
@@ -365,6 +454,10 @@ func (l *shareLink) receive(frame []byte) bool {
 	n := handled - l.confirmed
 	if r.bad || n < 0 || n > l.sent {
 		return false
+	}
+	l.received = true
+	for _, e := range l.pending[:n] {
+		l.pendingBytes -= e.cost()
 	}
 	l.pending = slices.Delete(l.pending, 0, n)
 	l.sent -= n
@@ -378,17 +471,40 @@ func (l *shareLink) receive(frame []byte) bool {
 	return true
 }
 
-// edit changes the contents here at once, and has the hub change them for
-// every pane.
-func (s *fmShare) edit(e shareEdit) {
-	s.contents.apply(e)
-	if s.link == nil {
-		return
+// Bound memory and the work of replaying local edits over a new snapshot
+// when a connection is not making progress.
+const maxPendingEdits = 1024
+const maxPendingBytes = 16 << 20
+
+func (e shareEdit) cost() int {
+	size := 32
+	for _, path := range e.paths {
+		size += 16 + len(path)
 	}
-	s.link.mu.Lock()
-	s.link.pending = append(s.link.pending, e)
-	s.link.mu.Unlock()
-	signalOnce(s.link.wake)
+	return size
+}
+
+func (s *fmShare) edit(e shareEdit) bool {
+	if l := s.link; l != nil {
+		size := e.cost()
+		l.mu.Lock()
+		if len(l.pending) >= maxPendingEdits || size > maxPendingBytes-l.pendingBytes {
+			l.mu.Unlock()
+			return false
+		}
+		l.pending = append(l.pending, e)
+		l.pendingBytes += size
+		l.mu.Unlock()
+		signalOnce(l.wake)
+	}
+	s.contents.apply(e)
+	return true
+}
+
+func (fm *FileManager) editShare(e shareEdit) {
+	if !fm.share.edit(e) {
+		fm.statusMsg = "Clipboard and bookmarks: too many unsaved changes. Edit skipped."
+	}
 }
 
 func (l *shareLink) hasFailed() bool {
@@ -409,14 +525,17 @@ func (s *fmShare) newsChan() <-chan struct{} {
 func (s *fmShare) take() error {
 	l := s.link
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	problem := l.problem
 	l.problem = nil
 	if l.latest != nil {
 		s.contents, l.latest, s.told = *l.latest, nil, true
-		for _, e := range l.pending {
+		pending := slices.Clone(l.pending)
+		l.mu.Unlock()
+		for _, e := range pending {
 			s.contents.apply(e)
 		}
+	} else {
+		l.mu.Unlock()
 	}
 	return problem
 }
@@ -462,12 +581,12 @@ func (s *fmShare) close() bool {
 
 // startSharing connects the file manager to the other panes.
 func (fm *FileManager) startSharing() {
-	fm.share.link = startShareLink(func() (net.Conn, error) {
+	fm.share.link = startShareLinkContext(func(ctx context.Context) (net.Conn, error) {
 		dir, err := GetHistoryDir()
 		if err != nil {
 			return nil, err
 		}
-		return joinHub(dir)
+		return joinHubContext(ctx, dir)
 	})
 }
 
@@ -478,22 +597,23 @@ func (fm *FileManager) takeShare() {
 	}
 }
 
-// awaitShare waits until the hub has told the contents, for an op that uses
-// them right after the file manager started. That takes milliseconds, and
-// after a second the op goes on without.
-func (fm *FileManager) awaitShare() {
+// Use a ready snapshot, including local edits. Never wait on the socket
+// in a key handler and never defer a paste to run unexpectedly later.
+func (fm *FileManager) shareReady() bool {
 	if fm.share.link == nil {
-		return
+		return true
 	}
-	timeout := time.After(time.Second)
-	for !fm.share.told && !fm.share.link.hasFailed() {
-		select {
-		case <-fm.share.link.news:
-			fm.takeShare()
-		case <-timeout:
-			return
-		}
+	select {
+	case <-fm.share.newsChan():
+		fm.takeShare()
+	default:
 	}
+	if fm.share.told || fm.share.link.hasFailed() || len(fm.share.contents.bookmarks) > 0 ||
+		fm.share.contents.clipboard.cut.len()+fm.share.contents.clipboard.copy.len() > 0 {
+		return true
+	}
+	fm.statusMsg = "Clipboard and bookmarks are still loading. Try again."
+	return false
 }
 
 // clipboardPaths leaves out the paths that the clipboard cannot hold: its

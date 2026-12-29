@@ -8,25 +8,19 @@ package main
 // report from the directory's watch asks for one more read.
 
 import (
-	"io/fs"
 	"os"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 )
 
-// listingGrace is how long the UI loop waits for a directory it was told to
-// read. Most are read well within it, so a key typed ahead finds the new
-// listing. After it the screen says that the directory is loading.
-const listingGrace = 250 * time.Millisecond
-
 // fmListing is what the file manager knows about the directory shown.
 type fmListing struct {
 	dir string // the directory entries is for
 	// loading is set until the first read of dir ends, and err is why the
 	// last one failed.
+	initial bool // starting directory still needs validation
 	loading bool
 	err     error
 
@@ -52,6 +46,7 @@ type fmListing struct {
 type listingRead struct {
 	dir             string
 	entries         []os.DirEntry
+	sizes           map[string]int64
 	err             error
 	inCloudSyncRoot bool
 	watch           *dirWatch // started for this read, or nil
@@ -74,6 +69,9 @@ func (fm *FileManager) stopWatching() {
 func (fm *FileManager) loadDirectory() {
 	l := &fm.listing
 	if l.dir != fm.currentDir || fm.showingWindowsVolumes {
+		if l.dir != "" {
+			l.initial = false
+		}
 		fm.leaveListing()
 		l.dir, l.loading = fm.currentDir, true
 	}
@@ -82,18 +80,6 @@ func (fm *FileManager) loadDirectory() {
 	fm.takeHeldListing()
 	l.stale = true
 	fm.readListing()
-	var timeout <-chan time.Time
-	for l.stale || l.reading[l.dir] {
-		if timeout == nil {
-			timeout = time.After(listingGrace)
-		}
-		select {
-		case read := <-l.done:
-			fm.takeListing(read)
-		case <-timeout:
-			return
-		}
-	}
 }
 
 // leaveListing forgets the entries shown, to show something else.
@@ -113,7 +99,7 @@ func (fm *FileManager) leaveListing() {
 // one is going on. When that ends, takeListing starts the next.
 func (fm *FileManager) readListing() {
 	l := &fm.listing
-	if !l.stale || l.reading[l.dir] {
+	if !l.stale || l.reading[l.dir] || len(l.reading) >= 32 {
 		return
 	}
 	if l.done == nil {
@@ -137,6 +123,7 @@ func (fm *FileManager) readListing() {
 		}
 		read.entries, read.err = readDir(dir)
 		read.inCloudSyncRoot = isCloudSyncRoot(dir)
+		read.sizes = listingSizes(dir, read.entries)
 		select {
 		case done <- read:
 		case <-ended:
@@ -172,7 +159,7 @@ func (fm *FileManager) arriveListing(read listingRead) {
 		fm.takeListing(read)
 		return
 	}
-	if fm.keys.n > 0 {
+	if (fm.keys.n > 0 || fm.quoteLimit != nil) && !fm.listing.loading {
 		fm.listing.held = &read
 		return
 	}
@@ -197,7 +184,18 @@ func (fm *FileManager) takeListing(read listingRead) {
 	delete(l.reading, read.dir)
 	if read.dir != l.dir {
 		read.watch.stop()
+		fm.readListing()
 		return
+	}
+	if l.initial {
+		l.initial = false
+		if read.err != nil && fm.currentDir != fm.startedIn {
+			read.watch.stop()
+			fm.statusMsg = "Cannot read " + fm.currentDir + ": " + read.err.Error()
+			fm.currentDir = fm.startedIn
+			fm.loadDirectory()
+			return
+		}
 	}
 	if read.watch != nil {
 		l.watch.stop()
@@ -215,6 +213,9 @@ func (fm *FileManager) takeListing(read listingRead) {
 	fm.inCloudSyncRoot = read.inCloudSyncRoot
 	fm.entries = read.entries
 	fm.countEntries()
+	for path, size := range read.sizes {
+		fm.recordSize(path, size)
+	}
 	fm.previewUnsure = true
 	if fm.searchActive {
 		fm.buildSearchMatches()
@@ -251,28 +252,6 @@ func (fm *FileManager) countEntries() {
 			continue
 		}
 		fm.fileCount++
-		// On Windows a file's size comes with the directory listing, so the
-		// total costs nothing. A symbolic link shows its target's size, which
-		// needs a stat call, so links wait until they are drawn.
-		if runtime.GOOS == "windows" && entry.Type()&fs.ModeSymlink == 0 {
-			fm.entryBytes(entry)
-		}
-	}
-}
-
-// isDirectory reports whether path is a directory. If the system takes long
-// to say, it is taken to be one, and showing it tells the rest.
-func isDirectory(path string) bool {
-	answer := make(chan bool, 1)
-	go func() {
-		info, err := os.Stat(path)
-		answer <- err == nil && info.IsDir()
-	}()
-	select {
-	case is := <-answer:
-		return is
-	case <-time.After(listingGrace):
-		return true
 	}
 }
 
@@ -297,8 +276,8 @@ func newPreviewStamp(path string) previewStamp {
 
 // answerPreview makes the preview a request asks for, unless the one shown
 // is still right. For a folder it also starts the watch, before reading it.
-func answerPreview(req previewRequest) previewResult {
-	result := previewResult{path: req.path, gen: req.gen}
+func answerPreview(req previewRequest, preview func(previewRequest) ([]string, imagePreview)) previewResult {
+	result := previewResult{path: req.path, gen: req.gen, serial: req.serial}
 	if req.watcher != nil {
 		// A folder that cannot be watched is checked when it is next
 		// selected.
@@ -309,24 +288,23 @@ func answerPreview(req previewRequest) previewResult {
 		result.same = true
 		return result
 	}
-	result.lines, result.image = makePreview(req)
+	result.lines, result.image = preview(req)
 	return result
 }
 
 // releasePreviewWatch stops the watch of the previewed folder before the
 // file manager renames or removes entries. Windows can refuse to while the
 // folder is open.
-func (fm *FileManager) releasePreviewWatch() {
+func (fm *FileManager) releasePreviewWatch() bool {
+	fm.previewPaused = true
 	watch := fm.previewWatch
 	fm.previewWatch = nil
 	fm.previewFor = ""
 	watch.stop()
 	if watch != nil && watch.released != nil {
-		select {
-		case <-watch.released:
-		case <-time.After(listingGrace):
-		}
+		return fm.waitJob(watch.released, nil)
 	}
+	return true
 }
 
 // followPreview forgets the preview asked for last if it is not that of

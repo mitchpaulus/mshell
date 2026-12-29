@@ -38,7 +38,7 @@ func TestStopPreviewLoopDoesNotWaitForBlockedPreview(t *testing.T) {
 	}
 	defer out.Close()
 	fm.ttyOut = out
-	fm.loadDirectory()
+	loadTestListing(fm)
 	fm.startPreviewLoop()
 	fm.schedulePreview()
 	select {

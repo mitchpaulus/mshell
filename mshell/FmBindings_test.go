@@ -121,7 +121,7 @@ func fmTestManager(t *testing.T, source string, entries ...string) *FileManager 
 		t.Fatal("the bindings failed")
 	}
 	fm := &FileManager{ev: ev, definitions: file.Definitions, rows: 20, cols: 80, currentDir: dir, startedIn: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
 	return fm
 }
 

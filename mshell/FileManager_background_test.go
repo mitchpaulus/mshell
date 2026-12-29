@@ -21,7 +21,7 @@ func newCloudTestFileManager(t *testing.T) *FileManager {
 	}
 	t.Cleanup(func() { out.Close() })
 	fm := &FileManager{rows: 10, cols: 80, currentDir: dir, ttyOut: out}
-	fm.loadDirectory()
+	loadTestListing(fm)
 	fm.inCloudSyncRoot = true
 	return fm
 }

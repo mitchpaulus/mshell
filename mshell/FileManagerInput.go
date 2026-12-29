@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -67,6 +68,46 @@ func readTerminalToken(r *StdinReaderState) (TerminalToken, error) {
 	return lexer.InteractiveLexer(r)
 }
 
+// Capability replies use the same lexer as keys. In particular a key in
+// the same read as a reply is still handled, even on a very slow terminal.
+func (fm *FileManager) nextToken() (TerminalToken, error) {
+	if len(fm.queued) != 0 {
+		token := fm.queued[0]
+		fm.queued[0] = nil
+		fm.queued = fm.queued[1:]
+		return token, nil
+	}
+	return fm.readToken()
+}
+
+func (fm *FileManager) readToken() (TerminalToken, error) {
+	token, err := readTerminalToken(fm.input)
+	if c, ok := token.(CsiToken); ok && fm.probe != nil && fm.hasTerminal {
+		fm.probe = append(fm.probe, '\033', '[')
+		fm.probe = append(fm.probe, c.Params...)
+		fm.probe = append(fm.probe, c.FinalChar)
+		if hasDA1Reply(fm.probe) || len(fm.probe) >= maxTerminalReplyBytes {
+			detected := parseSixelReplies(string(fm.probe), fm.cols, fm.rows)
+			w, h := windowPixelCellSize(fm.stdInFd, fm.cols, fm.rows)
+			if detected.supported && detected.cellW == 0 && validCellPixels(w, h) {
+				detected.cellW, detected.cellH = w, h
+			}
+			setting, set := os.LookupEnv(cellPixelsEnvVar)
+			var message string
+			fm.sixel, message = applyCellPixelsSetting(detected, setting, set)
+			if message != "" && fm.statusMsg == "" {
+				fm.statusMsg = message
+			}
+			fm.sixel.startFollowingWindow(w, h)
+			fm.kittyKeys = os.Getenv("MSH_KITTY_KEYS") != "0" && hasKittyKeysReply(fm.probe)
+			fm.setKittyKeys(true)
+			fm.probe = nil
+			fm.dropPreviews()
+		}
+	}
+	return token, err
+}
+
 // evalState is the evaluator whose bindings and definitions the file
 // manager uses. A file manager made without one, as in tests, gets an
 // empty one.
@@ -83,16 +124,23 @@ func (fm *FileManager) evalState() *EvalState {
 	return fm.ev
 }
 
+func (fm *FileManager) bindingTable() *keymap[*fmBindingEntry] {
+	if fm.quoteKeys != nil {
+		return fm.quoteKeys
+	}
+	return fm.evalState().fmKeymap()
+}
+
 // handleNextInput reads input and handles every token of one read, so the
 // screen is drawn once for what arrived together. It reports whether the
 // file manager should end.
 func (fm *FileManager) handleNextInput() bool {
 	for {
-		token, err := readTerminalToken(fm.input)
-		if err != nil || fm.handleToken(token) {
+		token, err := fm.nextToken()
+		if err != nil || fm.handleToken(token) || fm.quit {
 			return true
 		}
-		if fm.input.i >= fm.input.n {
+		if len(fm.queued) == 0 && fm.input.i >= fm.input.n {
 			return false
 		}
 	}
@@ -101,6 +149,13 @@ func (fm *FileManager) handleNextInput() bool {
 // handleToken handles one token: a paste goes to the prompt line, and a
 // key to the bindings. It reports whether the file manager should end.
 func (fm *FileManager) handleToken(token TerminalToken) bool {
+	fm.cancelled = false
+	// Switch keymaps only between tokens, never under a resolver.
+	select {
+	case <-fm.quoteReturning:
+		fm.quoteReturning, fm.quoteKeys = nil, nil
+	default:
+	}
 	now := time.Now()
 	switch t := token.(type) {
 	case EofTerminalToken:
@@ -130,7 +185,7 @@ func (fm *FileManager) handleToken(token TerminalToken) bool {
 // keyUsed reports whether a binding of the current mode starts with key,
 // or continues the pending keys with it.
 func (fm *FileManager) keyUsed(key KeyCode) bool {
-	return fm.keys.used(&fm.evalState().fmKeymap().tries[fm.mode], key)
+	return fm.keys.used(&fm.bindingTable().tries[fm.mode], key)
 }
 
 // resolveKey handles one key: it runs the longest binding the key
@@ -138,7 +193,7 @@ func (fm *FileManager) keyUsed(key KeyCode) bool {
 // still become part of a binding. It reports whether the file manager
 // should end.
 func (fm *FileManager) resolveKey(code KeyCode, now time.Time) bool {
-	km := fm.evalState().fmKeymap()
+	km := fm.bindingTable()
 	r := &fm.keys
 	if fm.mode != r.mode {
 		r.clear()
@@ -170,6 +225,9 @@ func (fm *FileManager) resolveKey(code KeyCode, now time.Time) bool {
 // them. It reports false when the binding's quote declined.
 func (fm *FileManager) fireBinding(e *fmBindingEntry, w []pendingKey[fmSnapshot]) (bool, bool, error) {
 	program, ok := fm.bindingProgram(e, w)
+	if fm.cancelled || fm.quit {
+		return true, fm.quit, nil
+	}
 	if !ok {
 		return false, false, nil
 	}
@@ -196,12 +254,29 @@ func (fm *FileManager) bindingProgram(e *fmBindingEntry, w []pendingKey[fmSnapsh
 	if e.fn == nil {
 		return e.ops, true
 	}
+	if !fm.evaluatorReady() {
+		return nil, false
+	}
 	keys := make([]KeyCode, len(w))
 	for i, k := range w {
 		keys[i] = k.code
 	}
+	if !fm.needListing() {
+		return nil, false
+	}
 	stack := MShellStack{fm.stateValue(w[0].snap, keys)}
 	return fm.runLimitedQuote(e.fn, &stack, "The quote of binding "+e.describe())
+}
+
+// Other bindings, navigation and redraws can continue while a cancelled
+// native call is still unwinding. Only further shell work needs to wait.
+func (fm *FileManager) evaluatorReady() bool {
+	if fm.quoteReturning != nil {
+		fm.statusMsg = "The previous quotation is still stopping."
+		fm.cancelled = true
+		return false
+	}
+	return true
 }
 
 // runLimitedQuote runs the quote of a fmFunc or a fmPromptAsk as an
@@ -215,7 +290,39 @@ func (fm *FileManager) runLimitedQuote(quote *MShellQuotation, stack *MShellStac
 	context := fm.context
 	context.StandardOutput = &out
 	context.StandardError = &out
-	run := ev.runUserQuote(quote, stack, context, fm.definitions, abbrTimeout, newEvalCancel())
+	// The quotation owns the evaluator until it returns. Keep an independent
+	// keymap for drawing and handling interrupts, since the quotation itself
+	// can add bindings. Never detach an evaluator sharing shell variables.
+	km := ev.fmKeymap()
+	view := &keymap[*fmBindingEntry]{kind: km.kind, tries: make([]bindingTrie[*fmBindingEntry], len(km.tries))}
+	for _, binding := range km.entries {
+		entry := *binding
+		view.entries = append(view.entries, &entry)
+	}
+	view.recompute()
+	fm.quoteKeys = view
+	cancel := newEvalCancel()
+	cancel.interruptIO = true
+	context.StandardInput = strings.NewReader("")
+	var run userQuoteRun
+	done := make(chan struct{})
+	definitions := fm.definitions
+	go func() {
+		defer close(done)
+		run = ev.runUserQuote(quote, stack, context, definitions, abbrTimeout, cancel)
+	}()
+	fm.quoteLimit = cancel.done
+	ok := fm.waitJob(done, nil)
+	fm.quoteLimit = nil
+	if !ok {
+		if cancel.requested.Load() {
+			fm.statusMsg = firstLine((userQuoteRun{timedOut: true}).failure(what, abbrTimeout))
+		}
+		cancel.request()
+		fm.quoteReturning = done
+		return nil, false
+	}
+	fm.quoteKeys = nil
 	problem := run.problem(what, "the file manager", abbrTimeout)
 	if problem == "" {
 		program, some, p := stackProgram(*stack, what, "Maybe[FmProgram]", parseFmOps)
@@ -285,7 +392,21 @@ func (fm *FileManager) runProgram(program []fmOp, key KeyCode) bool {
 			fm.statusMsg = fmt.Sprintf("'%s' cannot run in %s; the rest of the binding did not run.", op.name(), fmModeNames[fm.mode])
 			return false
 		}
-		switch fm.runOp(op, key) {
+		if fm.mode == fmModeNormal && fm.listing.loading {
+			switch op.kind {
+			case fmOpQuit, fmOpQuitNoCd, fmOpParent, fmOpCd, fmOpReload, fmOpHelp,
+				fmOpBookmarkGo, fmOpBookmarkSet, fmOpClipboardClear, fmOpMessage:
+			default:
+				if !fm.needListing() {
+					return fm.quit
+				}
+			}
+		}
+		result := fm.runOp(op, key)
+		if fm.cancelled || fm.quit {
+			return fm.quit
+		}
+		switch result {
 		case fmEnd:
 			return true
 		case fmStop:
@@ -358,7 +479,7 @@ func (fm *FileManager) runOp(op fmOp, key KeyCode) fmOpResult {
 			fm.clipboardPaste()
 		}
 	case fmOpClipboardClear:
-		fm.share.edit(shareEdit{kind: shareEditClear})
+		fm.editShare(shareEdit{kind: shareEditClear})
 	case fmOpYankName:
 		fm.yankSystemClipboard(yankFileName)
 	case fmOpYankPath:
@@ -444,7 +565,14 @@ func (fm *FileManager) cd(dir string) {
 	if !filepath.IsAbs(dir) {
 		dir = filepath.Join(fm.currentDir, dir)
 	}
-	if !isDirectory(dir) {
+	isDir, ok := fmWork(fm, func(context.Context) bool {
+		info, err := os.Stat(dir)
+		return err == nil && info.IsDir()
+	})
+	if !ok {
+		return
+	}
+	if !isDir {
 		fm.statusMsg = "Not a directory: " + dir
 		return
 	}
@@ -507,13 +635,23 @@ func (fm *FileManager) clearSelection() {
 // selected entries no longer exist.
 func (fm *FileManager) targets() (paths []string, missing int) {
 	if fm.selected.len() > 0 {
-		for _, p := range fm.selected.list() {
-			if _, err := os.Lstat(p); err == nil {
-				paths = append(paths, p)
-			} else {
-				missing++
+		selected := fm.selected.list()
+		existing, ok := fmWork(fm, func(ctx context.Context) []string {
+			var found []string
+			for _, p := range selected {
+				if ctx.Err() != nil {
+					break
+				}
+				if _, err := os.Lstat(p); err == nil {
+					found = append(found, p)
+				}
 			}
+			return found
+		})
+		if !ok {
+			return nil, 0
 		}
+		paths, missing = existing, len(selected)-len(existing)
 		fm.clearSelection()
 		return paths, missing
 	}
@@ -545,7 +683,7 @@ func (fm *FileManager) clipboardAdd(op string) {
 		kind = shareEditCopy
 	}
 	if paths = fm.clipboardPaths(paths); len(paths) > 0 {
-		fm.share.edit(shareEdit{kind: kind, paths: paths})
+		fm.editShare(shareEdit{kind: kind, paths: paths})
 	}
 	fm.noteMissing(missing)
 }
@@ -597,6 +735,9 @@ func (fm *FileManager) acceptLine() fmOpResult {
 	case fmLineRename:
 		fm.commitRename(line.renames, string(line.text))
 	case fmLineAsk:
+		if !fm.evaluatorReady() {
+			return fmStop
+		}
 		stack := MShellStack{MShellString{string(line.text)}, fm.stateValue(fm.snapshot(), nil)}
 		program, ok := fm.runLimitedQuote(line.prompt.quote, &stack, "The quote of the prompt "+strconv.Quote(line.prompt.label))
 		if ok && fm.runProgram(program, noKey) {
@@ -739,7 +880,7 @@ var fmModeHeadings = [fmModeCount]string{"Browsing", "The prompt line", "The hel
 // helpLines are the lines of the help screen: every binding in force, by
 // mode, and then every binding that is not, with the reason.
 func (fm *FileManager) helpLines() []string {
-	entries := fm.evalState().fmKeymap().entries
+	entries := fm.bindingTable().entries
 	width := 0
 	for _, e := range entries {
 		if e.inert == "" {
@@ -833,7 +974,7 @@ func (fm *FileManager) popupLines() []string {
 	var rest []string
 	var what []string
 	width := 0
-	for _, e := range fm.evalState().fmKeymap().entries {
+	for _, e := range fm.bindingTable().entries {
 		if e.inert != "" || e.mode != fm.mode || len(e.keys) <= len(pending) || !slices.Equal(e.keys[:len(pending)], pending) {
 			continue
 		}
@@ -858,7 +999,7 @@ func (fm *FileManager) readQuestionKey() (KeyCode, bool) {
 	fm.keys.clear()
 	fm.popup = false
 	for {
-		token, err := readTerminalToken(fm.input)
+		token, err := fm.nextToken()
 		if err != nil {
 			return 0, false
 		}
@@ -898,7 +1039,6 @@ func answerRune(code KeyCode) rune {
 // askBookmark asks for a bookmark's key, and sets the bookmark to the
 // directory shown, or goes to it.
 func (fm *FileManager) askBookmark(set bool) {
-	fm.awaitShare()
 	code, ok := fm.ask(func() []string { return fm.bookmarkLines(set) })
 	r := answerRune(code)
 	if !ok || r > 127 || !isBookmarkChar(byte(r)) {
@@ -906,7 +1046,10 @@ func (fm *FileManager) askBookmark(set bool) {
 	}
 	c := byte(r)
 	if set {
-		fm.share.edit(shareEdit{shareEditBookmark, c, []string{fm.currentDir}})
+		fm.editShare(shareEdit{shareEditBookmark, c, []string{fm.currentDir}})
+		return
+	}
+	if !fm.shareReady() {
 		return
 	}
 	if dir, ok := fm.share.contents.bookmarks[c]; ok {
@@ -929,7 +1072,7 @@ func (fm *FileManager) setBracketedPaste(enabled bool) {
 	if enabled {
 		sequence = "\x1b[?2004h"
 	}
-	fm.ttyOut.WriteString(sequence)
+	fm.control(sequence)
 	fm.bracketedPaste = enabled
 }
 
@@ -941,7 +1084,7 @@ func (fm *FileManager) setKittyKeys(enabled bool) {
 	if enabled {
 		sequence = "\x1b[>" + kittyKeysFlags + "u"
 	}
-	fm.ttyOut.WriteString(sequence)
+	fm.control(sequence)
 	fm.kittyKeysPushed = enabled
 }
 
@@ -953,7 +1096,8 @@ func (fm *FileManager) takeTerminal() error {
 		return err
 	}
 	fm.oldState = *oldState
-	fm.ttyOut.WriteString("\033[?1049h\033[?25l")
+	fm.output = startFmOutput(fm.ttyOut)
+	fm.control("\033[?1049h\033[?25l")
 	fm.setBracketedPaste(true)
 	fm.setKittyKeys(true)
 	fm.hasTerminal = true
@@ -964,15 +1108,17 @@ func (fm *FileManager) takeTerminal() error {
 
 // releaseTerminal gives the terminal back as it was before the file
 // manager took it.
-func (fm *FileManager) releaseTerminal() {
+func (fm *FileManager) releaseTerminal() bool {
 	if !fm.hasTerminal {
-		return
+		return true
 	}
 	fm.setKittyKeys(false)
 	fm.setBracketedPaste(false)
-	fm.ttyOut.WriteString("\033[?25h\033[?1049l")
+	finished := fm.output.finish()
+	fm.output = nil
 	term.Restore(fm.stdInFd, &fm.oldState)
 	fm.hasTerminal = false
+	return finished
 }
 
 // runWithTerminal gives the terminal to run, takes it back, and reads the
@@ -980,9 +1126,15 @@ func (fm *FileManager) releaseTerminal() {
 func (fm *FileManager) runWithTerminal(run func()) {
 	fm.keys.clear()
 	name := fm.currentName()
-	fm.releaseTerminal()
+	if !fm.releaseTerminal() {
+		fm.quit, fm.quitNoCd = true, true
+		return
+	}
 	run()
-	fm.takeTerminal()
+	if err := fm.takeTerminal(); err != nil {
+		fm.quit, fm.quitNoCd = true, true
+		return
+	}
 	fm.reloadKeepingCursor(name)
 }
 
@@ -1043,6 +1195,9 @@ func (fm *FileManager) enterShownDirectory() func() string {
 // terminal, in the directory shown (section 7.3). The mode and the prompt
 // line are kept. For fmRunOps the ops the quote returns then run.
 func (fm *FileManager) runQuote(op fmOp) fmOpResult {
+	if !fm.evaluatorReady() {
+		return fmStop
+	}
 	ev := fm.evalState()
 	fm.keys.clear()
 	name := fm.currentName()
@@ -1050,7 +1205,10 @@ func (fm *FileManager) runQuote(op fmOp) fmOpResult {
 	if op.kind == fmOpRunOps {
 		stack = append(stack, fm.stateValue(fm.snapshot(), nil))
 	}
-	fm.releaseTerminal()
+	if !fm.releaseTerminal() {
+		fm.quit, fm.quitNoCd = true, true
+		return fmEnd
+	}
 	back := fm.enterShownDirectory()
 	result, err := ev.EvaluateQuote(op.quote, &stack, fm.runContext(), fm.definitions)
 	newDir := back()
@@ -1078,7 +1236,10 @@ func (fm *FileManager) runQuote(op fmOp) fmOpResult {
 		}
 	}
 
-	fm.takeTerminal()
+	if err := fm.takeTerminal(); err != nil {
+		fm.quit, fm.quitNoCd = true, true
+		return fmEnd
+	}
 	if newDir != "" {
 		fm.currentDir = newDir
 		fm.cursor, fm.offset = 0, 0

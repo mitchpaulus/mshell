@@ -7386,7 +7386,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot read from a %s.\n", t.Line, t.Column, obj1.TypeName()))
 					}
 
-					content, err := os.ReadFile(filePath)
+					content, err := evalFileCall(state.cancel, os.ReadFile, filePath)
 					if err != nil {
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error reading file: %s\n", t.Line, t.Column, err.Error()))
 					}
@@ -7403,7 +7403,10 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot copy a %s to the clipboard.\n", t.Line, t.Column, obj1.TypeName()))
 					}
 
-					if err := writeSystemClipboard(text); err != nil {
+					_, err = evalFileCall(state.cancel, func(text string) (struct{}, error) {
+						return struct{}{}, writeSystemClipboard(text)
+					}, text)
+					if err != nil {
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error copying to clipboard: %s\n", t.Line, t.Column, err.Error()))
 					}
 				case "readFileBytes":
@@ -7417,7 +7420,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot read from a %s.\n", t.Line, t.Column, obj1.TypeName()))
 					}
 
-					content, err := os.ReadFile(filePath)
+					content, err := evalFileCall(state.cancel, os.ReadFile, filePath)
 					if err != nil {
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error reading file: %s\n", t.Line, t.Column, err.Error()))
 					}
@@ -7710,7 +7713,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					}
 				case "files", "dirs":
 					// Dump all the files in the current directory to the stack. No sub-directories.
-					files, err := os.ReadDir(".")
+					files, err := evalFileCall(state.cancel, os.ReadDir, ".")
 					if err != nil {
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error reading current directory: %s\n", t.Line, t.Column, err.Error()))
 					}
@@ -7741,7 +7744,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot check if a %s for %s.\n", t.Line, t.Column, obj.TypeName(), t.Lexeme))
 					}
 
-					fileInfo, err := os.Stat(path)
+					fileInfo, err := evalFileCall(state.cancel, os.Stat, path)
 					if err != nil {
 						if errors.Is(err, os.ErrNotExist) {
 							stack.Push(MShellBool{false})
@@ -7768,12 +7771,13 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					if err != nil {
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot make a directory with a %s.\n", t.Line, t.Column, obj1.TypeName()))
 					}
-					switch t.Lexeme {
-					case "mkdir":
-						err = os.Mkdir(dirPath, 0755)
-					case "mkdirp":
-						err = os.MkdirAll(dirPath, 0755)
+					makeDir := os.Mkdir
+					if t.Lexeme == "mkdirp" {
+						makeDir = os.MkdirAll
 					}
+					_, err = evalFileCall(state.cancel, func(path string) (struct{}, error) {
+						return struct{}{}, makeDir(path, 0755)
+					}, dirPath)
 
 					if err != nil {
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error creating directory: %s\n", t.Line, t.Column, err.Error()))
@@ -8475,6 +8479,9 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					var contentBytes []byte
 					if asBinary, ok := obj2.(MShellBinary); ok {
 						contentBytes = asBinary.Data
+						if state.cancel != nil && state.cancel.interruptIO {
+							contentBytes = bytes.Clone(contentBytes)
+						}
 					} else {
 						contentStr, err := obj2.CastString()
 						if err != nil {
@@ -8483,24 +8490,12 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						contentBytes = []byte(contentStr)
 					}
 
-					var file *os.File
-					switch t.Lexeme {
-					case "writeFile":
-						file, err = os.Create(path)
-					case "appendFile":
-						file, err = os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0644)
-					}
+					step, err := evalWriteFile(state.cancel, path, contentBytes, t.Lexeme == "appendFile")
 					if err != nil {
-						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error opening file %s: %s\n", t.Line, t.Column, path, err.Error()))
-					}
-
-					_, err = file.Write(contentBytes)
-					if err != nil {
-						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error writing to file %s: %s\n", t.Line, t.Column, path, err.Error()))
-					}
-					err = file.Close()
-					if err != nil {
-						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error closing file %s: %s\n", t.Line, t.Column, path, err.Error()))
+						if step == "" {
+							step = "writing to"
+						}
+						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error %s file %s: %s\n", t.Line, t.Column, step, path, err.Error()))
 					}
 				case "rm", "rmf":
 					obj1, err := stack.Pop()
@@ -9051,7 +9046,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					}
 
 					var fileInfo os.FileInfo
-					fileInfo, err = os.Stat(path)
+					fileInfo, err = evalFileCall(state.cancel, os.Stat, path)
 					if err != nil {
 						stack.Push(newResult(false, MShellString{Content: err.Error()}))
 					} else {
@@ -9069,7 +9064,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					}
 
 					var fileInfo os.FileInfo
-					fileInfo, err = os.Stat(path)
+					fileInfo, err = evalFileCall(state.cancel, os.Stat, path)
 					if err != nil {
 						stack.Push(newResult(false, MShellString{Content: err.Error()}))
 					} else {
@@ -9087,7 +9082,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot evaluate the symlinks of a %s.\n", t.Line, t.Column, obj1.TypeName()))
 					}
 
-					resolved, err := filepath.EvalSymlinks(path)
+					resolved, err := evalFileCall(state.cancel, filepath.EvalSymlinks, path)
 					if err != nil {
 						stack.Push(newResult(false, MShellString{Content: err.Error()}))
 					} else {
@@ -9130,7 +9125,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					same := true
 					var infos [2]os.FileInfo
 					for i, p := range []string{path1, path2} {
-						infos[i], err = os.Stat(p)
+						infos[i], err = evalFileCall(state.cancel, os.Stat, p)
 						if err != nil {
 							if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 								same = false
@@ -9175,7 +9170,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 					}
 
 					// Get all the items in the directory
-					files, err := os.ReadDir(path)
+					files, err := evalFileCall(state.cancel, os.ReadDir, path)
 					if err != nil {
 						return state.CheckedFailure(fmt.Sprintf("%d:%d: Error getting items in directory %s: %s\n", t.Line, t.Column, path, err.Error()))
 					}
@@ -12691,7 +12686,7 @@ func (state *EvalState) evaluateBuiltinToken(t Token, stack *MShellStack, contex
 						return state.TypeMismatch(fmt.Sprintf("%d:%d: Cannot convert a %s to a string for checking file existence.\n", t.Line, t.Column, obj.TypeName()))
 					}
 
-					_, err = os.Lstat(pathStr)
+					_, err = evalFileCall(state.cancel, os.Lstat, pathStr)
 					if err == nil {
 						stack.Push(MShellBool{Value: true}) // File exists
 					} else if os.IsNotExist(err) {

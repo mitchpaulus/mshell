@@ -56,6 +56,11 @@ mistake Mistakes Draw KeepPreview INVARIANT Fresh & pids="$pids $!"
 mistake Mistakes Deliver AcceptOld INVARIANT Fresh & pids="$pids $!"
 finish
 
+model Responsiveness & pids="$pids $!"
+mistake ResponsivenessMistakes Dispatch WaitForOutput PROPERTY InputProgress & pids="$pids $!"
+mistake ResponsivenessMistakes Dispatch WaitForJob PROPERTY InputProgress & pids="$pids $!"
+finish
+
 model PaneSync & pids="$pids $!"
 mistake PaneSyncMistakes Join NoGate INVARIANT Saved & pids="$pids $!"
 mistake PaneSyncMistakes Apply SaveLater INVARIANT Saved & pids="$pids $!"

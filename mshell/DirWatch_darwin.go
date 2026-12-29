@@ -42,6 +42,10 @@ func (w *dirWatcher) close() {
 	if w == nil {
 		return
 	}
+	go w.signalClose()
+}
+
+func (w *dirWatcher) signalClose() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if !w.closed {
@@ -73,16 +77,20 @@ func (w *dirWatcher) watch(dir string, changed chan<- struct{}) (*dirWatch, erro
 		return nil, &os.PathError{Op: "watch", Path: dir, Err: err}
 	}
 	d := &dirWatch{dir: dir, changed: changed}
-	d.stopWatch = func() {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		if w.watches[fd] == d {
-			delete(w.watches, fd)
-			unix.Close(fd) // this takes it out of the kqueue
-		}
-	}
+	d.stopWatch = func() { go w.remove(fd, d) }
 	w.watches[fd] = d
 	return d, nil
+}
+
+func (w *dirWatcher) remove(fd int, d *dirWatch) {
+	w.mu.Lock()
+	if w.watches[fd] != d {
+		w.mu.Unlock()
+		return
+	}
+	delete(w.watches, fd)
+	w.mu.Unlock()
+	unix.Close(fd)
 }
 
 // run passes on what the system reports, until the watcher is closed.

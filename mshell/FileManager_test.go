@@ -63,7 +63,7 @@ func BenchmarkClipboardAddSelection(b *testing.B) {
 		os.WriteFile(filepath.Join(dir, "file"+strconv.Itoa(i)), nil, 0644)
 	}
 	fm := &FileManager{rows: 20, cols: 80, currentDir: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
 	for b.Loop() {
 		fm.share.edit(shareEdit{kind: shareEditClear})
 		fm.invertSelection()
@@ -234,7 +234,8 @@ func TestRenderSelectedDirectoryKeepsHighlightColor(t *testing.T) {
 	}
 	defer out.Close()
 	fm := &FileManager{rows: 5, cols: 80, currentDir: dir, ttyOut: out}
-	fm.loadDirectory()
+	loadTestListing(fm)
+	finishTestSizes(fm)
 	fm.render()
 	data, err := os.ReadFile(out.Name())
 	if err != nil {
@@ -263,7 +264,8 @@ func TestEntrySize(t *testing.T) {
 		t.Fatal(err)
 	}
 	fm := &FileManager{rows: 20, cols: 200, currentDir: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
+	finishTestSizes(fm)
 	got := map[string]string{}
 	for _, entry := range fm.entries {
 		got[entry.Name()] = fm.entrySize(entry)
@@ -306,6 +308,7 @@ func TestEnterSelectedWindowsVolumeSwitchesCurrentDirectory(t *testing.T) {
 	}
 
 	fm.enterSelected()
+	finishTestListing(fm)
 
 	if fm.currentDir != `F:\` {
 		t.Fatalf("currentDir = %q, want %q", fm.currentDir, `F:\`)
@@ -315,11 +318,36 @@ func TestEnterSelectedWindowsVolumeSwitchesCurrentDirectory(t *testing.T) {
 	}
 }
 
+// Unit fixtures have no event loop. Explicitly deliver the reads that
+// would normally arrive as the user browses.
+func loadTestListing(fm *FileManager) {
+	fm.loadDirectory()
+	finishTestListing(fm)
+}
+
+func finishTestListing(fm *FileManager) {
+	for fm.listing.reading[fm.listing.dir] && fm.listing.held == nil && fm.listing.readDir == nil {
+		fm.takeListing(<-fm.listing.done)
+	}
+}
+
+func finishTestSizes(fm *FileManager) {
+	fm.scheduleSizes()
+	for fm.sizes.active != 0 {
+		fm.takeSizes(<-fm.sizes.done)
+	}
+}
+
 // feedInput gives the file manager each chunk as one read, and handles its
 // input until the input ends. It reports whether a binding quit.
 func feedInput(fm *FileManager, chunks ...string) bool {
 	fm.input = &StdinReaderState{array: make([]byte, 1024), read: chunkReads(chunks...)}
-	for !fm.handleNextInput() {
+	for {
+		token, err := fm.nextToken()
+		if err != nil || fm.handleToken(token) {
+			break
+		}
+		finishTestListing(fm)
 	}
 	return fm.quit
 }
@@ -393,7 +421,7 @@ func TestDirectorySummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	fm := &FileManager{rows: 20, cols: 200, currentDir: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
 
 	// Outside Windows, sizes cost a stat call each, so the total waits until
 	// every file has been drawn.
@@ -402,15 +430,13 @@ func TestDirectorySummary(t *testing.T) {
 			t.Fatalf("summary before drawing = %q, want %q", got, want)
 		}
 	}
-	for _, entry := range fm.entries {
-		fm.entrySize(entry)
-	}
+	finishTestSizes(fm)
 	if got, want := fm.directorySummary(), "1 directory, 2 files, 2.0 KiB"; got != want {
 		t.Fatalf("summary = %q, want %q", got, want)
 	}
 
 	fm.currentDir = t.TempDir()
-	fm.loadDirectory()
+	loadTestListing(fm)
 	if got, want := fm.directorySummary(), "empty directory"; got != want {
 		t.Fatalf("empty summary = %q, want %q", got, want)
 	}
@@ -427,7 +453,8 @@ func TestRenderShowsDirectorySummary(t *testing.T) {
 	}
 	defer out.Close()
 	fm := &FileManager{rows: 5, cols: 200, currentDir: dir, ttyOut: out}
-	fm.loadDirectory()
+	loadTestListing(fm)
+	finishTestSizes(fm)
 	fm.render()
 	data, err := os.ReadFile(out.Name())
 	if err != nil {

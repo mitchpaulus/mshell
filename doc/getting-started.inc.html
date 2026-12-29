@@ -824,16 +824,30 @@ The selection lasts while the file manager runs.
 </p>
 
 <p>
-Every file manager you have open shows the same file-manager clipboard and the same bookmarks, and a change in one shows in the others at once.
-Both are kept after the last one ends: what was cut until it is pasted, what was copied until you clear the clipboard.
+Open file managers share the file-manager clipboard and bookmarks.
+If you try to paste or go to a bookmark before they have loaded, the file manager may ask you to try again.
+You can still cut, copy and set bookmarks.
+If too many unsaved changes build up, the file manager tells you when it skips a change.
+Saved bookmarks and clipboard entries survive closing the last file manager.
+Cut entries stay on the clipboard until you paste them, and copied entries stay until you clear it.
 If a change could not be saved or the file manager is still waiting for confirmation after two seconds when you quit,
 it prints a warning on standard error.
 </p>
 
 <p>
+Directory listings, file sizes and previews appear as they become available.
 The entries, and the preview of a folder, follow what other programs do.
 On some network drives, changes made by another computer are not reported.
 <code>fmReload</code> reads the directory again.
+</p>
+
+<p>
+While a file operation is taking time, you can still move the cursor, go to the parent directory or quit with the usual single keys.
+Other commands wait their turn.
+Press Escape to stop waiting and discard queued keys.
+Going to the parent directory also stops the wait.
+Changes already made stay in place, and a system call that has started may still finish.
+An editor or a command given the terminal takes input itself until it returns.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>
@@ -856,7 +870,7 @@ On some network drives, changes made by another computer are not reported.
 <p>
 The line holds at most 4096 bytes, so any path fits. An edit that would make it longer is not done, and a message says so.
 The quotation of <code>fmPromptAsk</code> runs after the line has closed, so the state it is given is in <code>fmModeNormal</code>,
-and like a <code>fmFunc</code> quotation it runs on its own stack and is stopped after 1 second.
+and like a <code>fmFunc</code> quotation it runs on its own stack with a 1 second time limit.
 Anything slow or interactive goes in the program it returns, as an <code>fmRun</code> or <code>fmRunWait</code>:
 </p>
 
@@ -901,7 +915,12 @@ The mode and the prompt line are kept, so <code>fmRun</code> pressed while renam
 <p>
 A <code>fmFunc</code> quotation, and the quotations of <code>fmPromptAsk</code> and <code>fmRunOps</code>, are given an <code>FmState</code>.
 A <code>fmFunc</code> returns <code>just</code> the program to run, or <code>none</code> to decline,
-and runs as a shell binding's quotation does: on its own stack, stopped after 1 second, with what it prints not shown, and a failure shown at the bottom.
+and runs on its own stack.
+The file manager captures its output and shows failures at the bottom.
+After 1 second the file manager requests cancellation and discards the result.
+Some system calls cannot be interrupted.
+While a cancelled quotation finishes, you can browse files, but another quotation and the return to the calling shell may have to wait.
+Use <code>fmRun</code> or <code>fmRunWait</code> for slow or interactive work.
 </p>
 
 <table class="function-table">

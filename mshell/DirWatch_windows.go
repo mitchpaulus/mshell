@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"sync"
@@ -10,15 +11,25 @@ import (
 
 // dirWatcher watches directories, each with a change notification and a
 // goroutine that waits for it.
-type dirWatcher struct{}
+type dirWatcher struct {
+	ctx context.Context
+	cancel context.CancelFunc
+}
 
 const changeFilter = windows.FILE_NOTIFY_CHANGE_FILE_NAME | windows.FILE_NOTIFY_CHANGE_DIR_NAME |
 	windows.FILE_NOTIFY_CHANGE_ATTRIBUTES | windows.FILE_NOTIFY_CHANGE_SIZE | windows.FILE_NOTIFY_CHANGE_LAST_WRITE
 
-func newDirWatcher() (*dirWatcher, error) { return &dirWatcher{}, nil }
+func newDirWatcher() (*dirWatcher, error) {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &dirWatcher{ctx, cancel}, nil
+}
 
-// close has nothing to do: stopping the watches ends their goroutines.
-func (w *dirWatcher) close() {}
+// Include watches whose directory or preview read has not yet returned.
+func (w *dirWatcher) close() {
+	if w != nil {
+		w.cancel()
+	}
+}
 
 func (w *dirWatcher) watch(dir string, changed chan<- struct{}) (*dirWatch, error) {
 	if w == nil {
@@ -35,13 +46,18 @@ func (w *dirWatcher) watch(dir string, changed chan<- struct{}) (*dirWatch, erro
 	}
 	released := make(chan struct{})
 	d := &dirWatch{dir: dir, changed: changed, released: released}
-	d.stopWatch = sync.OnceFunc(func() {
+	stop := sync.OnceFunc(func() {
 		windows.SetEvent(stopped)
 		go func() {
 			<-released
 			windows.CloseHandle(stopped)
 		}()
 	})
+	forget := context.AfterFunc(w.ctx, stop)
+	d.stopWatch = func() {
+		forget()
+		stop()
+	}
 	go func() {
 		ended := waitForChanges(d, notification, stopped)
 		// An open handle keeps a removed directory from going away, so the
