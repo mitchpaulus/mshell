@@ -33,6 +33,10 @@ const hubProtocol = 2
 
 const (
 	hubStartTimeout = 5 * time.Second  // for a hub to say that it listens
+	// hubLockTimeout is how long a new hub waits for the last one to let go
+	// of the files. It is shorter than hubStartTimeout, to leave time to say
+	// that it did not.
+	hubLockTimeout = 2 * time.Second
 	hubFirstPane    = 10 * time.Second // for the first pane to connect
 	// hubLinger is how long the hub stays after the last pane left. A pane
 	// that connects just as it stops must join again, and gives up when that
@@ -40,6 +44,11 @@ const (
 	hubLinger = 100 * time.Millisecond
 	hubReady        = "ready"
 )
+
+// errHubHeld is for a hub that uses the files but that this pane cannot
+// reach, since it listens elsewhere: hubSocketPath has the version of the
+// protocol and the computer. Two hubs would overwrite each other's files.
+var errHubHeld = errors.New("held by panes of another msh version or computer. Quit them.")
 
 // hubSocketPath is where the hub for the files in dir listens. The name has
 // the computer's, since a home directory can be shared between computers
@@ -61,10 +70,6 @@ func hubSocketPath(dir string) (string, error) {
 	}
 	id := sha256.Sum256([]byte(path))
 	return filepath.Join(short, fmt.Sprintf("%x", id[:16])), nil
-}
-
-func lockFile(path string) (func(), error) {
-	return lockFileContext(context.Background(), path)
 }
 
 // ----- Joining -----
@@ -96,13 +101,16 @@ func joinHubContext(ctx context.Context, dir string) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := startHub(ctx, dir); err != nil {
+	if err := startHub(ctx, dir); err == errHubHeld {
+		return nil, err // short, so that the status line shows what to do
+	} else if err != nil {
 		return nil, fmt.Errorf("cannot start the process that shares them between panes: %w", err)
 	}
 	return dial.DialContext(ctx, "unix", socket)
 }
 
-// startHub starts a hub process, and waits until it listens.
+// startHub starts a hub process, and waits until it listens. One that does
+// not get that far is not left behind.
 func startHub(ctx context.Context, dir string) error {
 	exe, err := hubExecutable()
 	if err != nil {
@@ -134,9 +142,12 @@ func startHub(ctx context.Context, dir string) error {
 			return nil
 		case "":
 			return errors.New("it stopped")
+		case errHubHeld.Error():
+			return errHubHeld
 		}
 		return errors.New(line)
 	case <-ctx.Done():
+		hub.Process.Kill()
 		return ctx.Err()
 	case <-time.After(hubStartTimeout):
 		hub.Process.Kill()
@@ -165,7 +176,12 @@ func RunFileManagerHub(dir string) int {
 // unlock is called or the process ends, so that only one hub uses the files,
 // whatever happened to the socket.
 func openHub(dir string) (listener net.Listener, contents *fmContents, unlock func(), err error) {
-	release, err := lockFile(filepath.Join(dir, "fm-hub.lock"))
+	ctx, cancel := context.WithTimeout(context.Background(), hubLockTimeout)
+	defer cancel()
+	release, err := lockFileContext(ctx, filepath.Join(dir, "fm-hub.lock"))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil, nil, nil, errHubHeld
+	}
 	if err != nil {
 		return nil, nil, nil, err
 	}

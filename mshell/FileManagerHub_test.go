@@ -90,18 +90,20 @@ func holds(paths ...string) func(*fmContents) bool {
 // waitHubEnd waits until no hub uses the files in dir.
 func waitHubEnd(t *testing.T, dir string) {
 	t.Helper()
-	free := make(chan struct{})
-	go func() {
-		defer close(free)
-		if unlock, err := lockFile(filepath.Join(dir, "fm-hub.lock")); err == nil {
-			unlock()
-		}
-	}()
-	select {
-	case <-free:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the hub did not end")
+	holdHubLock(t, dir)()
+}
+
+// holdHubLock takes the files in dir from the hubs, as a hub does that
+// listens where no pane of this version looks.
+func holdHubLock(t *testing.T, dir string) (unlock func()) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	unlock, err := lockFileContext(ctx, filepath.Join(dir, "fm-hub.lock"))
+	if err != nil {
+		t.Fatal("the hub did not end:", err)
 	}
+	return unlock
 }
 
 func fileText(t *testing.T, dir, name string) string {
@@ -374,6 +376,28 @@ func TestHubCannotStart(t *testing.T) {
 	if b.close() {
 		t.Error("an edit nobody saved counts as saved")
 	}
+}
+
+// While a hub of another version has the files, a pane says so. The next
+// edit after that hub ended shares both.
+func TestHubHeld(t *testing.T) {
+	dir := t.TempDir()
+	unlock := holdHubLock(t, dir)
+	a := startSharePane(t, dir)
+	a.edit(copies("/x"))
+	select {
+	case <-a.link.news:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no news")
+	}
+	if err := a.take(); err != errHubHeld {
+		t.Errorf("problem %v", err)
+	}
+	unlock()
+	a.edit(copies("/y"))
+	a.wait("both edits", holds("/x", "/y"))
+	a.leave()
+	waitHubEnd(t, dir)
 }
 
 // Hubs that keep going away are given up on until the next edit: at once,

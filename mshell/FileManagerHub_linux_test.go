@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -75,3 +77,34 @@ func TestHubKilled(t *testing.T) {
 	}
 }
 
+
+// A pane that quits while its hub waits for the files takes the hub along.
+func TestHubJoinCancelled(t *testing.T) {
+	dir := t.TempDir()
+	defer holdHubLock(t, dir)()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	joined := make(chan error, 1)
+	go func() {
+		_, err := joinHubContext(ctx, dir)
+		joined <- err
+	}()
+	// Less than hubLockTimeout, after which the hub ends by itself.
+	end := time.Now().Add(hubLockTimeout / 2)
+	for len(hubProcesses(dir)) == 0 {
+		if time.Now().After(end) {
+			t.Fatal("no hub started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-joined; !errors.Is(err, context.Canceled) {
+		t.Errorf("joined with %v", err)
+	}
+	for len(hubProcesses(dir)) > 0 {
+		if time.Now().After(end) {
+			t.Fatal("the hub was left behind")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
