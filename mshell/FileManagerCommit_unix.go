@@ -5,18 +5,11 @@ package main
 import (
 	"os"
 	"path/filepath"
-
-	"golang.org/x/sys/unix"
 )
 
-// Pin both ends of a backup or restore. Only an incoming source is
-// resolved by path. No step may overwrite a concurrent creator.
+// Pin both ends of every move, including capture and recovery.
 func fmMoveExclusive(fromDir *os.File, from string, toDir *os.File, to string) error {
-	at := unix.AT_FDCWD
-	if fromDir != nil {
-		at, from = int(fromDir.Fd()), filepath.Base(from)
-	}
-	return renameExclusive(at, from, int(toDir.Fd()), filepath.Base(to))
+	return renameExclusive(int(fromDir.Fd()), filepath.Base(from), int(toDir.Fd()), filepath.Base(to))
 }
 
 // Unix stat results already include the device and inode at lookup time.

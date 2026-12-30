@@ -22,6 +22,7 @@ type fmListing struct {
 	// last one failed.
 	initial bool // starting directory still needs validation
 	loading bool
+	firstCursor, firstOffset int // resolved position for keys typed while loading
 	reloading bool // an explicit reload still needs a read begun after the request
 	err     error
 	identity os.FileInfo // directory that supplied these entries
@@ -318,6 +319,7 @@ func (fm *FileManager) takeListing(read listingRead) {
 	if read.inCloudSyncRoot && !l.loading && hasNewFolder(fm.entries, read.entries) {
 		fm.folderStatesRequested = false
 	}
+	first := l.loading
 	l.loading, l.err, l.want = false, read.err, ""
 	fm.inCloudSyncRoot = read.inCloudSyncRoot
 	l.identity = read.identity
@@ -339,6 +341,9 @@ func (fm *FileManager) takeListing(read listingRead) {
 	fm.clampCursor()
 	fm.offset = min(fm.offset, max(0, len(fm.entries)-fm.visibleRows()))
 	fm.adjustScroll()
+	if first {
+		l.firstCursor, l.firstOffset = fm.cursor, fm.offset
+	}
 	// The watch rests by itself too, which is enough after a quick read.
 	l.after = time.Now().Add(min(listingRest*read.took, maxListingRest) - watchPause)
 	fm.followListing()

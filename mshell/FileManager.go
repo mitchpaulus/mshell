@@ -2153,8 +2153,24 @@ func (fm *FileManager) commitRename(line fmLine) {
 		return
 	}
 
-	fm.loadDirectory()
-	fm.cursorTo(newName)
+	// A read already in flight can still contain the old name. Resolve
+	// the cursor before either the rest of this binding or queued keys
+	// get to use it, even if a watcher has not reported the rename yet.
+	fm.reload()
+	if !fm.finishReload() {
+		return
+	}
+	if !fm.fileOp("Rename", func(ctx context.Context) error {
+		if !sameEntry(dest.path, line.source) {
+			return errFmChanged
+		}
+		return dest.checkParent()
+	}) {
+		return
+	}
+	if fm.currentDir != filepath.Dir(dest.path) || !fm.selectName(newName) {
+		fm.fail("Rename succeeded but cannot select " + dest.path)
+	}
 }
 
 func (fm *FileManager) enterSelected() {

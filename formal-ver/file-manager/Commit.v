@@ -13,7 +13,7 @@ Theorem decision_refines : forall c s e a, go_decide c s e a = spec c s e a.
 Proof. intros [] [] [] []; reflexivity. Qed.
 
 (* Each attempt is at a distinct entry of a batch. arrived means another
-   writer substituted the occupant before backup or took the vacant name.
+   writer substituted the source or occupant before capture or took the vacant name.
    io_ok covers the calls up to and including installation. *)
 Record attempt := Attempt {
   cancelled : bool; same_target : bool; present : bool;

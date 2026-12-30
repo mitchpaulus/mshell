@@ -18,6 +18,8 @@ Run `./check.sh` with Go, Java and a [TLA+ tools jar](https://github.com/tlaplus
 It uses `~/.local/share/tlaplus/tla2tools.jar`, or the absolute path in `TLA2TOOLS`.
 
 It runs the Go trace fixtures and generates the decision table in a fresh temporary directory before checking each model.
+The same command also runs the Go regression tests for source and destination races, recovery, failed navigation, rename and pending parent keys.
+Those tests exercise the OS and UI boundaries directly. They do not export additional traces.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
 Run `./check-proof.sh` with Go and Coq (`coqc`) or Rocq (set `ROCQBIN` to its bin directory).
 It regenerates the table and compiles the proof.
@@ -141,7 +143,7 @@ EOF, a broken terminal and process termination are outside normal quit. The UI a
 The only generated inputs to the proof are those results.
 `decision_refines` checks the table against an independent specification.
 `publish_refines` includes a competing entry and I/O failure.
-It abstracts both substitution before backup and creation before publication as `arrived`.
+It abstracts substitution at either public name before capture and creation at the destination before publication as `arrived`.
 The TLA+ model separates these steps and models recovery.
 `batch_refines` proves by induction that the abstract loop completes exactly a permitted prefix up to the first refusal or error.
 The proof trusts the Go build and exporter. It does not verify the Go loop, the collection of those four inputs or the syscall implementations.
@@ -151,22 +153,28 @@ The proof trusts the Go build and exporter. It does not verify the Go loop, the 
 | New name | Linux uses `RENAME_NOREPLACE`, macOS uses `RENAME_EXCL` and Windows omits `MOVEFILE_REPLACE_EXISTING`. The OS must reject an occupied name atomically. An unsupported operation fails. `TestFmExclusiveInstall` inserts a competing file or directory at the final check. `BlindRename` must violate `Preserved`. |
 | Cancellation | Staged writes and moves sample cancellation before the rename. `IgnoreCancel` must violate `Authorized`. `TestFmBindingWrite` and `TestFmCommitBoundary` cover cancellation, write failure and completed replacement. A syscall past this boundary may still finish. |
 | Confirmed targets | `TestFmReplacedDuringQuestion` replaces an entry or parent while a question is open. `TestFmRenameConflict` checks that rename cannot replace an occupied name. |
+| Source capture | `TestFmSourceChange` substitutes the incoming entry just before capture, for both create and overwrite. `BlindSource` must violate `Accounted`. |
+| Source recovery | `TestFmCaptureRecovery` cancels after capture and races new arrivals at one or both names. `BlindSourceRestore` must violate `Preserved`. |
 | Replacement and rollback | `TestFmExclusiveReplace` substitutes an occupant, takes the name during backup and forces a failed installation. `BlindReplace` and `BlindRestore` must both violate `Preserved`. |
 | Paths and aliases | `TestFmBindingWriteSymlinkParent` compares the binding's target with an ordinary read through a link and `..`. `TestFmCutHardLink` checks that a move between aliases cannot retire a cut. |
 | Partial progress | `TestFmPartialCutAndOtherPane` checks the clipboard snapshot and retirement of completed cuts while another pane edits it. `TestFmCopyTree` checks explicit directory merging. |
 | Terminal | `TestFmFrameReceipt` checks coalescing and failed writes. A submitted frame alone cannot acknowledge a failure. |
 
 An overwrite moves the current occupant to a fresh backup directory using a no-replace rename.
-Only a matching backup authorizes installation and the destination must still be vacant.
-Rollback also uses a no-replace rename.
-`Preserved` requires that a competing entry remains at the destination or in the backup.
-The name can be briefly absent, and after a failed rollback the backup requires manual recovery.
+Only a matching backup allows the operation to continue.
+For both create and overwrite, the incoming entry moves into the private directory before its identity is checked again.
+The final no-replace rename publishes that captured entry.
+`Accounted` requires a completed publication to contain the chosen entry.
+A failure restores the incoming entry and then the old destination independently, using a no-replace rename for each.
+`Preserved` requires competing entries to survive.
+Both public names can be briefly absent.
+If a restore fails, the affected entry needs manual recovery from `incoming` or `original`.
 The model assumes exclusive access to the private backup, and treats cleanup of an authorized backup after installation as successful.
-Linux and macOS pin the destination and backup directories for the renames.
-The final overwrite check holds an open handle to the occupant through verification of the displaced entry.
-This prevents an unlink from freeing its ID for immediate reuse during that check.
+Linux and macOS pin the source, destination and backup directories for the renames.
+Open handles keep the incoming entry and any destination occupant alive through verification.
+This prevents an unlink from freeing either ID for immediate reuse during those checks.
 Windows captures the file ID from a handle before confirmation because Go can defer the ID lookup for path-based stat results.
-Source paths, Windows destination paths and trash still depend on path lookups.
+Windows renames and trash still depend on path lookups.
 `os.SameFile` alone cannot prevent swaps after validation, detect edits to the same inode or exclude inode reuse before the handle is opened.
 Clipboard entries and selections identify paths until the operation snapshots them.
 The proof covers publication of one entry at a time.
@@ -287,6 +295,7 @@ Only Linux tells the two apart. Elsewhere every report is taken as a change of n
   Size results belong to a listing generation and only update its cache.
 - `TestFmReloadBeforeCut` checks ordering within a binding, outside the listing model.
   An older read cannot satisfy an explicit reload, and an unsuccessful named lookup stops the binding before the cut.
+- `TestFmFailedCdStopsPaste` checks that a failed `fmCd` stops the binding before a paste can run in the old directory.
 
 A previewed folder has a watch of its own, and its preview is made again after a report.
 
@@ -305,12 +314,17 @@ The UI may leave a previous report waiting, in which case that report covers the
 
 `PendingKeys` lets a read of the current directory and one from an earlier directory finish between the two keys of `yy`.
 The current read stays in `reading` while held, so a second result must be from elsewhere.
-`SameTarget` checks the entry at the saved row when the second key runs.
+It also models the first parent listing and the refresh after a rename, including an older read already in flight.
+A key typed before the first listing has no saved row. It uses the initial position established at load.
+`SameTarget` checks that the copied or cut name matches the intended entry.
+`KeyCompletes` checks that the key completes assuming the requested read and second key eventually arrive.
 `ReleaseAfterKeys` checks that the held result is shown once the sequence ends.
 
 | Mistake | What goes wrong | Go test |
 | --- | --- | --- |
 | WaitForMore | A large final batch leaves the reader waiting for another event before reporting. | TestDirWatchLastLargeBatch |
+| RestorePlaceholder | An initial row of zero overrides the cursor on the directory just left. | TestFmPendingParent |
+| UseOldName | A cut following a rename reads the old name before the refresh finishes. | TestFmRenameThenCut |
 | FlushOnLateRead | A late read releases the held listing early and the saved row now names another file. | TestFmLateReadDuringCopy |
 
 ### What is left out

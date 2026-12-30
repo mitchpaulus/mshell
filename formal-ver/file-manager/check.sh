@@ -9,7 +9,7 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
-(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|FileOpsTraces)$')
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|FileOpsTraces|ExclusiveInstall|ExclusiveReplace|SourceChange|CaptureRecovery|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log.
@@ -67,7 +67,9 @@ finish
 
 model Commit & pids="$pids $!"
 mistake CommitMistakes CanPublish BlindRename PROPERTY Preserved & pids="$pids $!"
-mistake CommitMistakes CanPublish BlindReplace PROPERTY Preserved & pids="$pids $!"
+mistake CommitMistakes CanCapture BlindReplace PROPERTY Preserved & pids="$pids $!"
+mistake CommitMistakes CanPublish BlindSource INVARIANT Accounted & pids="$pids $!"
+mistake CommitMistakes RestoreSource BlindSourceRestore PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes Rollback BlindRestore PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes Decide IgnoreCancel INVARIANT Authorized & pids="$pids $!"
 finish
@@ -103,6 +105,8 @@ finish
 
 model PendingKeys & pids="$pids $!"
 mistake PendingKeysMistakes Retire FlushOnLateRead INVARIANT SameTarget & pids="$pids $!"
+mistake PendingKeysMistakes Resolved RestorePlaceholder INVARIANT SameTarget & pids="$pids $!"
+mistake PendingKeysMistakes Ready UseOldName INVARIANT SameTarget & pids="$pids $!"
 model Watcher & pids="$pids $!"
 mistake WatcherMistakes Take WaitForMore PROPERTY Delivery & pids="$pids $!"
 finish

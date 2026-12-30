@@ -776,7 +776,7 @@ and <code>fmHelp</code> and <code>fmHelpClose</code> to the help screen and back
         <tr> <td colspan="2"><em>In <code>fmModeNormal</code>.</em></td> </tr>
         <tr> <td><code>fmOpen</code></td> <td>Enter the directory under the cursor, or open the file: a text file in <code>$EDITOR</code>, anything else with the system's opener.</td> </tr>
         <tr> <td><code>fmParent</code></td> <td>Show the parent directory, with the cursor on the one you left. On Windows, at a drive's root, show the drives.</td> </tr>
-        <tr> <td><code>fmCd str</code></td> <td>Show this directory, absolute or under the one shown. A bare <code>~/repos</code> is a <code>str</code> after <code>~</code> is replaced.</td> </tr>
+        <tr> <td><code>fmCd str</code></td> <td>Show this directory, absolute or under the one shown. If the path cannot be found or is not a directory, show an error and stop the binding. A bare <code>~/repos</code> is a <code>str</code> after <code>~</code> is replaced.</td> </tr>
         <tr> <td><code>fmReload</code></td> <td>Read the directory again.</td> </tr>
         <tr> <td><code>fmOpenEditor</code></td> <td>Open the selected files, or the file under the cursor, in <code>$EDITOR</code> (<code>vi</code> when that is not set).</td> </tr>
         <tr> <td><code>fmToggle</code></td> <td>Add the entry under the cursor to the selection, or take it out.</td> </tr>
@@ -843,6 +843,8 @@ On some network drives, changes made by another computer are not reported.
 <code>fmReload</code> reads the directory again.
 When a binding uses the entries after <code>fmReload</code>, it waits for a read started after the request.
 For example, <code>[fmReload 'report' fmCursorTo fmCut]</code> with no selection cuts <code>report</code> or stops if it cannot be found.
+After a rename, the file manager waits for a fresh listing and selects the new name before running the next command.
+If you start <code>yy</code> while the parent directory is loading, it uses the cursor position established when the listing arrives.
 </p>
 
 <p>
@@ -870,12 +872,14 @@ If a new name is taken while a copy or move is in progress, paste reports a conf
 </p>
 
 <p>
-When paste or a time-limited binding replaces a file, it first moves the old entry into a temporary directory beside it
-and checks that it is the expected entry.
-The destination name can be briefly absent.
-If installation fails, the file manager tries to restore the old entry without overwriting anything that appeared meanwhile.
-If another file occupies the name during recovery, the message gives the backup location.
-After an interruption, look for <code>.fm-backup-*/original</code> in the destination directory.
+When you rename or move an entry, the file manager first moves it into a temporary directory in the destination directory
+and checks that it got the expected entry before giving it the new name.
+An overwrite by paste or a time-limited binding also saves and checks the previous destination there.
+Both names can be briefly absent.
+If installation fails, the file manager tries to restore each entry without overwriting anything that appeared meanwhile.
+If another file occupies a name during recovery, the message gives the recovery location.
+After an interruption, look in <code>.fm-backup-*</code> in the destination directory.
+<code>incoming</code> holds the entry being moved or a prepared copy, and <code>original</code> holds the previous destination.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>

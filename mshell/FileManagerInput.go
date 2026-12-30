@@ -43,6 +43,7 @@ type fmLine struct {
 // help (section 6).
 type fmSnapshot struct {
 	cursor, offset int
+	loading        bool // this directory's initial cursor was not known yet
 	text           SourceText
 	index          ByteOffset
 	helpOffset     int
@@ -270,12 +271,22 @@ func (fm *FileManager) fireBinding(e *fmBindingEntry, w []pendingKey[fmSnapshot]
 	if !ok {
 		return false, false, nil
 	}
-	fm.restore(w[0].snap)
+	fm.restore(fm.resolveSnapshot(w[0].snap))
 	return true, fm.runProgram(program, w[len(w)-1].code), nil
 }
 
 func (fm *FileManager) snapshot() fmSnapshot {
-	return fmSnapshot{cursor: fm.cursor, offset: fm.offset, text: fm.line.text, index: fm.line.index, helpOffset: fm.helpOffset}
+	return fmSnapshot{cursor: fm.cursor, offset: fm.offset, loading: fm.listing.loading,
+		text: fm.line.text, index: fm.line.index, helpOffset: fm.helpOffset}
+}
+
+// A prefix typed during navigation belongs to the first real cursor in
+// that directory. A shorter binding may already have moved it since then.
+func (fm *FileManager) resolveSnapshot(s fmSnapshot) fmSnapshot {
+	if s.loading && !fm.listing.loading {
+		s.cursor, s.offset = fm.listing.firstCursor, fm.listing.firstOffset
+	}
+	return s
 }
 
 func (fm *FileManager) restore(s fmSnapshot) {
@@ -303,7 +314,7 @@ func (fm *FileManager) bindingProgram(e *fmBindingEntry, w []pendingKey[fmSnapsh
 	if !fm.needListing() {
 		return nil, false
 	}
-	stack := MShellStack{fm.stateValue(w[0].snap, keys)}
+	stack := MShellStack{fm.stateValue(fm.resolveSnapshot(w[0].snap), keys)}
 	return fm.runLimitedQuote(e.fn, &stack, "The quote of binding "+e.describe())
 }
 
@@ -630,7 +641,7 @@ func (fm *FileManager) cd(dir string) {
 		return
 	}
 	if !isDir {
-		fm.statusMsg = "Not a directory: " + dir
+		fm.fail("Not a directory: " + dir)
 		return
 	}
 	fm.currentDir = filepath.Clean(dir)
