@@ -22,8 +22,10 @@ func fmMoveExclusive(_ *os.File, from string, _ *os.File, to string) error {
 }
 
 // Windows always has the exclusive rename and never a swap of two files, so
-// fmPublication sets the old file aside for an overwrite.
-func fmUnsupported(err error) bool { return errors.Is(err, errors.ErrUnsupported) }
+// fmPublication sets the old file aside for an overwrite. A driver that says
+// "not supported" to the rename is a failure, so errors.Is would be wrong:
+// the way with hard links loses the read-only attribute here.
+func fmUnsupported(err error) bool { return err == errors.ErrUnsupported }
 
 func fmExchange(_ *os.File, _ string, _ *os.File, _ string) error { return errors.ErrUnsupported }
 

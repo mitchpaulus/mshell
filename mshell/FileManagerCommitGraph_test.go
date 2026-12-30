@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -424,7 +425,8 @@ func TestFmEntryKinds(t *testing.T) {
 							}
 						}
 						ctx := &fmMutationContext{Context: context.Background(), publishing: func(p *fmPublication) {
-							p.noSwap, p.noFlag = plain, plain
+							// Windows always has the exclusive rename.
+							p.noSwap, p.noFlag = plain, plain && runtime.GOOS != "windows"
 						}}
 						info, err := fmTestInfo(t, src), error(nil)
 						if move {
