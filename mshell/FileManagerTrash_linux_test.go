@@ -21,7 +21,7 @@ func TestFmTrashCapture(t *testing.T) {
 		if conflict {
 			fmTestFile(t, files, "example", "unrelated")
 		}
-		err := fmTrash(context.Background(), src, fmTestInfo(t, src))
+		_, err := fmTrash(context.Background(), src, fmTestInfo(t, src))
 		meta := filepath.Join(dir, "Trash", "info", "example.trashinfo")
 		if conflict {
 			if err == nil || fileText(t, files, "example") != "unrelated" || fileText(t, dir, "example") != "chosen" {
@@ -61,7 +61,7 @@ func TestFmTrashReplaced(t *testing.T) {
 			return nil
 		}
 	}}
-	if err := d.install(ctx, src, fmTestInfo(t, src)); err != nil {
+	if _, err := d.install(ctx, src, fmTestInfo(t, src)); err != nil {
 		t.Fatal(err)
 	}
 	info := fileText(t, filepath.Join(dir, "Trash", "info"), "a file.trashinfo")
@@ -89,7 +89,7 @@ func TestFmTrashElsewhere(t *testing.T) {
 		t.Skip("this user has a trash in /dev/shm")
 	}
 	defer os.RemoveAll(top)
-	if err := fmTrash(context.Background(), src, fmTestInfo(t, src)); err != nil {
+	if _, err := fmTrash(context.Background(), src, fmTestInfo(t, src)); err != nil {
 		t.Fatal(err)
 	}
 	info := fileText(t, filepath.Join(top, "info"), "a file.trashinfo")

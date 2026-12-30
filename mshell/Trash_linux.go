@@ -15,43 +15,43 @@ import (
 
 // fmTrash moves an entry to a trash of the FreeDesktop.org Trash spec. That is
 // always one on the same file system, so nothing is copied and then deleted.
-func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
+func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) (fmOutcome, error) {
 	return fmTrashOld(ctx, absPath, absPath, expected)
 }
 
 // fmTrashOld moves the entry at absPath to the trash, to be restored to
 // original, which is on the same file system.
-func fmTrashOld(ctx context.Context, absPath, original string, expected os.FileInfo) error {
+func fmTrashOld(ctx context.Context, absPath, original string, expected os.FileInfo) (fmOutcome, error) {
 	home := os.Getenv("XDG_DATA_HOME")
 	if home == "" {
 		dir, err := os.UserHomeDir()
 		if err != nil {
-			return err
+			return fmStayed, err
 		}
 		home = filepath.Join(dir, ".local", "share")
 	}
-	err := trashInto(ctx, filepath.Join(home, "Trash"), absPath, original, original, expected)
-	if !errors.Is(err, unix.EXDEV) {
-		return err
+	outcome, err := trashInto(ctx, filepath.Join(home, "Trash"), absPath, original, original, expected)
+	if outcome != fmStayed || !errors.Is(err, unix.EXDEV) {
+		return outcome, err
 	}
 	// Only the kernel knows whether a rename between two directories works.
 	parent, err := filepath.EvalSymlinks(filepath.Dir(absPath))
 	if err != nil {
-		return err
+		return fmStayed, err
 	}
 	top := fmTopDir(parent)
 	trash, err := topTrash(top, os.Getuid())
 	if err != nil {
-		return fmt.Errorf("no trash can be made on the file system at %s: %w", top, err)
+		return fmStayed, fmt.Errorf("no trash can be made on the file system at %s: %w", top, err)
 	}
 	// The drive can be mounted elsewhere when the entry is restored.
 	dir, err := filepath.EvalSymlinks(filepath.Dir(original))
 	if err != nil {
-		return err
+		return fmStayed, err
 	}
 	relative, err := filepath.Rel(top, filepath.Join(dir, filepath.Base(original)))
 	if err != nil {
-		return err
+		return fmStayed, err
 	}
 	return trashInto(ctx, trash, absPath, original, relative, expected)
 }
@@ -107,15 +107,15 @@ func topTrash(top string, uid int) (string, error) {
 
 // trashInto moves an entry to the trash in trashDir. original is the path
 // to restore it to, and restore is how the trash writes that.
-func trashInto(ctx context.Context, trashDir, absPath, original, restore string, expected os.FileInfo) error {
+func trashInto(ctx context.Context, trashDir, absPath, original, restore string, expected os.FileInfo) (fmOutcome, error) {
 	filesDir := filepath.Join(trashDir, "files")
 	infoDir := filepath.Join(trashDir, "info")
 
 	if err := os.MkdirAll(filesDir, 0700); err != nil {
-		return err
+		return fmStayed, err
 	}
 	if err := os.MkdirAll(infoDir, 0700); err != nil {
-		return err
+		return fmStayed, err
 	}
 
 	baseName := filepath.Base(original)
@@ -131,7 +131,7 @@ func trashInto(ctx context.Context, trashDir, absPath, original, restore string,
 			break
 		}
 		if !errors.Is(err, os.ErrExist) {
-			return err
+			return fmStayed, err
 		}
 		ext := filepath.Ext(baseName)
 		stem := baseName[:len(baseName)-len(ext)]
@@ -147,19 +147,20 @@ func trashInto(ctx context.Context, trashDir, absPath, original, restore string,
 	if closeErr := infoFile.Close(); err == nil {
 		err = closeErr
 	}
+	outcome := fmStayed
 	if err == nil {
 		var parent os.FileInfo
 		parent, err = fmStat(filesDir)
 		if err == nil {
 			dest := fmDestination{path: filepath.Join(filesDir, trashName), parent: parent}
-			err = dest.install(ctx, absPath, expected)
+			outcome, err = dest.install(ctx, absPath, expected)
 		}
 	}
-	var installed *fmInstalled
-	if err != nil && !errors.As(err, &installed) {
+	// Without this an entry in the trash cannot be restored.
+	if err != nil && outcome == fmStayed {
 		os.Remove(infoFile.Name())
 	}
-	return err
+	return outcome, err
 }
 
 // encodeTrashPath percent-encodes a path per the FreeDesktop trash spec.

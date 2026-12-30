@@ -9,7 +9,7 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
-(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitGraph|CutGraph|Kill|EntryKinds|RenameCase|FileOpsTraces|EscapeBeforeMutation|ReusedID|RetireCut|NoTrash|TrashReplaced|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitGraph|CutGraph|Faults|Kill|EntryKinds|RenameCase|FileOpsTraces|EscapeBeforeMutation|ReusedID|RetireCut|NoTrash|TrashReplaced|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log. TLC unpacks its own modules into the
@@ -30,14 +30,14 @@ model() {
     echo "Passed $1: $(grep 'distinct states found, 0 states left' "$1.log" | tail -n 1)"
 }
 
-# mistake MODULE STEP WRONG KIND PROPERTY [OTHERS]: with WRONG from MODULE in
-# place of STEP, PROPERTY fails. OTHERS is for Commit.
+# mistake MODULE STEP WRONG KIND PROPERTY [OTHERS [FAILS]]: with WRONG from
+# MODULE in place of STEP, PROPERTY fails. OTHERS and FAILS are for Commit.
 mistake() {
     spec=Spec
     others=
     case "$1" in
         ReplayMistakes) spec=ReplaySpec ;;
-        CommitMistakes) others="CONSTANT Others = ${6:-TRUE}" ;;
+        CommitMistakes) others="CONSTANTS Others = ${6:-TRUE} Fails = ${7:-TRUE}" ;;
     esac
     printf 'SPECIFICATION %s\nCHECK_DEADLOCK FALSE\n%s\nCONSTANT %s <- %s\n%s %s\n' "$spec" "$others" "$2" "$3" "$4" "$5" > "$3.cfg"
     if tlc "$3" "$1" ||
@@ -73,6 +73,7 @@ finish
 
 model Commit & pids="$pids $!"
 model CommitAlone Commit & pids="$pids $!"
+model CommitFails Commit & pids="$pids $!"
 model GoIsAllowed CommitGraph & pids="$pids $!"
 model GoDoesAll CommitGraph & pids="$pids $!"
 mistake CommitMistakes MoveLink CheckThenRename INVARIANT NoLoss & pids="$pids $!"
@@ -82,7 +83,9 @@ mistake CommitMistakes Retired DropUnseen INVARIANT NoLoss & pids="$pids $!"
 mistake CommitMistakes Retired BlindRetire INVARIANT Quiet & pids="$pids $!"
 mistake CommitMistakes PutS SilentSpare INVARIANT Quiet & pids="$pids $!"
 mistake CommitMistakes Unswap TrustUndo INVARIANT Quiet & pids="$pids $!"
-mistake CommitMistakes Move HideSource INVARIANT Named FALSE & pids="$pids $!"
+mistake CommitMistakes Move HideSource INVARIANT Named FALSE FALSE & pids="$pids $!"
+mistake CommitMistakes Unseen BlindLook INVARIANT Honest FALSE & pids="$pids $!"
+mistake CommitMistakes Unanswered TrustError INVARIANT Honest FALSE & pids="$pids $!"
 finish
 
 model CutGoIsAllowed CutReplay & pids="$pids $!"
@@ -90,6 +93,7 @@ model CutGoDoesAll CutReplay & pids="$pids $!"
 model Cut & pids="$pids $!"
 mistake CutMistakes Pin LatePin INVARIANT Target & pids="$pids $!"
 mistake CutMistakes Retire LoseResult INVARIANT Settled & pids="$pids $!"
+mistake CutMistakes Retire KeepUnsure INVARIANT Settled & pids="$pids $!"
 mistake CutMistakes Retire ByPath PROPERTY NewerSurvives & pids="$pids $!"
 mistake CutMistakes More IgnoreEscape INVARIANT Stops & pids="$pids $!"
 mistake CutMistakes Tell Hush INVARIANT Stops & pids="$pids $!"

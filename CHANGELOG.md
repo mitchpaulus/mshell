@@ -162,6 +162,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Press Escape to cancel a batch. A move already in progress settles before the next command, and a completed move leaves any newer cut of the same path alone.
   Overwriting a file puts the old one in the trash. Without a trash it stays beside the new one, and a message names it.
   Rename, paste and overwrite do not remove a file that another program saves at the same moment, and name every path to check if one did.
+  If a drive fails so that nobody can tell whether a cut entry moved, it leaves the clipboard, and the message says where to look.
   On Linux, an entry on another filesystem goes to the trash of that filesystem instead of being copied.
   On Windows, the system asks before trash deletes something for good, such as on a drive without a recycle bin.
   Close older file managers before upgrading because they cannot read newly saved cuts.

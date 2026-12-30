@@ -182,11 +182,13 @@ func TestFmFileOpsTraces(t *testing.T) {
 
 func fmBatchTable() string {
 	var proof strings.Builder
-	proof.WriteString("Definition go_batch (i f c : bool) : bool * bool :=\nmatch i,f,c with\n")
-	for j := range 8 {
-		i, f, c := j&4 != 0, j&2 != 0, j&1 != 0
-		count, more := fmBatchStep(i, f, c)
-		fmt.Fprintf(&proof, "| %t, %t, %t => (%t, %t)\n", i, f, c, count, more)
+	proof.WriteString("Definition go_batch (o : fate) (f c : bool) : bool * bool * bool :=\nmatch o,f,c with\n")
+	for _, o := range []fmOutcome{fmUnsure, fmStayed, fmMoved} {
+		for j := range 4 {
+			f, c := j&2 != 0, j&1 != 0
+			retire, count, more := fmBatchStep(o, f, c)
+			fmt.Fprintf(&proof, "| %s, %t, %t => (%t, %t, %t)\n", fmFates[o], f, c, retire, count, more)
+		}
 	}
 	proof.WriteString("end.\n")
 	return proof.String()

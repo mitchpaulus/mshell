@@ -24,15 +24,15 @@ func TestMain(m *testing.M) {
 	}
 	if plan := os.Getenv("FM_TEST_KILL"); plan != "" {
 		if runtime.GOOS != "linux" {
-			fmTestTrash = func(_ context.Context, path, _ string, _ os.FileInfo) error {
-				return os.Rename(path, filepath.Join(os.Getenv("FM_TEST_DIR"), "data", "trashed"))
+			fmTestTrash = func(_ context.Context, path, _ string, _ os.FileInfo) (fmOutcome, error) {
+				return fmMoved, os.Rename(path, filepath.Join(os.Getenv("FM_TEST_DIR"), "data", "trashed"))
 			}
 		}
 		fmKillChild(plan, os.Getenv("FM_TEST_DIR"))
 		return
 	}
 	// Nothing that a test overwrites goes to the trash of whoever runs it.
-	fmTestTrash = func(_ context.Context, path, _ string, _ os.FileInfo) error { return os.Remove(path) }
+	fmTestTrash = func(_ context.Context, path, _ string, _ os.FileInfo) (fmOutcome, error) { return fmMoved, os.Remove(path) }
 	os.Exit(m.Run())
 }
 

@@ -834,6 +834,8 @@ Paste uses the list you started with, even if another file manager changes the c
 Finishing a move leaves a newer cut of the same path on the clipboard.
 Close older versions of the file manager before upgrading. They cannot read cuts saved by this version.
 If only part of the batch succeeds, the message gives the count and the remaining cut entries stay on the clipboard.
+If a drive stops answering and the file manager cannot tell whether an entry moved, that entry leaves the clipboard too,
+since another file can have its old name by then. The message says where to look. Cut the entry again if it is still there.
 If a change could not be saved or the file manager is still waiting for confirmation after two seconds when you quit,
 it prints a warning on standard error.
 </p>
@@ -934,6 +936,7 @@ Long failure messages appear again on standard error when you leave.
 On Linux, an entry goes to the trash of its own file system.
 That is <code>~/.local/share/Trash</code>, or <code>.Trash/&lt;user id&gt;</code> or <code>.Trash-&lt;user id&gt;</code> at the top of another file system.
 If none can be made there, trashing fails.
+If it is not certain that an entry reached the trash, the trash keeps the note of where it came from, so that it can be restored.
 On Windows, the system asks before it deletes something for good, such as on a drive without a recycle bin.
 </p>
 

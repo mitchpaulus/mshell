@@ -50,18 +50,20 @@ func TestFmRetireCut(t *testing.T) {
 }
 
 // TestFmCutGraph pastes a cut of two entries, the first over an existing one.
-// Another program replaces that one, the entry is cut again, Escape comes or
-// the call fails, in every order there is. A row has what happened in which
+// Another program replaces that one, the entry is cut again, Escape comes, the
+// call fails or nobody can tell whether it did, in every order there is. A row has what happened in which
 // phase of formal-ver/file-manager/Cut.tla, and the disk, the clipboard and
 // the message at the end. check.sh compares the rows with the model.
 func TestFmCutGraph(t *testing.T) {
 	phases := []string{"no", "prompt", "ready", "call", "result"}
 	rows := map[string]bool{}
-	for i := range 2 * 2 * 2 * len(phases) * len(phases) {
-		replaced, fails, escapeFirst := i&1 != 0, i&2 != 0, i&4 != 0
-		recut, escape := phases[i/8%len(phases)], phases[i/8/len(phases)]
-		if row := cutRow(t, replaced, fails, escapeFirst, recut, escape); row != "" {
-			rows[row] = true
+	for i := range 2 * 2 * len(phases) * len(phases) {
+		replaced, escapeFirst := i&1 != 0, i&2 != 0
+		recut, escape := phases[i/4%len(phases)], phases[i/4/len(phases)]
+		for _, fails := range []string{"", "swap", "swap and drive", "drive"} {
+			if row := cutRow(t, replaced, escapeFirst, fails, recut, escape); row != "" {
+				rows[row] = true
+			}
 		}
 	}
 	list := slices.Sorted(maps.Keys(rows))
@@ -75,7 +77,9 @@ func TestFmCutGraph(t *testing.T) {
 }
 
 // cutRow is one such paste, or "" if it ended before all of that happened.
-func cutRow(t *testing.T, replaced, fails, escapeFirst bool, recut, escape string) string {
+// fails is the call that does. The drive is gone before the entry moves, or
+// after that but before anyone has seen it.
+func cutRow(t *testing.T, replaced, escapeFirst bool, fails, recut, escape string) string {
 	fm := fmTestManager(t, "", "report")
 	dir := t.TempDir()
 	src, later := fmTestFile(t, dir, "report", "chosen"), fmTestFile(t, dir, "later", "queued")
@@ -148,18 +152,24 @@ func cutRow(t *testing.T, replaced, fails, escapeFirst bool, recut, escape strin
 			return
 		}
 		hold("ready")
+		gone := false
 		p.before = func(step string) error {
-			switch step {
-			case "src1":
+			switch {
+			case gone:
+				return os.ErrPermission
+			case step == "src1":
 				hold("call")
-			case "swap":
-				if fails {
-					happened["call"] = "fail"
-					hold("result")
-					return os.ErrPermission
-				}
-			case "dst2", "dstF", "linked": // it is in place
-				happened["call"] = "ok"
+			case step == "swap" && fails == "swap":
+				happened["call"] = "stayed"
+				hold("result")
+				return os.ErrPermission
+			case step == "swap" && fails == "swap and drive", slices.Contains([]string{"dst2", "dstF", "linked"}, step) && fails == "drive":
+				happened["call"] = "unsure"
+				hold("result")
+				gone = true
+				return os.ErrPermission
+			case step == "dst2" || step == "dstF" || step == "linked": // it is in place
+				happened["call"] = "moved"
 				hold("result")
 			}
 			return nil
@@ -171,7 +181,7 @@ func cutRow(t *testing.T, replaced, fails, escapeFirst bool, recut, escape strin
 		time.Sleep(100 * time.Microsecond) // a worker that was left behind
 	}
 	finishTestListing(fm)
-	if happened["recut"] != recut || happened["escape"] != escape || fails && happened["call"] != "fail" {
+	if happened["recut"] != recut || happened["escape"] != escape || fails != "" && happened["call"] == "no" {
 		return ""
 	}
 
@@ -199,7 +209,7 @@ func cutRow(t *testing.T, replaced, fails, escapeFirst bool, recut, escape strin
 	row := fmt.Sprintf("<<%s, %q, %q, %q, %s, %q, %q, %q>>", tlaBool(replaced),
 		recut, escape, happened["call"], tlaBool(committed), clip, rest, told)
 	// The main promises, for systems and test runs without the model.
-	if clip == "empty" && !committed || clip == "first" && committed {
+	if clip == "empty" && !committed && happened["call"] != "unsure" || clip == "first" && (committed || happened["call"] == "unsure") {
 		t.Fatal("wrong cut list", row)
 	} else if (clip == "new") != (recut != "no") {
 		t.Fatal("retired a newer cut", row)

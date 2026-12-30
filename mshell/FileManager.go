@@ -2166,9 +2166,15 @@ func (fm *FileManager) commitRename(line fmLine) {
 		return
 	}
 	dest := fmDestination{path: filepath.Join(filepath.Dir(oldPath), newName), parent: line.parent}
-	if !fm.releasePreviewWatch() || !fm.doFileOp("Rename", func(ctx context.Context) error {
+	if !fm.releasePreviewWatch() {
+		return
+	}
+	if outcome, ok := fm.moveJob("Rename", func(ctx context.Context) (fmOutcome, error) {
 		return dest.install(ctx, oldPath, line.source)
-	}, true, nil) {
+	}); !ok {
+		if outcome != fmStayed {
+			fm.loadDirectory()
+		}
 		return
 	}
 
@@ -2419,13 +2425,13 @@ func (fm *FileManager) clipboardPaste() {
 		return
 	}
 	parent := fm.listing.identity
-	done := 0
+	retired, done := 0, 0
 	var kept []string // replaced entries that no trash could take
 	defer func() {
-		if n := min(done, len(cut)); n > 0 {
+		if n := min(retired, len(cut)); n > 0 {
 			fm.editShare(shareEdit{kind: shareEditUncut, paths: cut[:n], ids: ids[:n]})
 		}
-		if done != total && done > 0 {
+		if done != total && retired > 0 {
 			fm.fail(fmt.Sprintf("Pasted %d of %d. %s", done, total, fm.statusMsg))
 		}
 		if len(kept) > 0 {
@@ -2435,14 +2441,17 @@ func (fm *FileManager) clipboardPaste() {
 			}
 			fm.fail(message)
 		}
-		if done > 0 {
+		if retired > 0 {
 			fm.loadDirectory()
 		}
 	}()
 	for _, paths := range [][]string{cut, copied} {
 		for _, src := range paths {
-			installed := fm.pasteOne(src, done < len(cut), parent, &kept)
-			count, more := fmBatchStep(installed, fm.failure != nil, fm.cancelled)
+			outcome := fm.pasteOne(src, done < len(cut), parent, &kept)
+			retire, count, more := fmBatchStep(outcome, fm.failure != nil, fm.cancelled)
+			if retire {
+				retired++
+			}
 			if count {
 				done++
 			}
@@ -2456,12 +2465,12 @@ func (fm *FileManager) clipboardPaste() {
 	}
 }
 
-func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept *[]string) bool {
+func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept *[]string) fmOutcome {
 	base := filepath.Base(src)
 	dest := fmDestination{path: filepath.Join(fm.currentDir, base), parent: parent, kept: kept}
 	version := src == dest.path
 	if version && move {
-		return true
+		return fmMoved // it is there already
 	}
 	var source, existing os.FileInfo
 	var pins fmPins
@@ -2480,7 +2489,7 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept 
 		}
 		return err
 	}, false, pins.close) {
-		return false
+		return fmStayed
 	}
 	defer pins.close()
 	if existing != nil && !version {
@@ -2492,40 +2501,32 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept 
 			fm.cancelled = true
 			fm.queued = nil
 			fm.fail("Paste cancelled.")
-			return false
+			return fmStayed
 		case 1:
 			dest.replace = existing
 		case 2:
 			version = true
 		}
 	}
-	err, ok := fmRunJob(fm, func(ctx context.Context) error {
+	outcome, _ := fm.moveJob("Paste", func(ctx context.Context) (fmOutcome, error) {
 		if version {
 			name, err := versionedPathContext(ctx, dest.path)
 			if err != nil {
-				return err
+				return fmStayed, err
 			}
 			dest.path = name
 		}
 		if move {
 			return dest.install(ctx, src, source)
 		}
-		return dest.copyEntry(ctx, src, source)
-	}, true, nil)
-	if !ok {
-		return false
-	}
-	if err != nil {
-		fm.fail("Paste: " + err.Error())
-		// Only a top-level move is known to have completed. A recursive
-		// copy may have stopped in the middle of a merge.
-		var installed *fmInstalled
-		return move && errors.As(err, &installed)
-	}
-	if fm.cancelled {
-		fm.fail("Paste finished this entry before cancellation took effect.")
-	}
-	return true
+		// Whatever a copy did, its source stayed. It counts only when all of
+		// it is done: a merge can have stopped in the middle.
+		if err := dest.copyEntry(ctx, src, source); err != nil {
+			return fmStayed, err
+		}
+		return fmMoved, nil
+	})
+	return outcome
 }
 
 // promptConflict asks the user how to handle a name conflict.
@@ -2613,11 +2614,13 @@ func (fm *FileManager) deleteEntry() {
 		return
 	}
 	for i, p := range paths {
-		if !fm.doFileOp("Trash", func(ctx context.Context) error {
+		if outcome, ok := fm.moveJob("Trash", func(ctx context.Context) (fmOutcome, error) {
 			return fmTrash(ctx, p, before[i])
-		}, true, nil) {
+		}); !ok {
 			if i > 0 {
 				fm.fail(fmt.Sprintf("Trashed %d of %d. %s", i, len(paths), fm.statusMsg))
+			}
+			if i > 0 || outcome != fmStayed {
 				fm.loadDirectory()
 			}
 			return

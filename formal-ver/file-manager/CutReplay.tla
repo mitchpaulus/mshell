@@ -15,7 +15,7 @@ Follow ==
     /\ Next /\ UNCHANGED row
     /\ (when'.recut # when.recut => Due(2, when.recut))
     /\ (when'.escape # when.escape => Due(3, when.escape) /\ ~Due(2, when.recut))
-    /\ (when'.call # when.call => when'.call = row[4])
+    /\ (when'.call # when.call => when'.call = row[4] /\ committed' = row[5])
     /\ (phase' # phase /\ when'.escape = when.escape =>
             ~Due(2, when.recut) /\ ~Due(3, when.escape) /\ replaced = row[1])
     /\ (when'.escape # when.escape => replaced = row[1])

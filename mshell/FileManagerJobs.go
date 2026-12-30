@@ -302,6 +302,30 @@ func (fm *FileManager) doFileOp(label string, work func(context.Context) error, 
 	return true
 }
 
+// moveJob is doFileOp for an operation that moves an entry. It also returns
+// what became of the entry, since a failure does not tell.
+func (fm *FileManager) moveJob(label string, work func(context.Context) (fmOutcome, error)) (outcome fmOutcome, ok bool) {
+	type result struct {
+		outcome fmOutcome
+		err     error
+	}
+	r, ran := fmRunJob(fm, func(ctx context.Context) result {
+		outcome, err := work(ctx)
+		return result{outcome, err}
+	}, true, nil)
+	if !ran {
+		return fmStayed, false // it never started
+	}
+	if r.err != nil {
+		fm.fail(label + ": " + r.err.Error())
+		return r.outcome, false
+	}
+	if fm.cancelled {
+		fm.fail(label + " finished before cancellation took effect.")
+	}
+	return r.outcome, true
+}
+
 func (fm *FileManager) openable(path string) bool {
 	return fm.fileOp("Open", func(ctx context.Context) error {
 		info, err := os.Stat(path)
@@ -387,7 +411,8 @@ func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.Fi
 		if !sameEntry(src, info) {
 			return errFmChanged
 		}
-		return d.publish(ctx, tmp, stage, true)
+		_, err = d.publish(ctx, tmp, stage, true)
+		return err
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("cannot copy a special file")
@@ -426,7 +451,7 @@ func (d fmDestination) copyLink(ctx context.Context, src string, info os.FileInf
 	}
 	err = errFmChanged
 	if sameEntry(src, info) {
-		err = d.publish(ctx, tmp, link, true)
+		_, err = d.publish(ctx, tmp, link, true)
 	}
 	if err != nil && sameEntry(tmp, link) {
 		os.Remove(tmp)

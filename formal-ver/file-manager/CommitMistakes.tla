@@ -2,7 +2,7 @@
 EXTENDS Commit
 \* Look and then use a rename that replaces.
 CheckThenRename ==
-    /\ pc = "moveLink" /\ Go("dstF") /\ dst' = src /\ src' = None
+    /\ pc = "moveLink" /\ src # None /\ Go("dstF") /\ dst' = src /\ src' = None
     /\ lost' = (lost \/ Destroys(dst, {src, held, spare})) /\ UNCHANGED <<held, spare, trash, theirs>>
 \* Remove the source by its public name after looking at it.
 DeleteInPlace == "unlinkS"
@@ -22,7 +22,16 @@ SilentSpare ==
 \* Say that nothing was moved once the swap is undone.
 TrustUndo ==
     /\ pc = "unswap"
-    /\ IF None \in {src, dst} THEN Go("retry") /\ UNCHANGED <<disk, theirs, lost>> ELSE Exchange("retry")
+    /\ IF ~swap \/ None \in {src, dst} THEN Go("retry") /\ UNCHANGED <<disk, theirs, lost>> ELSE Exchange("retry")
+\* Take a look that failed for one that saw that the file did not arrive.
+BlindLook == "stayed"
+\* Take an error for a call that did nothing.
+TrustError ==
+    CASE pc \in {"swap", "move", "moveLink"} -> Refused("stayed")
+      [] pc = "aside" -> "retry"
+      [] pc = "unswap" -> "src3"
+      [] pc = "retire" -> "retireErr"
+      [] OTHER -> "report"
 \* Take the source first, as with a private directory.
 HideSource ==
     /\ pc = "move" /\ spare' = src /\ src' = None /\ Go("dstF")

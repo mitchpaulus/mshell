@@ -63,11 +63,11 @@ func fmKillChild(plan, dir string) {
 	d := fmDestination{path: dst, parent: info(filepath.Dir(dst)), replace: info(dst), kept: new([]string)}
 	switch op {
 	case "move":
-		err = d.install(ctx, src, info(src))
+		_, err = d.install(ctx, src, info(src))
 	case "copy":
 		err = d.copyEntry(ctx, src, info(src))
 	case "trash":
-		err = fmTrashOld(ctx, src, src, info(src))
+		_, err = fmTrashOld(ctx, src, src, info(src))
 	}
 	if err != nil && meddle == 0 {
 		check(err)

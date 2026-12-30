@@ -92,7 +92,7 @@ func TestFmEscapeBeforeMutation(t *testing.T) {
 	release, result := make(chan struct{}), make(chan error, 1)
 	_, ok := fmRunJob(fm, func(ctx context.Context) error {
 		<-release
-		err := d.install(ctx, src, info)
+		_, err := d.install(ctx, src, info)
 		result <- err
 		return err
 	}, true, nil)
@@ -167,7 +167,7 @@ func TestFmLeftoverReceipt(t *testing.T) {
 // from its first entry, and the user has to hear of every one at the end.
 func TestFmNoTrash(t *testing.T) {
 	defer func(trash fmTrashFunc) { fmTestTrash = trash }(fmTestTrash)
-	fmTestTrash = func(context.Context, string, string, os.FileInfo) error { return os.ErrPermission }
+	fmTestTrash = func(context.Context, string, string, os.FileInfo) (fmOutcome, error) { return fmStayed, os.ErrPermission }
 	fm := fmTestManager(t, "", "a", "b", "tree/")
 	fmTestFile(t, filepath.Join(fm.currentDir, "tree"), "inner", "tree/inner")
 	dir := t.TempDir()

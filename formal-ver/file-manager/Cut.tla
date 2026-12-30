@@ -10,14 +10,17 @@ VARIABLES phase,     \* prompt, ready (a worker looks), call, result, settled, d
           committed, clip,
           rest,      \* the second entry: waiting, moved or left
           told,      \* nothing or failure
-          when       \* what happened in which phase, and how the call ended
+          when       \* what happened in which phase, and what the calls say:
+                     \* that the entry stayed, moved, or that this is unsure
 vars == <<phase, replaced, held, committed, clip, rest, told, when>>
 
 Pin == TRUE
 Matches == ~replaced \/ ~held
 Escaped == when.escape # "no"
-Retire == committed /\ clip = "first"
-More == committed /\ ~Escaped
+\* Only an entry that is known to have stayed stays on the clipboard. Otherwise
+\* the next paste could move whatever has its name by then.
+Retire == when.call \in {"moved", "unsure"} /\ clip = "first"
+More == when.call = "moved" /\ ~Escaped
 Tell == IF More THEN "nothing" ELSE "failure"
 \* Escape ends the wait at once, unless a call may have changed something.
 Leaves == phase \in {"prompt", "ready"}
@@ -45,7 +48,8 @@ Start ==
     /\ UNCHANGED <<held, replaced, committed, clip, rest, told, when>>
 Finish ==
     /\ phase = "call" /\ phase' = "result" /\ committed' \in BOOLEAN
-    /\ when' = [when EXCEPT !.call = IF committed' THEN "ok" ELSE "fail"]
+    \* Honest and Exact in Commit are what makes this so.
+    /\ \E fate \in {"unsure", IF committed' THEN "moved" ELSE "stayed"} : when' = [when EXCEPT !.call = fate]
     /\ UNCHANGED <<held, replaced, clip, rest, told>>
 Account ==
     /\ phase \in {"result", "settled"} /\ phase' = "done" /\ held' = FALSE
@@ -58,10 +62,12 @@ Next == Swap \/ Recut \/ Escape \/ Steps
 Spec == Init /\ [][Next]_vars /\ WF_vars(Steps)
 
 Target == committed => ~replaced
-Settled == phase = "done" => (clip # "first" <=> committed \/ when.recut # "no")
+Settled == phase = "done" =>
+    /\ clip = "first" => ~committed /\ when.call # "unsure"
+    /\ clip = "empty" => committed \/ when.call = "unsure"
 NewerSurvives == [][clip = "new" => clip' = "new"]_vars
 \* After an Escape or a failure nothing else moves, and the user is told.
-Stops == phase = "done" /\ (Escaped \/ ~committed) => rest = "left" /\ told = "failure"
+Stops == phase = "done" /\ (Escaped \/ when.call # "moved") => rest = "left" /\ told = "failure"
 \* Without a word everything was done.
 Silent == phase = "done" /\ told = "nothing" => committed /\ rest = "moved"
 \* An Escape before the call changes nothing.

@@ -262,7 +262,8 @@ func TestFmWrongEntry(t *testing.T) {
 	} {
 		d := fmDestination{path: filepath.Join(dir, "dst"), parent: tc.parent}
 		ctx := context.Background()
-		for _, err := range []error{d.install(ctx, src, tc.source), d.copyEntry(ctx, src, tc.source)} {
+		_, moved := d.install(ctx, src, tc.source)
+		for _, err := range []error{moved, d.copyEntry(ctx, src, tc.source)} {
 			if left, _ := os.ReadDir(dir); !errors.Is(err, errFmChanged) || len(left) != 0 || fileText(t, other, "src") != "chosen" {
 				t.Fatal(err, left)
 			}
