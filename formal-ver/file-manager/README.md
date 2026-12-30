@@ -113,7 +113,10 @@ The implementation accepts up to 1024 queued tokens.
 
 [TestFmFileOpsTraces](../../mshell/FileManagerTrace_test.go) drives real input handling, listing, paste workers and frame writing in temporary directories.
 It holds the first listing until the type-ahead has been consumed.
-The six runs cover success, a missing source with one or two quits, partial completion, failed startup and Escape.
+The seven runs cover success, a missing source with one or two quits, partial completion, failed startup, Escape and a name conflict with two queued quits.
+In the conflict run, a queued quit declines the question before its frame is written.
+This is the same `Escape` transition as cancellation during a wait.
+The fixture checks that the original file survives and that the next quit cannot close the pane before the cancellation is written.
 On failure the test withholds the output writer through another quit, then checks the text sent and presses quit again.
 
 | FileOps variable | Observation |
@@ -137,7 +140,9 @@ EOF, a broken terminal and process termination are outside normal quit. The UI a
 [TestFmCommitTable](../../mshell/FileManagerTrace_test.go) calls [decideCommit](../../mshell/FileManagerCommit.go) on all 16 combinations of cancellation, matching identity, occupancy and overwrite permission.
 The only generated inputs to the proof are those results.
 `decision_refines` checks the table against an independent specification.
-`publish_refines` includes a concurrent creator and I/O failure.
+`publish_refines` includes a competing entry and I/O failure.
+It abstracts both substitution before backup and creation before publication as `arrived`.
+The TLA+ model separates these steps and models recovery.
 `batch_refines` proves by induction that the abstract loop completes exactly a permitted prefix up to the first refusal or error.
 The proof trusts the Go build and exporter. It does not verify the Go loop, the collection of those four inputs or the syscall implementations.
 
@@ -146,14 +151,23 @@ The proof trusts the Go build and exporter. It does not verify the Go loop, the 
 | New name | Linux uses `RENAME_NOREPLACE`, macOS uses `RENAME_EXCL` and Windows omits `MOVEFILE_REPLACE_EXISTING`. The OS must reject an occupied name atomically. An unsupported operation fails. `TestFmExclusiveInstall` inserts a competing file or directory at the final check. `BlindRename` must violate `Preserved`. |
 | Cancellation | Staged writes and moves sample cancellation before the rename. `IgnoreCancel` must violate `Authorized`. `TestFmBindingWrite` and `TestFmCommitBoundary` cover cancellation, write failure and completed replacement. A syscall past this boundary may still finish. |
 | Confirmed targets | `TestFmReplacedDuringQuestion` replaces an entry or parent while a question is open. `TestFmRenameConflict` checks that rename cannot replace an occupied name. |
+| Replacement and rollback | `TestFmExclusiveReplace` substitutes an occupant, takes the name during backup and forces a failed installation. `BlindReplace` and `BlindRestore` must both violate `Preserved`. |
+| Paths and aliases | `TestFmBindingWriteSymlinkParent` compares the binding's target with an ordinary read through a link and `..`. `TestFmCutHardLink` checks that a move between aliases cannot retire a cut. |
 | Partial progress | `TestFmPartialCutAndOtherPane` checks the clipboard snapshot and retirement of completed cuts while another pane edits it. `TestFmCopyTree` checks explicit directory merging. |
 | Terminal | `TestFmFrameReceipt` checks coalescing and failed writes. A submitted frame alone cannot acknowledge a failure. |
 
-The model assumes that a validated identity remains stable through an authorized replacing rename.
-Linux and macOS pin the destination directory for publication.
+An overwrite moves the current occupant to a fresh backup directory using a no-replace rename.
+Only a matching backup authorizes installation and the destination must still be vacant.
+Rollback also uses a no-replace rename.
+`Preserved` requires that a competing entry remains at the destination or in the backup.
+The name can be briefly absent, and after a failed rollback the backup requires manual recovery.
+The model assumes exclusive access to the private backup, and treats cleanup of an authorized backup after installation as successful.
+Linux and macOS pin the destination and backup directories for the renames.
+The final overwrite check holds an open handle to the occupant through verification of the displaced entry.
+This prevents an unlink from freeing its ID for immediate reuse during that check.
 Windows captures the file ID from a handle before confirmation because Go can defer the ID lookup for path-based stat results.
-Source paths, Windows destination paths, trash and confirmed replacements still depend on path lookups.
-`os.SameFile` cannot prevent swaps after validation, detect edits to the same inode or exclude inode reuse.
+Source paths, Windows destination paths and trash still depend on path lookups.
+`os.SameFile` alone cannot prevent swaps after validation, detect edits to the same inode or exclude inode reuse before the handle is opened.
 Clipboard entries and selections identify paths until the operation snapshots them.
 The proof covers publication of one entry at a time.
 Merges publish children separately, and trash, direct append, concurrent content changes, metadata preservation and cleanup after a crash are outside that proof.
@@ -271,6 +285,8 @@ Only Linux tells the two apart. Elsewhere every report is taken as a change of n
 - After **Go**, actions needing the entries can wait for the first read while the event loop continues.
   Parent navigation, reload and quit can run immediately.
   Size results belong to a listing generation and only update its cache.
+- `TestFmReloadBeforeCut` checks ordering within a binding, outside the listing model.
+  An older read cannot satisfy an explicit reload, and an unsuccessful named lookup stops the binding before the cut.
 
 A previewed folder has a watch of its own, and its preview is made again after a report.
 

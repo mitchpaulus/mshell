@@ -772,7 +772,7 @@ and <code>fmHelp</code> and <code>fmHelpClose</code> to the help screen and back
         <tr> <td><code>fmTop</code>, <code>fmBottom</code></td> <td>Move the cursor to the first or last entry.</td> </tr>
         <tr> <td><code>fmDownBy FmDistance</code>, <code>fmUpBy FmDistance</code></td> <td>Move the cursor by a distance: <code>fmRows int</code> entries, or <code>fmPercent float</code> percent of the rows shown, so <code>50.0 fmPercent</code> is half a screen and follows the window as it is resized. It is at least one entry, and a distance of 0 or less makes the binding inert.</td> </tr>
         <tr> <td><code>fmSearchNext</code>, <code>fmSearchPrev</code></td> <td>Move the cursor to the next or previous match of the last search.</td> </tr>
-        <tr> <td><code>fmCursorTo str</code></td> <td>Put the cursor on the entry with this name, if there is one.</td> </tr>
+        <tr> <td><code>fmCursorTo str</code></td> <td>Put the cursor on the entry with this name. If it is missing, show an error and stop the binding.</td> </tr>
         <tr> <td colspan="2"><em>In <code>fmModeNormal</code>.</em></td> </tr>
         <tr> <td><code>fmOpen</code></td> <td>Enter the directory under the cursor, or open the file: a text file in <code>$EDITOR</code>, anything else with the system's opener.</td> </tr>
         <tr> <td><code>fmParent</code></td> <td>Show the parent directory, with the cursor on the one you left. On Windows, at a drive's root, show the drives.</td> </tr>
@@ -841,6 +841,8 @@ Directory listings, file sizes and previews appear as they become available.
 The entries, and the preview of a folder, follow what other programs do.
 On some network drives, changes made by another computer are not reported.
 <code>fmReload</code> reads the directory again.
+When a binding uses the entries after <code>fmReload</code>, it waits for a read started after the request.
+For example, <code>[fmReload 'report' fmCursorTo fmCut]</code> with no selection cuts <code>report</code> or stops if it cannot be found.
 </p>
 
 <p>
@@ -857,9 +859,23 @@ An editor or a command given the terminal takes input itself until it returns.
 
 <p>
 When you paste, choose <code>o</code> to overwrite an existing entry or <code>v</code> to use a numbered name.
+Declining a conflict cancels the rest of the paste and discards queued keys.
+The cancellation message stays visible through queued quits.
+If the source and destination of a move are hard links to the same file, overwriting is refused and the cut stays on the clipboard.
+Use a numbered name to move it instead.
+Moving a directory over another directory also requires a different name.
 Overwriting a folder by copying into it merges the contents and may replace matching names inside it.
 If the merge stops partway through, files already copied stay in place.
 If a new name is taken while a copy or move is in progress, paste reports a conflict.
+</p>
+
+<p>
+When paste or a time-limited binding replaces a file, it first moves the old entry into a temporary directory beside it
+and checks that it is the expected entry.
+The destination name can be briefly absent.
+If installation fails, the file manager tries to restore the old entry without overwriting anything that appeared meanwhile.
+If another file occupies the name during recovery, the message gives the backup location.
+After an interruption, look for <code>.fm-backup-*/original</code> in the destination directory.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>

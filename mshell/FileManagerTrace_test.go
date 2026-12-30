@@ -16,9 +16,9 @@ func tlaBool(b bool) string {
 }
 
 // Capture FileOps.vars at the real listing wait, queue insertions, worker
-// boundaries, token dispatch and terminal writes. The fixture starts with
-// two missing destinations. Count actual files, independent of UI bookkeeping.
-func pasteTrace(t *testing.T, available int, keys string, fallback bool) string {
+// boundaries, token dispatch and terminal writes. Count actual files,
+// independent of UI bookkeeping.
+func pasteTrace(t *testing.T, available int, keys string, fallback, conflict bool) string {
 	t.Helper()
 	fm := fmTestManager(t, "")
 	src := t.TempDir()
@@ -34,6 +34,11 @@ func pasteTrace(t *testing.T, available int, keys string, fallback bool) string 
 		}
 	}
 	fm.share.edit(copies(paths...))
+	if conflict {
+		fmTestFile(t, fm.startedIn, "first", "incumbent")
+		// Neither the question nor the cancellation can be seen yet.
+		fm.output = &fmOutput{wake: make(chan struct{}, 1)}
+	}
 	fm.leaveListing()
 	if fallback {
 		fm.currentDir = filepath.Join(t.TempDir(), "missing")
@@ -61,6 +66,12 @@ func pasteTrace(t *testing.T, available int, keys string, fallback bool) string 
 		left := len(names)
 		for _, name := range names {
 			data, err := os.ReadFile(filepath.Join(fm.startedIn, name))
+			if conflict && name == "first" {
+				if err != nil || string(data) != "incumbent" {
+					t.Fatalf("unconfirmed overwrite: %q %v", data, err)
+				}
+				continue
+			}
 			if err == nil && string(data) == name {
 				left--
 			} else if !os.IsNotExist(err) {
@@ -102,7 +113,7 @@ func pasteTrace(t *testing.T, available int, keys string, fallback bool) string 
 	observe()
 	fm.observe = observe
 	end := fm.handleNextInput()
-	if available < len(names) || fallback || strings.Contains(keys, "\x1b") {
+	if available < len(names) || fallback || conflict || strings.Contains(keys, "\x1b") {
 		if end || failure == nil {
 			t.Fatalf("failure lost: %v", states)
 		}
@@ -121,6 +132,8 @@ func pasteTrace(t *testing.T, available int, keys string, fallback bool) string 
 		observe()
 		want := "Paste: "
 		switch {
+		case conflict:
+			want = "Paste cancelled."
 		case fallback:
 			want = "Cannot read "
 		case strings.Contains(keys, "\x1b"):
@@ -141,12 +154,13 @@ func pasteTrace(t *testing.T, available int, keys string, fallback bool) string 
 
 func TestFmFileOpsTraces(t *testing.T) {
 	traces := []string{
-		pasteTrace(t, 2, "pq", false),
-		pasteTrace(t, 0, "pq", false),
-		pasteTrace(t, 0, "pqq", false),
-		pasteTrace(t, 1, "pqq", false),
-		pasteTrace(t, 2, "pqq", true),
-		pasteTrace(t, 2, "pq\x1b", false),
+		pasteTrace(t, 2, "pq", false, false),
+		pasteTrace(t, 0, "pq", false, false),
+		pasteTrace(t, 0, "pqq", false, false),
+		pasteTrace(t, 1, "pqq", false, false),
+		pasteTrace(t, 2, "pqq", true, false),
+		pasteTrace(t, 2, "pq\x1b", false, false),
+		pasteTrace(t, 2, "pqq", false, true),
 	}
 	if dir := os.Getenv("FM_MODEL_DIR"); dir != "" {
 		data := "---- MODULE Observations ----\nTraces == <<\n" + strings.Join(traces, ",\n") + ">>\n====\n"

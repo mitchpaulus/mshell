@@ -75,7 +75,7 @@ jobs:
       working-directory: mshell
       run: |
         go build -o mshell
-        go test -run '^TestFm(BindingWrite|CommitBoundary|ExclusiveInstall|ReplacedDuringQuestion|RenameConflict|CopyTree|CopyLink)$'
+        go test -run '^TestFm(BindingWrite|BindingWriteSymlinkParent|CommitBoundary|ExclusiveInstall|ExclusiveReplace|CutHardLink|ReloadBeforeCut|FileOpsTraces|ReplacedDuringQuestion|RenameConflict|CopyTree|CopyLink)$'
 
   file-manager-proof:
     runs-on: ubuntu-latest

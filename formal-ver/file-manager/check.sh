@@ -67,6 +67,8 @@ finish
 
 model Commit & pids="$pids $!"
 mistake CommitMistakes CanPublish BlindRename PROPERTY Preserved & pids="$pids $!"
+mistake CommitMistakes CanPublish BlindReplace PROPERTY Preserved & pids="$pids $!"
+mistake CommitMistakes Rollback BlindRestore PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes Decide IgnoreCancel INVARIANT Authorized & pids="$pids $!"
 finish
 

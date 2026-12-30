@@ -9,16 +9,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Use a descriptor for the destination. Even if its name is reused after
-// validation, renameat cannot redirect a cut into the new directory.
-func (d fmDestination) publish(dir *os.File, from string, replace bool) error {
-	at, name := int(dir.Fd()), filepath.Base(d.path)
-	if replace {
-		return unix.Renameat(unix.AT_FDCWD, from, at, name)
+// Pin both ends of a backup or restore. Only an incoming source is
+// resolved by path. No step may overwrite a concurrent creator.
+func fmMoveExclusive(fromDir *os.File, from string, toDir *os.File, to string) error {
+	at := unix.AT_FDCWD
+	if fromDir != nil {
+		at, from = int(fromDir.Fd()), filepath.Base(from)
 	}
-	return renameExclusive(from, at, name)
+	return renameExclusive(at, from, int(toDir.Fd()), filepath.Base(to))
 }
 
 // Unix stat results already include the device and inode at lookup time.
 func fmStat(path string) (os.FileInfo, error)  { return os.Stat(path) }
 func fmLstat(path string) (os.FileInfo, error) { return os.Lstat(path) }
+
+func fmOpenEntry(path string) (*os.File, error) {
+	return os.OpenFile(path, fmEntryFlags, 0)
+}

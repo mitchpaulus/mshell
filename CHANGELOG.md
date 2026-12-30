@@ -161,7 +161,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The file manager follows changes to the directory shown, and to the folder previewed, as they happen. Listings, sizes and previews load in the background.
   You can keep navigating while file operations run and press Escape to stop waiting.
   Rename and paste protect newly occupied names, failed operations stay visible through queued quits, and a failed startup read discards pending commands.
+  A binding can reload, move to a named entry and act on it in order. A missing name stops the binding.
+  A move onto another hard link to the same file keeps the cut pending.
   Time-limited file manager bindings prepare a replacement before `writeFile` changes an existing file.
+  Overwrites check the displaced file and keep a recovery copy if another writer prevents restoration.
 - The file manager's clipboard and bookmarks show at once in every file manager that is open. A small background process shares them while any is open.
 
 ### Changed

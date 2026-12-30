@@ -426,23 +426,30 @@ func (fm *FileManager) stateValue(snap fmSnapshot, keys []KeyCode) *MShellDict {
 // run in the mode it finds stops the program. It reports whether the file
 // manager should end.
 func (fm *FileManager) runProgram(program []fmOp, key KeyCode) bool {
+	reloaded := false
 	for i, op := range program {
 		if !op.runsIn(fm.mode) {
 			fm.statusMsg = fmt.Sprintf("'%s' cannot run in %s; the rest of the binding did not run.", op.name(), fmModeNames[fm.mode])
 			return false
 		}
 		fm.onlyMoving = !slices.ContainsFunc(program[i:], func(op fmOp) bool { return !op.movesAround() })
-		if fm.mode == fmModeNormal && fm.listing.loading {
+		if fm.mode == fmModeNormal {
 			switch op.kind {
 			case fmOpQuit, fmOpQuitNoCd, fmOpParent, fmOpCd, fmOpReload, fmOpHelp,
 				fmOpBookmarkGo, fmOpBookmarkSet, fmOpClipboardClear, fmOpMessage:
 			default:
+				if (reloaded || op.kind == fmOpCursorTo) && fm.listing.reloading && !fm.finishReload() {
+					return fm.quit
+				}
 				if !fm.needListing() {
 					return fm.quit
 				}
 			}
 		}
 		result := fm.runOp(op, key)
+		if op.kind == fmOpReload {
+			reloaded = true
+		}
 		if fm.cancelled || fm.quit || fm.failure != nil {
 			return fm.quit
 		}
@@ -488,7 +495,10 @@ func (fm *FileManager) runOp(op fmOp, key KeyCode) fmOpResult {
 	case fmOpSearchPrev:
 		fm.searchPrev()
 	case fmOpCursorTo:
-		fm.cursorTo(op.a)
+		if !fm.selectName(op.a) {
+			fm.fail("Cannot find entry: " + op.a)
+			return fmStop
+		}
 	case fmOpOpen:
 		fm.enterSelected()
 	case fmOpParent:
@@ -583,16 +593,20 @@ func (fm *FileManager) distanceRows(d fmDistance) int {
 // cursorTo puts the cursor on the entry with this name, if there is one, or
 // else once the directory being read turns out to have one.
 func (fm *FileManager) cursorTo(name string) {
+	if !fm.selectName(name) && fm.listing.reading[fm.listing.dir] {
+		fm.listing.want = name
+	}
+}
+
+func (fm *FileManager) selectName(name string) bool {
 	for i, e := range fm.entries {
 		if e.Name() == name {
 			fm.cursor = i
 			fm.adjustScroll()
-			return
+			return true
 		}
 	}
-	if fm.listing.reading[fm.listing.dir] {
-		fm.listing.want = name
-	}
+	return false
 }
 
 // currentName is the name of the entry under the cursor, or "".
@@ -630,9 +644,36 @@ func (fm *FileManager) reload() {
 		fm.showWindowsVolumes()
 	} else {
 		fm.loadDirectory()
+		fm.listing.reloading = true
 	}
 	fm.clampCursor()
 	fm.adjustScroll()
+}
+
+// A binding may use the new entries immediately after fmReload. Keep
+// servicing events and release reads held for this key sequence, which
+// has already resolved. A standalone reload never waits here.
+func (fm *FileManager) finishReload() bool {
+	l := &fm.listing
+	ready := func() bool {
+		fm.takeHeldListing()
+		return !l.reloading
+	}
+	if fm.reader == nil {
+		for !ready() && !fm.cancelled {
+			fm.takeListing(<-l.done)
+		}
+	} else if !fm.waitJob(nil, ready) {
+		return false
+	}
+	if fm.cancelled {
+		return false
+	}
+	if l.err != nil {
+		fm.fail("Reload: " + l.err.Error())
+		return false
+	}
+	return true
 }
 
 // reloadKeepingCursor reads the directory again, and puts the cursor back

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 )
@@ -73,7 +74,20 @@ func (d fmDestination) install(ctx interface{ Err() error }, src string, source 
 	if err != nil {
 		return err
 	}
-	dst, err := fmLstat(d.path)
+	// Keep the occupant alive from the final identity check until the
+	// backup is verified. An unlink followed by creation can otherwise
+	// reuse its inode even during this short interval.
+	var dst os.FileInfo
+	var pin *os.File
+	if d.replace != nil {
+		pin, err = fmOpenEntry(d.path)
+		if err == nil {
+			defer pin.Close()
+			dst, err = pin.Stat()
+		}
+	} else {
+		dst, err = fmLstat(d.path)
+	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -87,14 +101,98 @@ func (d fmDestination) install(ctx interface{ Err() error }, src string, source 
 		return errFmChanged
 	case fmConflict:
 		return &os.PathError{Op: "install", Path: d.path, Err: os.ErrExist}
-	case fmCreate, fmReplace:
-		if err := d.publish(dir, src, action == fmReplace); err != nil {
+	case fmCreate:
+		if err := fmMoveExclusive(nil, src, dir, d.path); err != nil {
 			return &os.LinkError{Op: "rename", Old: src, New: d.path, Err: err}
 		}
 		return nil
+	case fmReplace:
+		if os.SameFile(source, dst) {
+			return errors.New("source and destination are the same file. Choose a numbered name")
+		}
+		if dst.IsDir() || source.IsDir() {
+			return errors.New("cannot replace a directory or replace a file with a directory. Choose a numbered name")
+		}
+		return d.replaceEntry(ctx, dir, pin, src, source)
 	default:
 		panic("unknown commit decision")
 	}
+}
+
+// The incoming entry is in place even if removing the backup failed.
+// A completed cut must still leave the clipboard.
+type fmBackupLeft struct{ path string }
+
+func (e *fmBackupLeft) Error() string {
+	return "installed new entry. Previous entry left at " + e.path
+}
+
+// There is no conditional rename over a specific inode. Move the occupant
+// into a private directory, then check which entry actually moved. Both
+// installation and rollback require a vacant name. In particular, if a
+// third entry appears during recovery, preserve both files.
+func (d fmDestination) replaceEntry(ctx interface{ Err() error }, dir, pin *os.File, src string, source os.FileInfo) error {
+	tmp, err := os.MkdirTemp(filepath.Dir(d.path), ".fm-backup-*")
+	if err != nil {
+		return err
+	}
+	info, err := fmLstat(tmp)
+	if err != nil || !info.IsDir() {
+		return errFmChanged
+	}
+	defer func() {
+		if sameEntry(tmp, info) {
+			os.Remove(tmp) // only if empty, never remove a recovery copy
+		}
+	}()
+	root, err := os.OpenRoot(tmp)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	backup, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer backup.Close()
+	if actual, err := backup.Stat(); err != nil || !os.SameFile(actual, info) {
+		return errFmChanged
+	}
+	if err := d.checkParent(); err != nil {
+		return err
+	}
+	saved := filepath.Join(tmp, "original")
+	if err := fmMoveExclusive(dir, d.path, backup, saved); err != nil {
+		return &os.LinkError{Op: "save", Old: d.path, New: saved, Err: err}
+	}
+	restore := func(cause error) error {
+		if err := fmMoveExclusive(backup, saved, dir, d.path); err != nil {
+			return fmt.Errorf("recovery file at %s (restore failed: %w, original error: %v)", saved, err, cause)
+		}
+		return cause
+	}
+	matches := func() bool {
+		old, err := root.Lstat("original")
+		return err == nil && os.SameFile(old, d.replace)
+	}
+	if !matches() || !sameEntry(src, source) {
+		return restore(errFmChanged)
+	}
+	if err := d.checkParent(); err != nil {
+		return restore(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return restore(err)
+	}
+	if err := fmMoveExclusive(nil, src, dir, d.path); err != nil {
+		return restore(&os.LinkError{Op: "rename", Old: src, New: d.path, Err: err})
+	}
+	// Release the handle before removing the backup on Windows.
+	pin.Close()
+	if !matches() || root.Remove("original") != nil {
+		return &fmBackupLeft{saved}
+	}
+	return nil
 }
 
 // Never truncate the old file while preparing its replacement. Clean up

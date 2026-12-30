@@ -22,6 +22,7 @@ type fmListing struct {
 	// last one failed.
 	initial bool // starting directory still needs validation
 	loading bool
+	reloading bool // an explicit reload still needs a read begun after the request
 	err     error
 	identity os.FileInfo // directory that supplied these entries
 
@@ -141,6 +142,7 @@ func (fm *FileManager) leaveListing() {
 	l := &fm.listing
 	l.watch.stop()
 	l.identity = nil
+	l.reloading = false
 	l.dir, l.watch, l.err, l.loading, l.stale, l.want = "", nil, nil, false, false, ""
 	l.asked, l.after, l.rest = false, time.Time{}, nil
 	fm.showingWindowsVolumes = false
@@ -302,6 +304,11 @@ func (fm *FileManager) takeListing(read listingRead) {
 	if read.watch != nil {
 		l.watch.stop()
 		l.watch = read.watch
+	}
+	// If another read was already under way when reload was requested,
+	// the one followListing starts below is the one the binding needs.
+	if !l.asked {
+		l.reloading = false
 	}
 	name := l.want
 	if name == "" {

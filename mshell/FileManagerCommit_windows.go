@@ -8,20 +8,16 @@ import (
 
 const fmDirectoryFlags = os.O_RDONLY
 
-func (d fmDestination) publish(_ *os.File, from string, replace bool) error {
+func fmMoveExclusive(_ *os.File, from string, _ *os.File, to string) error {
 	src, err := windows.UTF16PtrFromString(from)
 	if err != nil {
 		return err
 	}
-	dst, err := windows.UTF16PtrFromString(d.path)
+	dst, err := windows.UTF16PtrFromString(to)
 	if err != nil {
 		return err
 	}
-	var flags uint32
-	if replace {
-		flags = windows.MOVEFILE_REPLACE_EXISTING
-	}
-	return windows.MoveFileEx(src, dst, flags)
+	return windows.MoveFileEx(src, dst, 0)
 }
 
 // os.Stat and os.Lstat may defer the Windows file ID lookup until the
@@ -36,6 +32,19 @@ func fmLstat(path string) (os.FileInfo, error) {
 }
 
 func fmIdentity(path string, flags uint32) (os.FileInfo, error) {
+	f, err := fmOpenIdentity(path, flags)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f.Stat()
+}
+
+func fmOpenEntry(path string) (*os.File, error) {
+	return fmOpenIdentity(path, windows.FILE_FLAG_BACKUP_SEMANTICS | windows.FILE_FLAG_OPEN_REPARSE_POINT)
+}
+
+func fmOpenIdentity(path string, flags uint32) (*os.File, error) {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -45,7 +54,5 @@ func fmIdentity(path string, flags uint32) (os.FileInfo, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
 	}
-	f := os.NewFile(uintptr(h), path)
-	defer f.Close()
-	return f.Stat()
+	return os.NewFile(uintptr(h), path), nil
 }

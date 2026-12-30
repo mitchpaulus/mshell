@@ -54,27 +54,52 @@ func bindingWrite(c *evalCancel, path string, data []byte, appendMode bool) erro
 	if err := c.Err(); err != nil {
 		return err
 	}
-	abs, err := filepath.Abs(path)
+	// Split without cleaning. In link/../file the OS resolves the link
+	// before walking up a directory. Abs or Dir on the original path
+	// would first erase link/.. and could select an unrelated file.
+	dir, name := filepath.Split(path)
+	if name == "" || name == "." || name == ".." {
+		return errors.New("a cancellable write requires a file name")
+	}
+	if dir == "" {
+		dir = "."
+	}
+	original, err := fmStat(dir)
 	if err != nil {
 		return err
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(filepath.Join(resolved, name))
+	if err != nil {
+		return err
+	}
+	parent, err := fmStat(filepath.Dir(abs))
+	if err != nil || !os.SameFile(original, parent) {
+		return errFmChanged
 	}
 	info, err := fmLstat(abs)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if info != nil && info.Mode()&os.ModeSymlink != 0 {
+		info, err = fmStat(path)
+		if err != nil {
+			return err
+		}
 		abs, err = filepath.EvalSymlinks(abs)
 		if err != nil {
 			return err
 		}
-		info, err = fmStat(abs)
+		parent, err = fmStat(filepath.Dir(abs))
 		if err != nil {
 			return err
 		}
-	}
-	parent, err := fmStat(filepath.Dir(abs))
-	if err != nil {
-		return err
+		if !sameEntry(abs, info) {
+			return errFmChanged
+		}
 	}
 	mode := os.FileMode(0600)
 	if info != nil {

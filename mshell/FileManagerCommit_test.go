@@ -53,6 +53,40 @@ func TestFmBindingWrite(t *testing.T) {
 	}
 }
 
+func TestFmBindingWriteSymlinkParent(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "target", "sub"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("target", "sub"), filepath.Join(dir, "link")); err != nil {
+		t.Skip(err)
+	}
+	// Do not Join the last components: that would erase link/..
+	path := filepath.Join(dir, "link") + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "file"
+	fmTestFile(t, dir, "file", "unrelated")
+	target := filepath.Join(dir, "target")
+	fmTestFile(t, target, "file", "original")
+	if data, err := os.ReadFile(path); err != nil || string(data) != "original" {
+		t.Skip("this platform resolves .. before following the link")
+	}
+	c := newEvalCancel()
+	c.interruptIO = true
+	for _, appendMode := range []bool{false, true} {
+		if _, err := evalWriteFile(c, path, []byte("new"), appendMode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fileText(t, dir, "file") != "unrelated" || fileText(t, target, "file") != "newnew" {
+		t.Fatal("binding followed a different path from ReadFile")
+	}
+	if err := os.Remove(filepath.Join(target, "file")); err != nil {
+		t.Fatal(err)
+	}
+	if err := bindingWrite(c, path, []byte("created"), false); err != nil || fileText(t, target, "file") != "created" {
+		t.Fatal("new file created under the wrong parent", err)
+	}
+}
+
 func TestFmCommitBoundary(t *testing.T) {
 	for _, point := range []string{"cancel", "error", "replace", "complete"} {
 		t.Run(point, func(t *testing.T) {
@@ -133,6 +167,111 @@ func TestFmExclusiveInstall(t *testing.T) {
 		fmTestInfo(t, src)
 		if !directory && fileText(t, dir, "dst") != "theirs" {
 			t.Fatal("changed the concurrent writer's file")
+		}
+	}
+}
+
+func TestFmExclusiveReplace(t *testing.T) {
+	for _, point := range []string{"before backup", "unlink", "after backup", "missing source"} {
+		t.Run(point, func(t *testing.T) {
+			dir := t.TempDir()
+			src := fmTestFile(t, dir, "src", "incoming")
+			dst := fmTestFile(t, dir, "dst", "authorized")
+			d := fmDestination{dst, fmTestInfo(t, dir), fmTestInfo(t, dst)}
+			checks := 0
+			ctx := fmLateCreate{context.Background(), func() {
+				checks++
+				switch {
+				case checks == 1 && point == "before backup":
+					if err := os.Rename(dst, dst+".saved"); err != nil {
+						t.Fatal(err)
+					}
+					fmTestFile(t, dir, "dst", "other")
+				case checks == 1 && point == "unlink":
+					if err := os.Remove(dst); err != nil {
+						t.Skip(err)
+					}
+					f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+					if err != nil {
+						t.Skip("cannot reuse the name while a handle is open", err)
+					}
+					_, err = f.WriteString("other")
+					if closeErr := f.Close(); err != nil || closeErr != nil {
+						t.Fatal(err, closeErr)
+					}
+				case checks == 2 && point == "after backup":
+					if _, err := os.Lstat(dst); !os.IsNotExist(err) {
+						t.Fatal("expected an empty destination", err)
+					}
+					fmTestFile(t, dir, "dst", "other")
+				case checks == 2 && point == "missing source":
+					if err := os.Rename(src, src+".saved"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}}
+			err := d.install(ctx, src, fmTestInfo(t, src))
+			if err == nil {
+				t.Fatal("unexpected success")
+			}
+			backups, _ := filepath.Glob(filepath.Join(dir, ".fm-backup-*"))
+			if point == "after backup" {
+				if len(backups) != 1 || fileText(t, backups[0], "original") != "authorized" ||
+					!strings.Contains(err.Error(), backups[0]) {
+					t.Fatal("missing recovery path", backups, err)
+				}
+			} else if len(backups) != 0 {
+				t.Fatal("unexpected backup", backups)
+			}
+			if point == "missing source" {
+				if fileText(t, dir, "dst") != "authorized" {
+					t.Fatal("rollback failed")
+				}
+			} else if fileText(t, dir, "dst") != "other" || fileText(t, dir, "src") != "incoming" {
+				t.Fatal("changed a competing file or consumed the source")
+			}
+		})
+	}
+}
+
+func TestFmCutHardLink(t *testing.T) {
+	fm := fmTestManager(t, "", "a")
+	src := filepath.Join(t.TempDir(), "a")
+	if err := os.Link(filepath.Join(fm.currentDir, "a"), src); err != nil {
+		t.Skip(err)
+	}
+	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src}})
+	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
+	fm.input = &StdinReaderState{array: make([]byte, 1024), read: chunkReads("o")}
+	fm.clipboardPaste()
+	if fm.failure == nil || !fm.share.contents.clipboard.cut.has(src) ||
+		!sameEntry(src, fmTestInfo(t, filepath.Join(fm.currentDir, "a"))) {
+		t.Fatal("a hard-link alias was counted as a completed cut")
+	}
+}
+
+func TestFmReloadBeforeCut(t *testing.T) {
+	for _, present := range []bool{false, true} {
+		fm := fmTestManager(t, "{keys: [r'Z'], action: [fmReload 'b' fmCursorTo fmCut] fmOps} fmBindingAdd", "a")
+		fm.ended = make(chan struct{})
+		defer close(fm.ended)
+		// An older read, already in flight at reload, cannot satisfy it.
+		fm.listing.reading[fm.currentDir] = true
+		fm.listing.done = make(chan listingRead, 1)
+		fm.listing.done <- listingRead{dir: fm.currentDir, entries: fm.entries, identity: fm.listing.identity}
+		if present {
+			fmTestFile(t, fm.startedIn, "b", "new")
+		}
+		fm.reader = &terminalReader{ask: make(chan struct{}, 1), ready: make(chan struct{})}
+		fm.input = &StdinReaderState{array: make([]byte, 1024), read: chunkReads("Z")}
+		fm.handleNextInput()
+		cut, _ := fm.share.contents.clipboard.lists()
+		if present {
+			if fm.currentName() != "b" || len(cut) != 1 || cut[0] != filepath.Join(fm.startedIn, "b") {
+				t.Fatalf("cursor on %q, cut %v", fm.currentName(), cut)
+			}
+		} else if fm.failure == nil || len(cut) != 0 {
+			t.Fatalf("acted on the old cursor after a failed lookup: %v", cut)
 		}
 	}
 }

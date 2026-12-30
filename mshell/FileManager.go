@@ -2401,6 +2401,9 @@ func (fm *FileManager) clipboardPaste() {
 				return
 			}
 			done++
+			if fm.failure != nil {
+				return
+			}
 		}
 	}
 }
@@ -2433,6 +2436,12 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 	if existing != nil && !version {
 		switch fm.promptConflict(base) {
 		case 0:
+			// Even a queued quit can answer the question before its
+			// frame reaches the terminal. Report the cancellation and
+			// discard type-ahead just as Escape does during a file call.
+			fm.cancelled = true
+			fm.queued = nil
+			fm.fail("Paste cancelled.")
 			return false
 		case 1:
 			dest.replace = existing
@@ -2440,7 +2449,7 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 			version = true
 		}
 	}
-	return fm.fileOp("Paste", func(ctx context.Context) error {
+	err, ok := fmWork(fm, func(ctx context.Context) error {
 		if version {
 			name, err := versionedPathContext(ctx, dest.path)
 			if err != nil {
@@ -2453,6 +2462,17 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 		}
 		return dest.copyEntry(ctx, src, source)
 	})
+	if !ok {
+		return false
+	}
+	if err != nil {
+		fm.fail("Paste: " + err.Error())
+		// Only a top-level move is known to have completed. A recursive
+		// copy may have stopped in the middle of a merge.
+		var left *fmBackupLeft
+		return move && errors.As(err, &left)
+	}
+	return true
 }
 
 // promptConflict asks the user how to handle a name conflict.

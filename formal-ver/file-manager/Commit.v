@@ -12,9 +12,9 @@ Definition spec (cancel same occupied permitted : bool) : decision :=
 Theorem decision_refines : forall c s e a, go_decide c s e a = spec c s e a.
 Proof. intros [] [] [] []; reflexivity. Qed.
 
-(* Each attempt is at a distinct entry of a batch. A second writer can
-   create a previously absent name between deciding and installing.
-   An OS error leaves this item uncommitted. *)
+(* Each attempt is at a distinct entry of a batch. arrived means another
+   writer substituted the occupant before backup or took the vacant name.
+   io_ok covers the calls up to and including installation. *)
 Record attempt := Attempt {
   cancelled : bool; same_target : bool; present : bool;
   authorized : bool; arrived : bool; io_ok : bool
@@ -23,7 +23,7 @@ Record attempt := Attempt {
 Definition published (x : attempt) : bool :=
   match go_decide (cancelled x) (same_target x) (present x) (authorized x) with
   | Create => if arrived x then false else io_ok x
-  | Replace => io_ok x
+  | Replace => if arrived x then false else io_ok x
   | _ => false
   end.
 
@@ -32,7 +32,8 @@ Definition allowed (x : attempt) : bool :=
   if io_ok x then
     if same_target x then
       if cancelled x then false else
-      if present x then authorized x else negb (arrived x)
+      if arrived x then false else
+      if present x then authorized x else true
     else false
   else false.
 
