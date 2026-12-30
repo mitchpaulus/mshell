@@ -151,7 +151,11 @@ func (w *commitWorld) other(event string, disk *commitDisk) func() {
 	}
 	move := func(from, to int) func() {
 		return when(disk[0].text != disk[1].text && (disk[from].text == "chosen" || old(from)), func() error {
-			return os.Rename([]string{w.src, w.dst}[from], []string{w.src, w.dst}[to])
+			// Windows does not rename over a file that we have open.
+			if disk[to].info != nil {
+				w.must(os.Remove(disk[to].path))
+			}
+			return os.Rename(disk[from].path, []string{w.src, w.dst}[to])
 		})
 	}
 	switch event {

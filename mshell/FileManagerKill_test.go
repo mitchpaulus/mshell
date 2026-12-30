@@ -162,6 +162,9 @@ func TestFmKill(t *testing.T) {
 			{op: "move"}, {op: "move", old: true}, {op: "copy"}, {op: "copy", old: true},
 			{op: "copy", tree: true}, {op: "copy", old: true, tree: true}, {op: "trash"},
 		} {
+			if w.op == "trash" && runtime.GOOS != "linux" {
+				continue // one call of the system, to a trash that is not in dir
+			}
 			w.system = system
 			t.Run(fmt.Sprintf("%+v", w), func(t *testing.T) {
 				t.Parallel()
