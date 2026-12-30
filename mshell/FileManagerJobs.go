@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -26,7 +27,7 @@ func fmWork[T any](fm *FileManager, work func(context.Context) T) (T, bool) {
 type fmMutationContext struct {
 	context.Context
 	started atomic.Bool
-	observer fmCommitObserver
+	publishing func(*fmPublication) // for tests, on the worker
 }
 
 // A read can be abandoned. When it returns handles, release them even if
@@ -47,7 +48,7 @@ func fmRunJob[T any](fm *FileManager, work func(context.Context) T, mutation boo
 	defer cancel()
 	var job *fmMutationContext
 	if mutation {
-		job = &fmMutationContext{Context: ctx, observer: fm.commitObserver}
+		job = &fmMutationContext{Context: ctx, publishing: fm.publishing}
 		ctx = job
 	}
 	if fm.reader != nil && fm.observe != nil {
@@ -358,51 +359,35 @@ func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.Fi
 				return copyChildren(ctx, src, d.path, d.replace, true)
 			}
 		}
-		// Stage a new tree or link privately. An incomplete tree never
-		// occupies the requested name, even if another writer wins.
+		if !info.IsDir() {
+			return d.copyLink(ctx, src, info)
+		}
+		// Stage a new tree beside its final name. An incomplete one never
+		// has that name. It must not change parents: that takes write
+		// permission on the directory itself.
 		tmp, err := os.MkdirTemp(filepath.Dir(d.path), ".fm-stage-*")
 		if err != nil {
 			return err
 		}
-		stage, err := fmStat(tmp)
+		stage, err := fmLstat(tmp)
 		if err != nil {
 			return err
 		}
 		defer func() {
 			if sameEntry(tmp, stage) {
-				os.RemoveAll(tmp)
+				removeStagedTree(tmp)
 			}
 		}()
-		next := filepath.Join(tmp, "entry")
-		if info.IsDir() {
-			if err := os.Mkdir(next, 0700); err != nil {
-				return err
-			}
-		} else {
-			target, err := os.Readlink(src)
-			if err != nil {
-				return err
-			}
-			if err := os.Symlink(target, next); err != nil {
-				return err
-			}
-		}
-		item, err := fmLstat(next)
-		if err != nil {
+		if err := copyChildren(ctx, src, tmp, stage, false); err != nil {
 			return err
 		}
-		if info.IsDir() {
-			if err := copyChildren(ctx, src, next, item, false); err != nil {
-				return err
-			}
-			if err := os.Chmod(next, info.Mode().Perm()); err != nil {
-				return err
-			}
+		if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
+			return err
 		}
 		if !sameEntry(src, info) {
 			return errFmChanged
 		}
-		return d.install(ctx, next, item)
+		return d.publish(ctx, tmp, stage, true)
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("cannot copy a special file")
@@ -420,6 +405,42 @@ func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.Fi
 		_, err := io.Copy(out, fmCopyReader{ctx, in})
 		return err
 	})
+}
+
+// copyLink makes a symlink under a random name, and then publishes it.
+func (d fmDestination) copyLink(ctx context.Context, src string, info os.FileInfo) error {
+	target, err := os.Readlink(src)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(d.path), ".fm-copy-"+rand.Text())
+	if err := os.Symlink(target, tmp); err != nil {
+		return err
+	}
+	link, err := fmLstat(tmp)
+	if err != nil {
+		return err
+	}
+	err = errFmChanged
+	if sameEntry(src, info) {
+		err = d.publish(ctx, tmp, link, true)
+	}
+	if err != nil && sameEntry(tmp, link) {
+		os.Remove(tmp)
+	}
+	return err
+}
+
+// removeStagedTree removes a copy that was not finished. Directories in it
+// can have the permissions of the original already.
+func removeStagedTree(dir string) {
+	filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
+		if entry != nil && entry.IsDir() {
+			os.Chmod(path, 0700)
+		}
+		return nil
+	})
+	os.RemoveAll(dir)
 }
 
 func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, merge bool) error {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -122,118 +123,6 @@ func TestFmCommitBoundary(t *testing.T) {
 			}
 			if files, _ := filepath.Glob(filepath.Join(dir, ".fm-*")); len(files) != 0 {
 				t.Fatalf("staging files left: %v", files)
-			}
-		})
-	}
-}
-
-// install samples cancellation after inspecting the destination and before
-// the system call. Use this boundary to deterministically lose the race.
-type fmLateCreate struct {
-	context.Context
-	create func()
-}
-
-func (c fmLateCreate) Err() error {
-	c.create()
-	return c.Context.Err()
-}
-
-func TestFmExclusiveInstall(t *testing.T) {
-	for _, directory := range []bool{false, true} {
-		dir := t.TempDir()
-		src := filepath.Join(dir, "src")
-		dst := filepath.Join(dir, "dst")
-		if directory {
-			if err := os.Mkdir(src, 0700); err != nil {
-				t.Fatal(err)
-			}
-		} else {
-			fmTestFile(t, dir, "src", "ours")
-		}
-		d := fmDestination{path: dst, parent: fmTestInfo(t, dir)}
-		checks := 0
-		ctx := fmLateCreate{context.Background(), func() {
-			checks++
-			if checks != 2 { // take the destination after source capture
-				return
-			}
-			if directory {
-				if err := os.Mkdir(dst, 0700); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				fmTestFile(t, dir, "dst", "theirs")
-			}
-		}}
-		if err := d.install(ctx, src, fmTestInfo(t, src)); err == nil || checks < 2 {
-			t.Fatalf("expected a conflict at publication, got %v after %d checks", err, checks)
-		}
-		fmTestInfo(t, src)
-		if !directory && fileText(t, dir, "dst") != "theirs" {
-			t.Fatal("changed the concurrent writer's file")
-		}
-	}
-}
-
-func TestFmExclusiveReplace(t *testing.T) {
-	for _, point := range []string{"before backup", "unlink", "after backup", "missing source"} {
-		t.Run(point, func(t *testing.T) {
-			dir := t.TempDir()
-			src := fmTestFile(t, dir, "src", "incoming")
-			dst := fmTestFile(t, dir, "dst", "authorized")
-			d := fmDestination{dst, fmTestInfo(t, dir), fmTestInfo(t, dst)}
-			checks := 0
-			ctx := fmLateCreate{context.Background(), func() {
-				checks++
-				switch {
-				case checks == 1 && point == "before backup":
-					if err := os.Rename(dst, dst+".saved"); err != nil {
-						t.Fatal(err)
-					}
-					fmTestFile(t, dir, "dst", "other")
-				case checks == 1 && point == "unlink":
-					if err := os.Remove(dst); err != nil {
-						t.Skip(err)
-					}
-					f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-					if err != nil {
-						t.Skip("cannot reuse the name while a handle is open", err)
-					}
-					_, err = f.WriteString("other")
-					if closeErr := f.Close(); err != nil || closeErr != nil {
-						t.Fatal(err, closeErr)
-					}
-				case checks == 2 && point == "after backup":
-					if _, err := os.Lstat(dst); !os.IsNotExist(err) {
-						t.Fatal("expected an empty destination", err)
-					}
-					fmTestFile(t, dir, "dst", "other")
-				case checks == 2 && point == "missing source":
-					if err := os.Rename(src, src+".saved"); err != nil {
-						t.Fatal(err)
-					}
-				}
-			}}
-			err := d.install(ctx, src, fmTestInfo(t, src))
-			if err == nil {
-				t.Fatal("unexpected success")
-			}
-			backups, _ := filepath.Glob(filepath.Join(dir, ".fm-backup-*"))
-			if point == "after backup" {
-				if len(backups) != 1 || fileText(t, backups[0], "original") != "authorized" ||
-					!strings.Contains(err.Error(), backups[0]) {
-					t.Fatal("missing recovery path", backups, err)
-				}
-			} else if len(backups) != 0 {
-				t.Fatal("unexpected backup", backups)
-			}
-			if point == "missing source" {
-				if fileText(t, dir, "dst") != "authorized" {
-					t.Fatal("rollback failed")
-				}
-			} else if fileText(t, dir, "dst") != "other" || fileText(t, dir, "src") != "incoming" {
-				t.Fatal("changed a competing file or consumed the source")
 			}
 		})
 	}
@@ -362,6 +251,25 @@ func TestFmFallbackDropsTrash(t *testing.T) {
 
 // Hold the confirmation open and replace the entry or its directory.
 // Keep the old inode alive so the OS cannot reuse its number.
+// The source and the destination directory are those that the user saw, or
+// nothing happens.
+func TestFmWrongEntry(t *testing.T) {
+	dir, other := t.TempDir(), t.TempDir()
+	src := fmTestFile(t, other, "src", "chosen")
+	source, wrong := fmTestInfo(t, src), fmTestInfo(t, fmTestFile(t, other, "wrong", ""))
+	for _, tc := range []struct{ parent, source os.FileInfo }{
+		{fmTestInfo(t, other), source}, {fmTestInfo(t, dir), wrong},
+	} {
+		d := fmDestination{path: filepath.Join(dir, "dst"), parent: tc.parent}
+		ctx := context.Background()
+		for _, err := range []error{d.install(ctx, src, tc.source), d.copyEntry(ctx, src, tc.source)} {
+			if left, _ := os.ReadDir(dir); !errors.Is(err, errFmChanged) || len(left) != 0 || fileText(t, other, "src") != "chosen" {
+				t.Fatal(err, left)
+			}
+		}
+	}
+}
+
 func TestFmReplacedDuringQuestion(t *testing.T) {
 	for _, op := range []string{"trash", "rename", "paste", "directory"} {
 		t.Run(op, func(t *testing.T) {
@@ -380,6 +288,9 @@ func TestFmReplacedDuringQuestion(t *testing.T) {
 					name = dir
 				}
 				if err := os.Rename(name, name+".old"); err != nil {
+					if op == "directory" && runtime.GOOS == "windows" {
+						t.Skip("Windows keeps a directory with open entries in place", err)
+					}
 					t.Fatal(err)
 				}
 				if name == dir {
@@ -457,6 +368,10 @@ func TestFmRenameConflict(t *testing.T) {
 	if fm.failure == nil || fileText(t, fm.currentDir, "a") != "a" || fileText(t, fm.currentDir, "ab") != "ab" {
 		t.Fatal("rename overwrote an occupied name")
 	}
+	feedInput(fm, "r\x15.."+string(os.PathSeparator)+"elsewhere\r")
+	if fm.failure == nil || fileText(t, fm.currentDir, "a") != "a" {
+		t.Fatal("rename moved the entry to another directory")
+	}
 }
 
 func TestFmCopyTree(t *testing.T) {
@@ -505,100 +420,5 @@ func TestFmFrameReceipt(t *testing.T) {
 	out.Close()
 	if frame.write(out) == nil || fm.failure.written.Load() || !fm.failure.failed.Load() {
 		t.Fatal("a failed terminal write acknowledged an error")
-	}
-}
-
-// Substitute a different source at the last cancellation check before
-// capture. An exclusive destination rename alone cannot detect this.
-func TestFmSourceChange(t *testing.T) {
-	for _, replace := range []bool{false, true} {
-		dir := t.TempDir()
-		src := fmTestFile(t, t.TempDir(), "src", "chosen")
-		dst := filepath.Join(dir, "dst")
-		d := fmDestination{path: dst, parent: fmTestInfo(t, dir)}
-		beforeCapture := 1
-		if replace {
-			d.replace = fmTestInfo(t, fmTestFile(t, dir, "dst", "original"))
-			beforeCapture++
-		}
-		checks := 0
-		ctx := fmLateCreate{context.Background(), func() {
-			checks++
-			if checks == beforeCapture {
-				if err := os.Rename(src, src+".saved"); err != nil {
-					t.Fatal(err)
-				}
-				fmTestFile(t, filepath.Dir(src), "src", "unrelated")
-			}
-		}}
-		err := d.install(ctx, src, fmTestInfo(t, src))
-		if !errors.Is(err, errFmChanged) || fileText(t, filepath.Dir(src), "src") != "unrelated" ||
-			fileText(t, filepath.Dir(src), "src.saved") != "chosen" {
-			t.Fatalf("source substitution, replace %t: %v", replace, err)
-		}
-		if replace {
-			if fileText(t, dir, "dst") != "original" {
-				t.Fatal("lost the original destination")
-			}
-		} else if _, err := os.Lstat(dst); !os.IsNotExist(err) {
-			t.Fatal("published a substituted source", err)
-		}
-		if backups, _ := filepath.Glob(filepath.Join(dir, ".fm-backup-*")); len(backups) != 0 {
-			t.Fatalf("unexpected recovery files: %v", backups)
-		}
-	}
-}
-
-func TestFmCaptureRecovery(t *testing.T) {
-	for _, point := range []string{"cancel", "source taken", "both taken"} {
-		t.Run(point, func(t *testing.T) {
-			dir := t.TempDir()
-			src := fmTestFile(t, dir, "src", "chosen")
-			dst := fmTestFile(t, dir, "dst", "original")
-			d := fmDestination{dst, fmTestInfo(t, dir), fmTestInfo(t, dst)}
-			parent, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			checks := 0
-			ctx := fmLateCreate{parent, func() {
-				checks++
-				if checks != 3 {
-					return
-				}
-				for _, path := range []string{src, dst} {
-					if _, err := os.Lstat(path); !os.IsNotExist(err) {
-						t.Fatal("entry still public before publication", path, err)
-					}
-				}
-				if point != "cancel" {
-					fmTestFile(t, dir, "src", "new source")
-				}
-				if point == "both taken" {
-					fmTestFile(t, dir, "dst", "new destination")
-				} else {
-					cancel()
-				}
-			}}
-			err := d.install(ctx, src, fmTestInfo(t, src))
-			if checks != 3 || err == nil {
-				t.Fatal("expected failure after capture", checks, err)
-			}
-			backups, _ := filepath.Glob(filepath.Join(dir, ".fm-backup-*"))
-			if point == "cancel" {
-				if !errors.Is(err, context.Canceled) || len(backups) != 0 || fileText(t, dir, "src") != "chosen" {
-					t.Fatal("cancel did not restore the source", backups, err)
-				}
-			} else if len(backups) != 1 || fileText(t, dir, "src") != "new source" ||
-				fileText(t, backups[0], "incoming") != "chosen" || !strings.Contains(err.Error(), filepath.Join(backups[0], "incoming")) {
-				t.Fatal("missing incoming file or recovery path", backups, err)
-			}
-			if point == "both taken" {
-				if fileText(t, dir, "dst") != "new destination" || fileText(t, backups[0], "original") != "original" ||
-					!strings.Contains(err.Error(), filepath.Join(backups[0], "original")) {
-					t.Fatal("missing original file or recovery path", err)
-				}
-			} else if fileText(t, dir, "dst") != "original" {
-				t.Fatal("did not restore the destination")
-			}
-		})
 	}
 }

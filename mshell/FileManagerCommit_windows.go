@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -19,6 +20,24 @@ func fmMoveExclusive(_ *os.File, from string, _ *os.File, to string) error {
 	}
 	return windows.MoveFileEx(src, dst, 0)
 }
+
+// Windows always has the exclusive rename and never a swap of two files, so
+// fmPublication sets the old file aside for an overwrite.
+func fmUnsupported(err error) bool { return errors.Is(err, errors.ErrUnsupported) }
+
+func fmExchange(_ *os.File, _ string, _ *os.File, _ string) error { return errors.ErrUnsupported }
+
+func fmRename(from *os.File, src string, dir *os.File, dst string) error {
+	return fmMoveExclusive(from, src, dir, dst)
+}
+
+func fmLinkExclusive(_ *os.File, src string, _ *os.File, dst string) (bool, error) {
+	return true, os.Link(src, dst) // only in tests
+}
+
+func fmUnlink(_ *os.File, path string) error { return os.Remove(path) }
+
+func fmLookAt(_ *os.File, path string) (os.FileInfo, error) { return fmLstat(path) }
 
 // os.Stat and os.Lstat may defer the Windows file ID lookup until the
 // first os.SameFile comparison. A prompt can outlive the original entry.

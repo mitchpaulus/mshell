@@ -1,86 +1,152 @@
------------------------------ MODULE Commit -------------------------------
-EXTENDS DecisionTable
-\* One installation. Both public names can change before capture, and a
-\* competing writer can take either name while its entry is held privately.
-VARIABLES cancelled, same, exists, authorized, phase, disk, saved, command,
-          source, incoming
-input == <<cancelled, same, exists, authorized>>
-files == <<disk, saved, source, incoming>>
-vars == <<input, phase, files, command>>
+------------------------------- MODULE Commit -------------------------------
+\* Putting one file under its final name. Every step is one filesystem call of
+\* fmPublication.run in mshell/FileManagerCommit.go, with the same name there.
+\* Between any two of them another program can change the public names, as
+\* often as it likes. A kill leaves the disk as it is in some state, so an
+\* invariant also says what a kill can leave.
+CONSTANT Others \* whether another program interferes
+VARIABLES over,   \* the user agreed to overwrite the old file
+          staged, \* the source is our own temporary copy, not a public name
+          swap, flag, \* what the filesystem has: exchange, rename without replacing
+          src, dst, held, spare, \* the two names, and our random ones beside them
+          away,   \* another program took the chosen file elsewhere
+          lost,   \* we destroyed a file that nobody agreed to
+          pc
+input == <<over, staged, swap, flag>>
+disk == <<src, dst, held, spare, away, lost>>
+vars == <<input, disk, pc>>
+
+\* xs and xd are other files, put at the source or the destination. es and ed
+\* are the old file with contents written through that name since the question.
+None == "-"
+\* ok is no message. retry is one that says that nothing was moved. report is
+\* one that names every place where something can be now.
+Ends == {"ok", "retry", "report"}
 
 Init ==
-    /\ cancelled \in BOOLEAN /\ same \in BOOLEAN
-    /\ exists \in BOOLEAN /\ authorized \in BOOLEAN
-    /\ phase = "ready" /\ command = "none" /\ saved = "empty"
-    /\ disk = IF exists THEN "old" ELSE "empty"
-    /\ source = "chosen" /\ incoming = "empty"
+    /\ over \in BOOLEAN /\ staged \in BOOLEAN /\ swap \in BOOLEAN /\ flag \in BOOLEAN
+    /\ src = "chosen" /\ dst = IF over THEN "old" ELSE None
+    /\ held = None /\ spare = None /\ away = FALSE /\ lost = FALSE /\ pc = "src1"
 
-Decide ==
-    /\ phase = "ready" /\ phase' = "decided"
-    /\ command' = Go(cancelled, same, exists, authorized)
-    /\ UNCHANGED <<input, files>>
-
+\* ----- Another program -----
+Edited(f, new) == IF f = "old" THEN new ELSE f
+AtSource ==
+    /\ ~staged /\ UNCHANGED <<dst, held, spare>>
+    /\ src' \in {None, "xs"} \ {src} /\ away' = (away \/ src = "chosen")
+AtDestination ==
+    /\ UNCHANGED <<src, held, spare>>
+    /\ dst' \in {None, "xd"} \ {dst} /\ away' = (away \/ dst = "chosen")
+Edit ==
+    \E new \in {"es", "ed"} :
+        /\ IF new = "es" THEN ~staged /\ src = "old" ELSE dst = "old"
+        /\ src' = Edited(src, new) /\ dst' = Edited(dst, new)
+        /\ held' = Edited(held, new) /\ spare' = Edited(spare, new) /\ UNCHANGED away
+Rename ==
+    /\ ~staged /\ UNCHANGED <<held, spare>> /\ src # dst
+    /\ \/ src \in {"chosen", "old"} /\ dst' = src /\ src' = None /\ away' = (away \/ dst = "chosen")
+       \/ dst \in {"chosen", "old"} /\ src' = dst /\ dst' = None /\ away' = (away \/ src = "chosen")
 Other ==
-    /\ \/ /\ phase = "decided" /\ disk \in {"empty", "old"} /\ disk' = "other"
-       \/ /\ phase \in {"held", "captured"} /\ disk = "empty" /\ disk' = "late"
-    /\ UNCHANGED <<input, phase, command, saved, source, incoming>>
+    /\ Others /\ pc \notin Ends /\ (AtSource \/ AtDestination \/ Edit \/ Rename)
+    /\ UNCHANGED <<input, lost, pc>>
 
-ChangeSource ==
-    /\ \/ /\ phase \in {"decided", "held"} /\ source = "chosen" /\ source' = "substitute"
-       \/ /\ phase = "captured" /\ source = "empty" /\ source' = "refill"
-    /\ UNCHANGED <<input, phase, command, disk, saved, incoming>>
+\* ----- Our calls -----
+Go(next) == pc' = next
+Look(step, file, want, yes, no) ==
+    /\ pc = step /\ Go(IF file = want THEN yes ELSE no) /\ UNCHANGED disk
+\* Removing a name destroys the file, unless the chosen one is also elsewhere.
+Destroys(f, others) == f \notin {None, "old"} /\ ~(f = "chosen" /\ (away \/ "chosen" \in others))
 
-Save ==
-    /\ phase = "decided" /\ command = "Replace" /\ disk # "empty"
-    /\ saved' = disk /\ disk' = "empty" /\ phase' = "held"
-    /\ UNCHANGED <<input, command, source, incoming>>
+Finish == IF held = None THEN "ok" ELSE "drop"
+\* The chosen file is in place. What is left at the source has to go.
+Retire == IF staged THEN "unlinkS" ELSE "retire"
+Expected == IF over /\ swap THEN "old" ELSE "chosen"
+\* The destination is taken, or the source is gone.
+Refused == IF held = None THEN "retry" ELSE "putD"
 
-CanCapture == (phase = "decided" /\ command = "Create") \/ (phase = "held" /\ saved = "old")
+Swap ==
+    /\ pc = "swap" /\ UNCHANGED <<held, spare, away, lost>>
+    /\ IF ~swap THEN Go("aside") /\ UNCHANGED <<src, dst>>
+       ELSE IF None \in {src, dst} THEN Go("retry") /\ UNCHANGED <<src, dst>>
+       ELSE Go("src2") /\ src' = dst /\ dst' = src
+Unswap ==
+    /\ pc = "unswap" /\ Go("report") /\ UNCHANGED <<held, spare, away, lost>>
+    /\ IF None \in {src, dst} THEN UNCHANGED <<src, dst>> ELSE src' = dst /\ dst' = src
+Aside ==
+    /\ pc = "aside" /\ UNCHANGED <<src, spare, away, lost>>
+    /\ held' = dst /\ dst' = None /\ Go(IF dst = None THEN "retry" ELSE "aside1")
 
-Capture ==
-    /\ CanCapture /\ phase' = "captured"
-    /\ incoming' = source /\ source' = "empty"
-    /\ UNCHANGED <<input, command, disk, saved>>
+Move ==
+    /\ pc = "move" /\ UNCHANGED <<held, spare, away, lost>>
+    /\ IF ~flag THEN Go("moveLink") /\ UNCHANGED <<src, dst>>
+       ELSE IF src = None \/ dst # None THEN Go(Refused) /\ UNCHANGED <<src, dst>>
+       ELSE Go("dstF") /\ dst' = src /\ src' = None
+MoveLink ==
+    /\ pc = "moveLink" /\ UNCHANGED <<src, held, spare, away, lost>>
+    /\ IF src = None \/ dst # None THEN Go(Refused) /\ UNCHANGED dst
+       ELSE Go("linked") /\ dst' = src
 
-\* Cancellation observed before the publication boundary prevents commit.
-\* Cancellation after that boundary belongs to the batch controller.
-Cancel ==
-    /\ phase \in {"held", "captured"} /\ ~cancelled /\ cancelled' = TRUE
-    /\ UNCHANGED <<same, exists, authorized, phase, command, files>>
+UnlinkS ==
+    /\ pc = "unlinkS" /\ Go(Finish) /\ src' = None /\ UNCHANGED <<dst, held, spare, away>>
+    /\ lost' = (lost \/ Destroys(src, {dst, held, spare}))
+RetireS ==
+    /\ pc = "retire" /\ UNCHANGED <<dst, held, away, lost>>
+    /\ spare' = src /\ src' = None /\ Go(IF src = None THEN Finish ELSE "retired")
+DropSpare ==
+    /\ pc = "dropSpare" /\ Go(Finish) /\ spare' = None /\ UNCHANGED <<src, dst, held, away>>
+    /\ lost' = (lost \/ Destroys(spare, {src, dst, held}))
+Drop ==
+    /\ pc = "drop" /\ Go("ok") /\ held' = None /\ UNCHANGED <<src, dst, spare, away>>
+    /\ lost' = (lost \/ Destroys(held, {src, dst, spare}))
 
-CanPublish == ~cancelled /\ disk = "empty" /\ incoming = "chosen"
+\* Put back something that was not ours to take, if its name is still free.
+PutS ==
+    /\ UNCHANGED <<dst, held, away, lost>>
+    /\ \/ /\ pc = "putS" /\ ~flag /\ Go("putSLink") /\ UNCHANGED <<src, spare>>
+       \/ /\ pc = "putS" /\ flag
+          /\ IF src = None THEN src' = spare /\ spare' = None /\ Go(Finish)
+             ELSE Go("report") /\ UNCHANGED <<src, spare>>
+       \/ /\ pc = "putSLink" /\ UNCHANGED spare
+          /\ IF src = None THEN src' = spare /\ Go("putSUnlink") ELSE Go("report") /\ UNCHANGED src
+       \/ /\ pc = "putSUnlink" /\ spare' = None /\ Go(Finish) /\ UNCHANGED src
+PutD ==
+    /\ UNCHANGED <<src, spare, away, lost>>
+    /\ \/ /\ pc = "putD" /\ ~flag /\ Go("putDLink") /\ UNCHANGED <<dst, held>>
+       \/ /\ pc = "putD" /\ flag
+          /\ IF dst = None THEN dst' = held /\ held' = None /\ Go("retry")
+             ELSE Go("report") /\ UNCHANGED <<dst, held>>
+       \/ /\ pc = "putDLink" /\ UNCHANGED held
+          /\ IF dst = None THEN dst' = held /\ Go("putDUnlink") ELSE Go("report") /\ UNCHANGED dst
+       \/ /\ pc = "putDUnlink" /\ held' = None /\ Go("retry") /\ UNCHANGED dst
 
-\* Independent restores. An occupied name leaves a recovery file.
-RestoreSource ==
-    \/ source = "empty" /\ source' = incoming /\ incoming' = "empty"
-    \/ UNCHANGED <<source, incoming>>  \* occupied or I/O failure
+Step ==
+    /\ UNCHANGED input
+    /\ \/ Look("src1", src, "chosen", IF over THEN "dst1" ELSE "move", "retry")
+       \/ Look("dst1", dst, "old", "swap", "retry")
+       \/ Swap \/ Look("src2", src, "old", "dst2", "dst3")
+       \/ Look("dst2", dst, "chosen", Retire, "report")
+       \/ Look("dst3", dst, "chosen", "unswap", "report") \/ Unswap
+       \/ Aside \/ Look("aside1", held, "old", "move", "putD")
+       \/ Move \/ Look("dstF", dst, "chosen", Finish, "report")
+       \/ MoveLink \/ Look("linked", dst, "chosen", Retire, "report")
+       \/ UnlinkS \/ RetireS \/ Look("retired", spare, Expected, "dropSpare", "putS")
+       \/ DropSpare \/ Drop \/ PutS \/ PutD
 
-RestoreDestination ==
-    \/ disk = "empty" /\ disk' = saved /\ saved' = "empty"
-    \/ UNCHANGED <<disk, saved>>
+Next == Step \/ Other
+Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
 
-Rollback == phase' = "failed" /\ RestoreSource /\ RestoreDestination
+\* The only file ever destroyed is the unchanged old one, with permission.
+NoLoss == ~lost
+\* Unless the message says so, no file was left under another name.
+Quiet == pc \in {"ok", "retry"} =>
+    /\ held = None /\ spare = None /\ (staged => src = IF pc = "ok" THEN None ELSE "chosen")
+    /\ src \notin {"xd", "ed"} /\ dst \notin {"xs", "es"}
+\* The chosen file is always somewhere, whenever we are killed.
+Kept == "chosen" \in {src, dst, held, spare} \/ away
+Ending == <>(pc \in Ends)
 
-Finish ==
-    /\ phase \in {"decided", "held", "captured"}
-    /\ \/ /\ phase = "captured" /\ CanPublish /\ phase' = "done"
-          /\ disk' = incoming /\ saved' = "empty" /\ incoming' = "empty"
-          /\ UNCHANGED source
-       \/ Rollback
-    /\ UNCHANGED <<input, command>>
-
-Next == Cancel \/ Decide \/ Other \/ ChangeSource \/ Save \/ Capture \/ Finish
-Spec == Init /\ [][Next]_vars
-
-Authorized ==
-    /\ (phase = "decided" /\ cancelled) => command = "Cancel"
-    /\ phase = "done" => same /\ ~cancelled /\ (~exists \/ authorized)
-Preserved == [][\A file \in {"other", "late", "refill", "substitute"} :
-                    file \in {disk, saved, source, incoming} =>
-                    file \in {disk', saved', source', incoming'}]_vars
-KeepsOld == [][(saved = "old" /\ phase' = "failed") =>
-                  "old" \in {disk', saved'}]_vars
-KeepsIncoming == [][(incoming # "empty" /\ phase' = "failed") =>
-                       incoming \in {source', incoming'}]_vars
-Accounted == (disk = "chosen") <=> (phase = "done")
-===========================================================================
+\* With nobody else around it works, the chosen file always has one of its two
+\* names, and a swap leaves no gap at the destination.
+Works == ~Others => pc \notin {"retry", "report"} /\ (pc = "ok" => dst = "chosen" /\ src = None)
+Named == ~Others => "chosen" \in {src, dst}
+NoGap == ~Others /\ over /\ swap => dst # None
+=============================================================================

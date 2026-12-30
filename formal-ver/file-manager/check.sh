@@ -9,7 +9,7 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
-(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|FileOpsTraces|ProtocolEffects|CutSwap|EscapeBeforeMutation|ReusedID|RetireCut|EscapeAfterMove|CdParent|RecoveryReceipt|CancelBeforeCapture|ExclusiveInstall|ExclusiveReplace|SourceChange|CaptureRecovery|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitGraph|EntryKinds|RenameCase|FileOpsTraces|CutSwap|EscapeBeforeMutation|ReusedID|RetireCut|EscapeAfterMove|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log.
@@ -18,9 +18,9 @@ tlc() {
         -config "$1.cfg" "$2" > "$1.log" 2>&1
 }
 
-# model NAME: every property in NAME.cfg holds.
+# model NAME [MODULE]: every property in NAME.cfg holds.
 model() {
-    if ! tlc "$1" "$1"; then
+    if ! tlc "$1" "${2:-$1}"; then
         cat "$1.log"
         echo "Expected $1 to pass" >&2
         return 1
@@ -28,12 +28,16 @@ model() {
     echo "Passed $1: $(grep 'distinct states found, 0 states left' "$1.log" | tail -n 1)"
 }
 
-# mistake MODULE STEP WRONG KIND PROPERTY: with WRONG from MODULE in place of
-# STEP, PROPERTY fails.
+# mistake MODULE STEP WRONG KIND PROPERTY [OTHERS]: with WRONG from MODULE in
+# place of STEP, PROPERTY fails. OTHERS is for Commit.
 mistake() {
     spec=Spec
-    if [ "$1" = ReplayMistakes ]; then spec=ReplaySpec; fi
-    printf 'SPECIFICATION %s\nCHECK_DEADLOCK FALSE\nCONSTANT %s <- %s\n%s %s\n' "$spec" "$2" "$3" "$4" "$5" > "$3.cfg"
+    others=
+    case "$1" in
+        ReplayMistakes) spec=ReplaySpec ;;
+        CommitMistakes) others="CONSTANT Others = ${6:-TRUE}" ;;
+    esac
+    printf 'SPECIFICATION %s\nCHECK_DEADLOCK FALSE\n%s\nCONSTANT %s <- %s\n%s %s\n' "$spec" "$others" "$2" "$3" "$4" "$5" > "$3.cfg"
     if tlc "$3" "$1" ||
         ! grep -Eq "Invariant $5 is violated|Temporal properties were violated|Temporal property $5 was violated|Action property $5 is violated" "$3.log"; then
         cat "$3.log"
@@ -66,18 +70,17 @@ mistake ResponsivenessMistakes Dispatch WaitForJob PROPERTY InputProgress & pids
 finish
 
 model Commit & pids="$pids $!"
-mistake CommitMistakes Rollback DropOld PROPERTY KeepsOld & pids="$pids $!"
-mistake CommitMistakes Rollback DropIncoming PROPERTY KeepsIncoming & pids="$pids $!"
-mistake CommitMistakes CanPublish IgnoreLateCancel INVARIANT Authorized & pids="$pids $!"
-mistake CommitMistakes CanPublish BlindRename PROPERTY Preserved & pids="$pids $!"
-mistake CommitMistakes CanCapture BlindReplace PROPERTY Preserved & pids="$pids $!"
-mistake CommitMistakes CanPublish BlindSource INVARIANT Accounted & pids="$pids $!"
-mistake CommitMistakes RestoreSource BlindSourceRestore PROPERTY Preserved & pids="$pids $!"
-mistake CommitMistakes Rollback BlindRestore PROPERTY Preserved & pids="$pids $!"
-mistake CommitMistakes Decide IgnoreCancel INVARIANT Authorized & pids="$pids $!"
+model CommitAlone Commit & pids="$pids $!"
+model GoIsAllowed CommitGraph & pids="$pids $!"
+model GoDoesAll CommitGraph & pids="$pids $!"
+mistake CommitMistakes MoveLink CheckThenRename INVARIANT NoLoss & pids="$pids $!"
+mistake CommitMistakes Retire DeleteInPlace INVARIANT NoLoss & pids="$pids $!"
+mistake CommitMistakes RetireS BlindRetire INVARIANT NoLoss & pids="$pids $!"
+mistake CommitMistakes PutS SilentSpare INVARIANT Quiet & pids="$pids $!"
+mistake CommitMistakes Unswap TrustUndo INVARIANT Quiet & pids="$pids $!"
+mistake CommitMistakes Move HideSource INVARIANT Named FALSE & pids="$pids $!"
 finish
 
-model EffectReplay & pids="$pids $!"
 model CutReplay & pids="$pids $!"
 model Cut & pids="$pids $!"
 mistake CutMistakes Pin LatePin INVARIANT Target & pids="$pids $!"

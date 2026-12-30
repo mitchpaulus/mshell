@@ -47,47 +47,6 @@ func TestFmReusedID(t *testing.T) {
 	}
 }
 
-// Block the worker immediately after the final rename, before it can
-// return. The UI consumes Escape while publication is already effective.
-type fmPublishBarrier struct {
-	ready chan struct{}
-	release chan struct{}
-}
-
-func (b fmPublishBarrier) observed(step fmCommitStep, _ string, err error) {
-	if step == fmPublish && err == nil {
-		b.ready <- struct{}{}
-		<-b.release
-	}
-}
-
-func TestFmEscapeAfterMove(t *testing.T) {
-	fm := fmTestManager(t, "")
-	dir := t.TempDir()
-	src := fmTestFile(t, dir, "report", "chosen")
-	next := fmTestFile(t, dir, "later", "queued")
-	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src, next}})
-	first, chosen := fm.share.contents.cutIDs[src], fmTestInfo(t, src)
-	fmTestInputChunks(t, fm)
-	barrier := fmPublishBarrier{fm.reader.ready, make(chan struct{})}
-	fm.commitObserver = barrier
-	fm.reader.read = func(buf []byte) (int, error) {
-		<-fm.reader.ask
-		close(barrier.release)
-		return copy(buf, "\x1b"), nil
-	}
-	fm.clipboardPaste()
-	finishTestListing(fm)
-	if !fm.cancelled || fileText(t, fm.currentDir, "report") != "chosen" {
-		t.Fatal("did not deliver Escape during the completed move")
-	}
-	writeCutSample(t, "EscapeCut", fm, src, filepath.Join(fm.currentDir, "report"), chosen, first, "first", false)
-	cut, _ := fm.share.contents.clipboard.lists()
-	if len(cut) != 1 || cut[0] != next || fileText(t, dir, "later") != "queued" {
-		t.Fatalf("wrong cut list after Escape: %v, status=%q", cut, fm.statusMsg)
-	}
-}
-
 // Check a binding that relies on a path with a symlink followed by '..'.
 // Both possible destinations exist. Only one is reached by the OS.
 func TestFmCdParent(t *testing.T) {
@@ -117,77 +76,6 @@ func TestFmCdParent(t *testing.T) {
 	}
 }
 
-// Fail both restores as in TestFmCaptureRecovery, then use the actual
-// frame writer to see what the user gets at 80 columns.
-func TestFmRecoveryReceipt(t *testing.T) {
-	fm := fmTestManager(t, "")
-	dir := filepath.Join(fm.currentDir, strings.Repeat("d", 85))
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	src := fmTestFile(t, dir, "src", "chosen")
-	dst := fmTestFile(t, dir, "dst", "original")
-	d := fmDestination{dst, fmTestInfo(t, dir), fmTestInfo(t, dst)}
-	checks := 0
-	ctx := fmLateCreate{context.Background(), func() {
-		checks++
-		if checks == 3 {
-			fmTestFile(t, dir, "src", "other source")
-			fmTestFile(t, dir, "dst", "other destination")
-		}
-	}}
-	err := d.install(ctx, src, fmTestInfo(t, src))
-	if err == nil || !strings.Contains(err.Error(), string(os.PathSeparator)+"incoming") || !strings.Contains(err.Error(), string(os.PathSeparator)+"original") {
-		t.Fatalf("expected two recovery paths, got %v", err)
-	}
-	files, _ := filepath.Glob(filepath.Join(dir, ".fm-backup-*"))
-	if len(files) != 1 || !strings.Contains(fileText(t, files[0], "RECOVERY.txt"), err.Error()) {
-		t.Fatal("no persistent record for the two entries")
-	}
-	fm.fail("Paste: " + err.Error())
-	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
-	fm.render()
-	out, err := os.CreateTemp(t.TempDir(), "frame")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer out.Close()
-	if err := fm.output.frame.write(out); err != nil {
-		t.Fatal(err)
-	}
-	text := fileText(t, filepath.Dir(out.Name()), filepath.Base(out.Name()))
-	if !fm.failure.written.Load() || len(fm.reports) != 1 || (!strings.Contains(text, string(os.PathSeparator)+"incoming") || !strings.Contains(text, string(os.PathSeparator)+"original")) {
-		t.Fatalf("receipt acknowledged without both recovery paths, visible status=%q", text)
-	}
-}
-
-// Roll back after saving the incumbent even when capture never starts.
-func TestFmCancelBeforeCapture(t *testing.T) {
-	dir := t.TempDir()
-	src := fmTestFile(t, dir, "src", "chosen")
-	dst := fmTestFile(t, dir, "dst", "original")
-	d := fmDestination{dst, fmTestInfo(t, dir), fmTestInfo(t, dst)}
-	parent, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	checks := 0
-	ctx := fmLateCreate{parent, func() {
-		checks++
-		if checks == 2 {
-			if _, err := os.Stat(dst); !os.IsNotExist(err) {
-				t.Fatal("expected the old destination to be held")
-			}
-			cancel()
-		}
-	}}
-	err := d.install(ctx, src, fmTestInfo(t, src))
-	if checks != 2 || err == nil || fileText(t, dir, "src") != "chosen" {
-		t.Fatalf("unexpected cancellation: checks=%d, result=%v", checks, err)
-	}
-	if data, readErr := os.ReadFile(dst); readErr != nil || string(data) != "original" {
-		t.Fatalf("original not restored on cancellation: %v, contents %q", readErr, data)
-	}
-}
-
 // Stop before publication without waiting for a blocked read. A worker
 // that later resumes must not rename anything, even after inspection.
 func TestFmEscapeBeforeMutation(t *testing.T) {
@@ -212,5 +100,99 @@ func TestFmEscapeBeforeMutation(t *testing.T) {
 	err := <-result
 	if ok || err != context.Canceled || fileText(t, dir, "src") != "chosen" {
 		t.Fatalf("publication resumed after Escape: ok=%v, err=%v", ok, err)
+	}
+	// Escape can also come right after the worker looked for it. The UI
+	// does not wait for a worker that has not started, so it looks again.
+	late, cancel := context.WithCancel(context.Background())
+	cancel()
+	job := &fmMutationContext{Context: late}
+	if err := fmStartMutation(job); err == nil || !job.started.Load() {
+		t.Fatal("started after Escape", err)
+	}
+}
+
+// Hold the worker after the final rename, before it can return. The UI
+// consumes Escape while the move is already effective.
+func TestFmEscapeAfterMove(t *testing.T) {
+	fm := fmTestManager(t, "")
+	dir := t.TempDir()
+	src := fmTestFile(t, dir, "report", "chosen")
+	next := fmTestFile(t, dir, "later", "queued")
+	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src, next}})
+	first, chosen := fm.share.contents.cutIDs[src], fmTestInfo(t, src)
+	fmTestInputChunks(t, fm)
+	release := make(chan struct{})
+	fm.publishing = func(p *fmPublication) {
+		p.before = func(step string) {
+			if step == "dstF" {
+				fm.reader.ready <- struct{}{}
+				<-release
+			}
+		}
+	}
+	fm.reader.read = func(buf []byte) (int, error) {
+		<-fm.reader.ask
+		close(release)
+		return copy(buf, "\x1b"), nil
+	}
+	fm.clipboardPaste()
+	finishTestListing(fm)
+	if !fm.cancelled || fileText(t, fm.currentDir, "report") != "chosen" {
+		t.Fatal("did not deliver Escape during the completed move")
+	}
+	writeCutSample(t, "EscapeCut", fm, src, filepath.Join(fm.currentDir, "report"), chosen, first, "first", false)
+	cut, _ := fm.share.contents.clipboard.lists()
+	if len(cut) != 1 || cut[0] != next || fileText(t, dir, "later") != "queued" {
+		t.Fatalf("wrong cut list after Escape: %v, status=%q", cut, fm.statusMsg)
+	}
+}
+
+// Other programs take both names of an overwrite, so the old entry has to
+// stay under its random name. The cut is done, and the user is told where
+// to look, also on a narrow screen.
+func TestFmLeftoverReceipt(t *testing.T) {
+	fm := fmTestManager(t, "", "report")
+	dir := t.TempDir()
+	src := fmTestFile(t, dir, "report", "chosen")
+	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src}})
+	fm.publishing = func(p *fmPublication) {
+		p.noSwap, p.noFlag = true, true
+		p.before = func(step string) {
+			switch step {
+			case "retire":
+				os.Rename(src, src+".away")
+				fmTestFile(t, dir, "report", "first newcomer")
+			case "putS":
+				fmTestFile(t, dir, "report", "second newcomer")
+			}
+		}
+	}
+	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
+	fm.input = &StdinReaderState{array: make([]byte, 1024), read: chunkReads("o")}
+	fm.clipboardPaste()
+	finishTestListing(fm)
+	fm.render()
+	out, err := os.CreateTemp(t.TempDir(), "frame")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	if err := fm.output.frame.write(out); err != nil {
+		t.Fatal(err)
+	}
+	screen := fileText(t, filepath.Dir(out.Name()), filepath.Base(out.Name()))
+	spare, _ := filepath.Glob(src + ".fm-old-*")
+	held, _ := filepath.Glob(filepath.Join(fm.currentDir, "report.fm-old-*"))
+	if len(spare) != 1 || len(held) != 1 || fileText(t, dir, filepath.Base(spare[0])) != "first newcomer" ||
+		fileText(t, dir, "report") != "second newcomer" || fileText(t, fm.currentDir, "report") != "chosen" {
+		t.Fatal("lost an entry", spare, held)
+	}
+	for _, path := range []string{spare[0], held[0]} {
+		if !strings.Contains(fm.statusMsg, path) || !strings.Contains(screen, filepath.Base(path)[len("report"):]) {
+			t.Errorf("%s is not in the message %q", path, fm.statusMsg)
+		}
+	}
+	if fm.failure == nil || fm.share.contents.clipboard.cut.has(src) {
+		t.Fatal("the cut was done, with a warning")
 	}
 }

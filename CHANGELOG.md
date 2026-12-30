@@ -160,14 +160,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `['cp' from to]`, `[...rest '--help']`, `[["num" a] ["op" "+"] ["num" b]]`, `{ 'cmd': 'move', 'to': [x y] }`.
 - The file manager follows changes to the directory shown, and to the folder previewed, as they happen. Listings, sizes and previews load in the background.
   Press Escape to cancel a batch. A move already in progress settles before the next command, and a completed move leaves any newer cut of the same path alone.
-  Confirmation holds the original entry open, and failed restores keep recovery instructions beside the saved files.
-  On Linux, trash now requires a move within the same filesystem.
+  Rename, paste and overwrite never destroy a file that another program saves at the same moment, and name every path to check if one did.
+  On Linux, an entry on another filesystem goes to the trash of that filesystem instead of being copied.
+  On Windows, the system asks before trash deletes something for good, such as on a drive without a recycle bin.
   Close older file managers before upgrading because they cannot read newly saved cuts.
   Rename and paste protect newly occupied names, failed operations stay visible through queued quits, and a failed startup read discards pending commands.
   A binding can reload, move to a named entry and act on it in order. A missing name or failed `fmCd` stops the binding.
   A move onto another hard link to the same file keeps the cut pending.
   Time-limited file manager bindings prepare a replacement before `writeFile` changes an existing file.
-  Rename and paste check the incoming entry before installation and keep recovery files if another writer prevents restoration.
   A cut after a rename uses the new name, and `yy` started while the parent loads follows the cursor to the directory you left.
 - The file manager's clipboard and bookmarks show at once in every file manager that is open. A small background process shares them while any is open.
 

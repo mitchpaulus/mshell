@@ -1,25 +1,24 @@
--------------------------- MODULE CommitMistakes --------------------------
+--------------------------- MODULE CommitMistakes ---------------------------
 EXTENDS Commit
-BlindRename == ~cancelled /\ incoming = "chosen"
-BlindReplace == (phase = "decided" /\ command = "Create") \/ phase = "held"
-BlindSource == ~cancelled /\ disk = "empty"
-BlindRestore ==
-    /\ phase' = "failed" /\ RestoreSource
-    /\ IF saved # "empty" THEN disk' = saved /\ saved' = "empty"
-       ELSE UNCHANGED <<disk, saved>>
-BlindSourceRestore ==
-    IF phase = "captured" THEN source' = incoming /\ incoming' = "empty"
-    ELSE UNCHANGED <<source, incoming>>
-DropOld ==
-    /\ phase' = "failed" /\ RestoreSource
-    /\ IF phase = "captured" THEN UNCHANGED disk /\ saved' = "empty"
-       ELSE RestoreDestination
-DropIncoming ==
-    /\ phase' = "failed" /\ RestoreDestination
-    /\ UNCHANGED source /\ incoming' = "empty"
-IgnoreLateCancel == disk = "empty" /\ incoming = "chosen"
-IgnoreCancel ==
-    /\ phase = "ready" /\ phase' = "decided"
-    /\ command' = Go(FALSE, same, exists, authorized)
-    /\ UNCHANGED <<input, files>>
-===========================================================================
+\* Look and then use a rename that replaces.
+CheckThenRename ==
+    /\ pc = "moveLink" /\ Go("dstF") /\ dst' = src /\ src' = None
+    /\ lost' = (lost \/ Destroys(dst, {src, held, spare})) /\ UNCHANGED <<held, spare, away>>
+\* Remove the source by its public name after looking at it.
+DeleteInPlace == "unlinkS"
+\* Set the source aside but remove it without a look.
+BlindRetire ==
+    /\ pc = "retire" /\ UNCHANGED <<dst, held, away, lost>>
+    /\ spare' = src /\ src' = None /\ Go(IF src = None THEN Finish ELSE "dropSpare")
+\* Keep going without a word when the newcomer cannot be put back.
+SilentSpare ==
+    /\ pc = "putS" /\ UNCHANGED <<disk>> /\ Go(Finish)
+\* Say that nothing was moved once the swap is undone.
+TrustUndo ==
+    /\ pc = "unswap" /\ Go("retry") /\ UNCHANGED <<held, spare, away, lost>>
+    /\ IF None \in {src, dst} THEN UNCHANGED <<src, dst>> ELSE src' = dst /\ dst' = src
+\* Take the source first, as with a private directory.
+HideSource ==
+    /\ pc = "move" /\ spare' = src /\ src' = None /\ Go("dstF")
+    /\ UNCHANGED <<dst, held, away, lost>>
+=============================================================================

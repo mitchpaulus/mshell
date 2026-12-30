@@ -1,26 +1,103 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"context"
+	"strconv"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
+// fmTrash moves an entry to a trash of the FreeDesktop.org Trash spec. That is
+// always one on the same file system, so nothing is copied and then deleted.
 func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
-	// Determine trash directory per FreeDesktop.org Trash spec
-	trashDir := os.Getenv("XDG_DATA_HOME")
-	if trashDir == "" {
-		home, err := os.UserHomeDir()
+	home := os.Getenv("XDG_DATA_HOME")
+	if home == "" {
+		dir, err := os.UserHomeDir()
 		if err != nil {
 			return err
 		}
-		trashDir = filepath.Join(home, ".local", "share")
+		home = filepath.Join(dir, ".local", "share")
 	}
-	trashDir = filepath.Join(trashDir, "Trash")
+	err := trashInto(ctx, filepath.Join(home, "Trash"), absPath, absPath, expected)
+	if !errors.Is(err, unix.EXDEV) {
+		return err
+	}
+	// Only the kernel knows whether a rename between two directories works.
+	parent, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if err != nil {
+		return err
+	}
+	top := fmTopDir(parent)
+	trash, err := topTrash(top, os.Getuid())
+	if err != nil {
+		return fmt.Errorf("no trash can be made on the file system at %s: %w", top, err)
+	}
+	// The drive can be mounted elsewhere when the entry is restored.
+	original, err := filepath.Rel(top, filepath.Join(parent, filepath.Base(absPath)))
+	if err != nil {
+		return err
+	}
+	return trashInto(ctx, trash, absPath, original, expected)
+}
 
+// fmTopDir returns the directory where the file system of dir is mounted.
+// Two mounts can be of one device, so compare the mounts if possible.
+func fmTopDir(dir string) string {
+	mount := func(path string) (uint64, uint64) {
+		var s unix.Statx_t
+		if unix.Statx(unix.AT_FDCWD, path, 0, unix.STATX_MNT_ID, &s) == nil && s.Mask&unix.STATX_MNT_ID != 0 {
+			return s.Mnt_id, 0
+		}
+		var old unix.Stat_t
+		unix.Stat(path, &old)
+		return 0, uint64(old.Dev)
+	}
+	id, device := mount(dir)
+	for {
+		parent := filepath.Dir(dir)
+		if i, d := mount(parent); parent == dir || i != id || d != device {
+			return dir
+		}
+		dir = parent
+	}
+}
+
+// topTrash returns the user's trash at the top of a file system: the one in
+// .Trash if an administrator made that, or else one of the user's own.
+func topTrash(top string, uid int) (string, error) {
+	own := func(path string) error {
+		if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if stat, ok := info.Sys().(*syscall.Stat_t); !ok || !info.IsDir() || int(stat.Uid) != uid {
+			return fmt.Errorf("%s is not a directory of yours", path)
+		}
+		return nil
+	}
+	shared := filepath.Join(top, ".Trash")
+	if info, err := os.Lstat(shared); err == nil && info.IsDir() && info.Mode()&os.ModeSticky != 0 {
+		path := filepath.Join(shared, strconv.Itoa(uid))
+		if own(path) == nil {
+			return path, nil
+		}
+	}
+	path := filepath.Join(top, ".Trash-"+strconv.Itoa(uid))
+	return path, own(path)
+}
+
+// trashInto moves an entry to the trash in trashDir. original is the path
+// to restore it to.
+func trashInto(ctx context.Context, trashDir, absPath, original string, expected os.FileInfo) error {
 	filesDir := filepath.Join(trashDir, "files")
 	infoDir := filepath.Join(trashDir, "info")
 
@@ -52,7 +129,7 @@ func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
 	}
 
 	// Write .trashinfo content
-	encodedPath := encodeTrashPath(absPath)
+	encodedPath := encodeTrashPath(original)
 
 	deletionDate := time.Now().Format("2006-01-02T15:04:05")
 	content := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodedPath, deletionDate)
@@ -64,13 +141,12 @@ func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
 		var parent os.FileInfo
 		parent, err = fmStat(filesDir)
 		if err == nil {
-			// Capture and verify before publication. Never copy and then
-			// recursively remove a public path on another filesystem.
 			dest := fmDestination{path: filepath.Join(filesDir, trashName), parent: parent}
 			err = dest.install(ctx, absPath, expected)
 		}
 	}
-	if err != nil {
+	var installed *fmInstalled
+	if err != nil && !errors.As(err, &installed) {
 		os.Remove(infoFile.Name())
 	}
 	return err

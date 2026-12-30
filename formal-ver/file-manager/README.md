@@ -4,9 +4,9 @@
 - [Responsiveness.tla](Responsiveness.tla) checks input progress with stalled output and background work.
 - [FileOps.tla](FileOps.tla) checks that leaving does not drop a paste, delete or other operation without a word.
 - [Replay.tla](Replay.tla) checks observed Go transitions against `FileOps`.
-- [Commit.tla](Commit.tla) checks the Go decision table for publishing one filesystem entry.
-- [Commit.v](Commit.v) checks the compiled decision, commit controller and batch step, and proves refinement for arbitrary sequences of step results.
-- [EffectReplay.tla](EffectReplay.tla) checks observed filesystem effects after every attempted step.
+- [Commit.tla](Commit.tla): putting one entry under its final name while other programs change the same names.
+- [CommitGraph.tla](CommitGraph.tla) checks that the Go code and `Commit` have the same states and steps.
+- [Commit.v](Commit.v) checks the compiled decision and batch step for all inputs, and proves a prefix property for batches of any length.
 - [Cut.tla](Cut.tla) checks identity lifetime, cancellation and retirement of a particular cut.
 - [CutReplay.tla](CutReplay.tla) checks actual cut outcomes against the accounting step.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
@@ -20,21 +20,20 @@
 Run `./check.sh` with Go, Java and a [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases).
 It uses `~/.local/share/tlaplus/tla2tools.jar`, or the absolute path in `TLA2TOOLS`.
 
-It runs the Go trace fixtures and generates the decision table in a fresh temporary directory before checking each model.
-The same command also runs the Go regression tests for source and destination races, recovery, failed navigation, rename and pending parent keys.
-The fixtures also export filesystem actions and clipboard outcomes.
+It runs the Go fixtures, which write what they observed to a fresh temporary directory, before checking each model.
+The same command also runs the Go regression tests for failed navigation, rename and pending parent keys.
 No generated inputs are kept in the repository.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
 Run `./check-proof.sh` with Go and Coq (`coqc`) or Rocq (set `ROCQBIN` to its bin directory).
 It regenerates the table and compiles the proof.
-Run [check-mutations.sh](check-mutations.sh) to temporarily substitute three faulty Go implementations through overlays.
+Run [check-mutations.sh](check-mutations.sh) to temporarily substitute seven faulty Go implementations through overlays.
 The script requires the named regression test and the expected assertion to fail for each change.
-With `--proof`, as run in CI, the script also requires Rocq to reject the changed rollback transition.
+With `--proof`, as run in CI, the script also requires Rocq to reject the changed batch step.
 The Tests workflow runs all three scripts and the Linux race tests.
 It also runs the filesystem tests on native macOS and Windows runners.
 
 TLC explores finite models.
-The implementation supplies observations to `Replay`, `Commit`, `EffectReplay` and `CutReplay`.
+The implementation supplies all of its states and steps to `CommitGraph`, and observations of some runs to `Replay` and `CutReplay`.
 The last of these checks the `Account` action from `Cut`.
 The other models have independent Go regression tests and no automatic correspondence check.
 The tables below pair the counterexamples with Go regression tests.
@@ -146,86 +145,96 @@ It cannot exclude a transient effect between samples, an incorrect projection, u
 Terminal acceptance of bytes does not establish that a person read the message.
 EOF, a broken terminal and process termination are outside normal quit. The UI attempts to report an unwritten error on stderr.
 
-### Commit rule and assumptions
+### Putting an entry under its name
 
-[TestFmCommitTable](../../mshell/FileManagerTrace_test.go) calls [decideCommit](../../mshell/FileManagerCommit.go) on all 16 combinations of cancellation, matching identity, occupancy and overwrite permission.
-The same exporter enumerates all 44 combinations of action, replacement and last action result,
-and all eight combinations of installation, failure and cancellation for [the production controller](../../mshell/FileManagerProtocol.go).
-The installer dispatches one action and calls this controller to select the next action.
-The paste loop uses its batch step to count the result and decide whether to continue.
+Rename, move, copy, overwrite, trash on Linux and `writeFile` in a binding all end in `fmPublication` in [FileManagerCommit.go](../../mshell/FileManagerCommit.go).
+Another program can change the source or the destination between any two calls, and no call says "only if it is still this file".
+So there is no check that makes a destructive call safe.
+Instead every call is one that cannot destroy a file: it exchanges two names, or it fails when the new name is taken.
+Then a look tells what was really moved.
 
-- `decision_refines` and `transition_refines` check the compiled tables against independent definitions in Rocq.
-  `execution_refines` lifts this equality to every finite sequence of results.
-  `progress` checks a decreasing rank for nonterminal steps, assuming the calls return.
-  `both_restores` requires an attempt to restore the destination even when restoring the source failed.
-- `publish_refines` reasons about a single abstract attempt.
-  It represents substitution or competing creation by `arrived` and successful I/O by `io_ok`.
-  `batch_step` and `batch_refines` prove a prefix property over such results, including a warning or Escape after completion.
-- `KeepsOld` and `KeepsIncoming` check the location of each captured entry on failed installation.
-  A failed restore can leave an entry in recovery even if the intended name is vacant.
-  `DropOld` and `DropIncoming` have to violate the respective properties.
-  `IgnoreCancel` and `IgnoreLateCancel` exercise cancellation at decision and before publication.
-- [TestFmProtocolEffects](../../mshell/FileManagerEffects_test.go) records the actual identity and contents at each public and private name,
-  along with the action, result and cancellation state.
-  Eleven deterministic schedules cover create and replace, cancellation at both checks, substitution, late arrivals and failed restores.
-  [EffectReplay](EffectReplay.tla) checks the action order, the exact effects on all four names and a terminal result for each schedule.
-- [Cut](Cut.tla) separates the identity held during a prompt, an in-flight call, and the result that the UI must account for.
-  [CutReplay](CutReplay.tla) checks the accounting step for a changed destination, a newer cut and Escape after publication.
-  The tests measure installation by source and destination identity and observe which cut remains.
-  They supply the precondition of the accounting step from the scheduled input.
-  The rest of this model is checked independently of Go.
+| System has | New name | Overwrite |
+| --- | --- | --- |
+| Exchange and exclusive rename (Linux on most local file systems, macOS on APFS) | Exclusive rename | Exchange the two, look at both, remove the old file |
+| Exclusive rename only (Windows, sshfs) | Exclusive rename | Set the old file aside as `name.fm-old-*`, exclusive rename, look, remove the old file |
+| Neither (NFS, Windows drives in WSL) | Hard link, look, remove the source | Set aside, hard link, look, remove |
 
-The proof assumes the Go compiler and exporter faithfully map these pure, deterministic functions and their finite input domains.
-It does not verify the interpreter that runs each filesystem action, the collection of the inputs,
-the wiring of the batch loop, the kernel, the scheduling of Go workers or the recovery of interrupted processes.
-The replays exercise those boundaries on specific schedules.
-They cannot establish equivalence for all executions of the file manager.
+A file at a public name is never removed there. It first moves to a random name and is looked at once more.
+A file system without exclusive rename and without hard links refuses files, and says so.
+
+`Commit` has one step for each of those calls, of the same name as in Go, and no bound on what the other program does.
+
+- `NoLoss`: the only file ever destroyed is the old one that the user agreed to overwrite, and only with the size and time it had then.
+- `Quiet`: unless the message says so, no file was left under another name. `retry` stands for a message that nothing was moved.
+- `Kept`, and `Named` with nobody else around: the chosen file always exists, under one of its two names.
+  Invariants hold in every state, so also in the one that a kill leaves.
+- `NoGap`: with an exchange, the destination always holds the old or the new file.
+- `Works`, `Ending`: undisturbed it succeeds, and it always ends.
+
+| Mistake | What goes wrong |
+| --- | --- |
+| CheckThenRename | A file that appears after the check is overwritten. |
+| DeleteInPlace | A file saved at the source name just before the old one is removed there is removed instead. |
+| BlindRetire | The same, with the source set aside but not looked at. |
+| SilentSpare | A file that could not be put back stays under a random name, without a message. |
+| TrustUndo | Files saved around an undone exchange are exchanged too, and the message says that nothing was moved. |
+| HideSource | A kill leaves the chosen file only under a random name, as with the private directory used before. |
+
+### Go and the model are the same graph
+
+[TestFmCommitGraph](../../mshell/FileManagerCommitGraph_test.go) runs the Go code on real files and acts as the other program.
+Before every call it stops, reads the disk, and tries each thing that the other program can do, again from every state that this leads to.
+It follows files by identity to see whether any was destroyed.
+The result is every state the code can get to, and every step between them, for each combination of operation and system.
+
+`CommitGraph` then compares in both directions.
+`GoIsAllowed` requires each step that Go took to be one of the model, and `GoDoesAll` requires each step of the model to be one that Go took.
+With the same starting states, the two graphs are equal, so what holds in all states of the model holds in all states of the Go code.
+The Go test checks the main invariants by itself too, on macOS and Windows, and that a message has the path of everything left under another name.
+
+The rest of what that rests on:
+
+- The calls behave as their manuals say, also on a network file system. The missing ones are simulated.
+- A file is identified by device and inode, or volume and file ID. Handles stay open meanwhile, so an ID cannot be reused.
+- Nobody else uses our random names, and a file edited in place gets another size or time.
+  A program that had the old file open and writes to it after the last look writes to a file that is gone.
+- The files in the graph are regular files. `TestFmEntryKinds` covers links, directories and permissions without a second program.
+  Without exclusive rename a directory can replace an empty directory that appears at that moment.
+- `changeCase`, for `Foo` to `foo` where these are one name, is outside the graph. `TestFmRenameCase` covers it.
+- The trash of macOS and Windows takes a path. A file saved there just before goes to the trash.
+- A kill is not a power cut. What the disk has after that depends on the file system.
+
+[TestFmCommitTable](../../mshell/FileManagerTrace_test.go) calls [decideCommit](../../mshell/FileManagerCommit.go) on all 16 combinations of cancellation, matching identity, occupancy and permission,
+and the [batch step](../../mshell/FileManagerProtocol.go) on all eight of installation, failure and cancellation.
+`decision_refines` and `batch_step` check these against independent definitions in Rocq.
+`publish_refines` and `batch_refines` prove that a batch of any length completes a prefix of its entries.
+
+[Cut](Cut.tla) separates the identity held during a prompt, an in-flight call, and the result that the UI must account for.
+[CutReplay](CutReplay.tla) checks the accounting step for a changed destination, a newer cut and Escape after publication.
+The rest of this model is checked independently of Go.
 
 | Mutation of Go in CI | Test that must reject it |
 | --- | --- |
-| Skip destination restore when cancellation follows backup | TestFmCancelBeforeCapture |
+| Remove the source by its public name | TestFmCommitGraph |
+| Do not look at the source once it is set aside | TestFmCommitGraph |
+| Ignore that the old file was written to | TestFmCommitGraph |
+| Use a replacing rename in place of a hard link | TestFmCommitGraph |
+| Do not report that the destination has another file | TestFmCommitGraph |
 | Discard a move completed during Escape | TestFmEscapeAfterMove |
 | Retire a newer cut by path alone | TestFmRetireCut |
 
-| Boundary | Assumption and executable check |
+| Boundary | Check |
 | --- | --- |
-| New name | Linux uses `RENAME_NOREPLACE`, macOS uses `RENAME_EXCL` and Windows omits `MOVEFILE_REPLACE_EXISTING`. The OS must reject an occupied name atomically. An unsupported operation fails. `TestFmExclusiveInstall` inserts a competing file or directory at the final check. `BlindRename` must violate `Preserved`. |
-| Cancellation | Staged writes and moves sample cancellation before the rename. `IgnoreCancel` must violate `Authorized`. `TestFmBindingWrite` and `TestFmCommitBoundary` cover cancellation, write failure and completed replacement. A syscall past this boundary may still finish. |
-| Confirmed targets | `TestFmReplacedDuringQuestion` replaces an entry or parent while a question is open. `TestFmRenameConflict` checks that rename cannot replace an occupied name. |
-| Source capture | `TestFmSourceChange` substitutes the incoming entry just before capture, for both create and overwrite. `BlindSource` must violate `Accounted`. |
-| Source recovery | `TestFmCaptureRecovery` cancels after capture and races new arrivals at one or both names. `BlindSourceRestore` must violate `Preserved`. |
-| Replacement and rollback | `TestFmExclusiveReplace` substitutes an occupant, takes the name during backup and forces a failed installation. `BlindReplace` and `BlindRestore` must both violate `Preserved`. |
+| Cancellation | The last look for Escape is before the first call that changes a name. After it the operation runs to its end. `TestFmEscapeBeforeMutation`, `TestFmBindingWrite` and `TestFmCommitBoundary`. |
+| Confirmed targets | `TestFmReplacedDuringQuestion` replaces an entry, the source or a directory while a question is open. `TestFmReusedID` reuses the inode, on file systems that do that. |
 | Paths and aliases | `TestFmBindingWriteSymlinkParent` compares the binding's target with an ordinary read through a link and `..`. `TestFmCutHardLink` checks that a move between aliases cannot retire a cut. |
 | Partial progress | `TestFmPartialCutAndOtherPane` checks the clipboard snapshot and retirement of completed cuts while another pane edits it. `TestFmCopyTree` checks explicit directory merging. |
-| Terminal | `TestFmFrameReceipt` checks coalescing and failed writes. A submitted frame alone cannot acknowledge a failure. |
+| Trash on Linux | `TestFmTrashElsewhere` and `TestFmTopTrash` check that each file system has its own trash. |
+| Terminal | `TestFmFrameReceipt` checks coalescing and failed writes. `TestFmLeftoverReceipt` checks that a warning with two paths reaches the screen. |
 
-An overwrite moves the current occupant to a fresh backup directory using a no-replace rename.
-Only a matching backup allows the operation to continue.
-For both create and overwrite, the incoming entry moves into the private directory before its identity is checked again.
-The final no-replace rename publishes that captured entry.
-`Accounted` requires a completed publication to contain the chosen entry.
-A failure restores the incoming entry and then the old destination independently, using a no-replace rename for each.
-`Preserved` requires competing entries to survive.
-Both public names can be briefly absent.
-If a restore fails, the affected entry needs manual recovery from `incoming` or `original`.
-The model assumes exclusive access to the private backup, and treats cleanup of an authorized backup after installation as successful.
-Linux and macOS pin the source, destination and backup directories for the renames.
-Paste holds handles from the first observation of source and destination through the question and verification.
-Rename and trash keep the selected entries open across confirmation.
-`TestFmReusedID` unlinks and recreates a destination on platforms allowing that interleaving.
-Use a filesystem that promptly reuses inode numbers when running this test locally.
-This prevents an unlink from freeing either ID for immediate reuse during those checks.
-Windows captures the file ID from a handle before confirmation because Go can defer the ID lookup for path-based stat results.
-Windows renames and trash still depend on path lookups.
-`os.SameFile` alone cannot prevent swaps after validation, detect edits to the same inode or exclude inode reuse before the handle is opened.
-Clipboard entries and selections identify paths until the operation snapshots them.
-The proof covers publication of one entry at a time.
-Merges publish children separately, and trash, direct append, concurrent content changes, metadata preservation and cleanup after a crash are outside that proof.
-An interrupted batch can leave completed entries in place.
-On failure the installer attempts to write and sync a recovery record beside retained files.
+An interrupted batch can leave completed entries in place, and a merge publishes its children one by one.
 There is no atomic transaction between a filesystem rename and saving the shared clipboard.
-The model assumes a live process, successful reporting and storage that retains acknowledged operations.
-A deployment requiring power-loss safety needs a durable journal, restart reconciliation and fault injection on its own filesystems.
+After an exchange, a kill can leave the old file at the source of a cut that is still on the clipboard.
 
 ## Pane sync
 

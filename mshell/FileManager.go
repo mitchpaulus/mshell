@@ -285,7 +285,7 @@ type FileManager struct {
 	// Optional UI-thread observation points for FileOps trace validation.
 	observe func()
 	pasteProgress func(int) // UI count, independent of the disk observations
-	commitObserver fmCommitObserver // worker-side filesystem observations in tests
+	publishing func(*fmPublication) // for tests, on the worker
 	busy, cancelled bool
 	onlyMoving bool // the rest of the program running only moves around
 	jobNotice <-chan time.Time
@@ -2511,8 +2511,8 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 		fm.fail("Paste: " + err.Error())
 		// Only a top-level move is known to have completed. A recursive
 		// copy may have stopped in the middle of a merge.
-		var left *fmBackupLeft
-		return move && errors.As(err, &left)
+		var installed *fmInstalled
+		return move && errors.As(err, &installed)
 	}
 	if fm.cancelled {
 		fm.fail("Paste finished this entry before cancellation took effect.")

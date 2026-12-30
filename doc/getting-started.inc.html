@@ -857,7 +857,7 @@ Press quit again after the message appears.
 If the starting directory cannot be read, the file manager discards pending commands before returning to the original directory.
 Press Escape to request cancellation and discard queued keys.
 You can leave a pending read immediately.
-Once a move, replacement or recovery has started, the file manager waits for the filesystem result before running another command or quitting.
+Once a move or replacement has started, the file manager waits for the filesystem result before running another command or quitting.
 This can take as long as the filesystem takes to respond.
 If the current move finishes, it leaves the cut list and the rest of the batch stops.
 When only a directory is still loading, you can quit or go to the parent directory at once.
@@ -881,24 +881,31 @@ If a new name is taken while a copy or move is in progress, paste reports a conf
 When you answer a rename, overwrite or trash question, the file manager checks the identity of the entry it opened before asking.
 A replacement at the same name cannot inherit that approval.
 Changes to the contents of the same open file can still occur.
-When you rename or move an entry, the file manager first moves it into a temporary directory in the destination directory
-and checks that it got the expected entry before giving it the new name.
-An overwrite by paste or a time-limited binding also saves and checks the previous destination there.
-Both names can be briefly absent.
-If installation fails, the file manager tries to restore each entry without overwriting anything that appeared meanwhile.
-If another file occupies a name during recovery, the message gives the recovery location.
-After an interruption, look in <code>.fm-backup-*</code> in the destination directory.
-<code>incoming</code> holds the entry being moved or a prepared copy, and <code>original</code> holds the previous destination.
-If restoration or cleanup fails, look for <code>RECOVERY.txt</code> there with the paths and error.
-A crash or a failed write can leave the files without that record.
+</p>
+
+<p>
+Rename, move, copy and overwrite never destroy a file that another program saves at the same name, however short the time in between.
+The only file they remove is the one you agreed to overwrite, and only if nobody wrote to it since.
+If another program changes the same names at the same moment, the message says which paths to check.
+</p>
+
+<p>
+Most overwrites swap the two files in one step.
+Where the system cannot do that, such as on Windows and many network drives, the old file is first renamed to <code>name.fm-old-</code> and a random ending, in the same directory.
+It is removed once the new file is in place.
+If the file manager is killed in between, look for that name to get the old file back.
+A kill can also leave the old file at the original name of the entry you cut.
+Check the contents before you paste that cut again.
+Unfinished copies are called <code>.fm-copy-*</code> and <code>.fm-stage-*</code>, and can be deleted.
+A few file systems can neither rename without replacing nor make hard links. Renaming, pasting and trashing files there fails.
 Long failure messages appear again on standard error when you leave.
 </p>
 
 <p>
-On Linux, trash requires the trash folder to be on the same filesystem as the entry.
-If the move cannot be made safely, it fails.
-On macOS and Windows, the system trash service receives the entry from a temporary <code>.fm-trash-*</code> folder beside its old name.
-When recovering from the system trash, check the restore location and move the item back to its original directory if necessary.
+On Linux, an entry goes to the trash of its own file system.
+That is <code>~/.local/share/Trash</code>, or <code>.Trash/&lt;user id&gt;</code> or <code>.Trash-&lt;user id&gt;</code> at the top of another file system.
+If none can be made there, trashing fails.
+On Windows, the system asks before it deletes something for good, such as on a drive without a recycle bin.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>

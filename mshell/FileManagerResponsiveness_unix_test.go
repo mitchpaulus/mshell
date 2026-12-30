@@ -218,8 +218,8 @@ func TestFmCopyCancellation(t *testing.T) {
 	if err := target.copyFrom(context.Background(), src); err != nil || fileText(t, dir, "dest") != src {
 		t.Fatal("copy failed", err)
 	}
-	if copyForPaste(context.Background(), dir, filepath.Join(dir, "nested")) == nil {
-		t.Fatal("recursive copy into itself")
+	if err := copyForPaste(context.Background(), dir, filepath.Join(dir, "nested")); err == nil || !strings.Contains(err.Error(), "into itself") {
+		t.Fatal("recursive copy into itself", err)
 	}
 }
 

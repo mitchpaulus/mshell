@@ -17,6 +17,8 @@ const (
 	fofNoConfirmation  = 0x10
 	fofSilent          = 0x4
 	fofNoErrorUI       = 0x400
+	// Ask before deleting for good, as when a drive has no recycle bin.
+	fofWantNukeWarning = 0x4000
 )
 
 // SHFILEOPSTRUCTW for 64-bit Windows
@@ -45,7 +47,7 @@ func TrashFile(absPath string) error {
 	op := shFileOpStructW{
 		WFunc:  foDelete,
 		PFrom:  &pathUTF16[0],
-		FFlags: fofAllowUndo | fofNoConfirmation | fofSilent | fofNoErrorUI,
+		FFlags: fofAllowUndo | fofNoConfirmation | fofSilent | fofNoErrorUI | fofWantNukeWarning,
 	}
 
 	ret, _, _ := procSHFileOperationW.Call(uintptr(unsafe.Pointer(&op)))

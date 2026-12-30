@@ -180,26 +180,9 @@ func TestFmFileOpsTraces(t *testing.T) {
 	}
 }
 
-// These names are also the constructors in Commit.v. Exhaust the closed
-// domain of the production controller, including error and terminal cases.
-var fmStepNames = [...]string{
-	fmStart: "Start", fmSave: "Save", fmCheckSaved: "CheckSaved",
-	fmCapture: "Capture", fmCheckIncoming: "CheckIncoming", fmPublish: "Publish",
-	fmRestoreSource: "RestoreSource", fmRestoreDestination: "RestoreDestination",
-	fmCleanup: "Cleanup", fmInstalled: "Installed", fmRejected: "Rejected",
-}
-
-func fmProtocolTable() string {
+func fmBatchTable() string {
 	var proof strings.Builder
-	proof.WriteString("Definition go_next (s : action) (replace ok : bool) : action :=\nmatch s,replace,ok with\n")
-	for i, name := range fmStepNames {
-		for j := range 4 {
-			r, ok := j&2 != 0, j&1 != 0
-			next := fmCommitStep(i).next(r, ok)
-			fmt.Fprintf(&proof, "| %s, %t, %t => %s\n", name, r, ok, fmStepNames[next])
-		}
-	}
-	proof.WriteString("end.\nDefinition go_batch (i f c : bool) : bool * bool :=\nmatch i,f,c with\n")
+	proof.WriteString("Definition go_batch (i f c : bool) : bool * bool :=\nmatch i,f,c with\n")
 	for j := range 8 {
 		i, f, c := j&4 != 0, j&2 != 0, j&1 != 0
 		count, more := fmBatchStep(i, f, c)
@@ -209,10 +192,10 @@ func fmProtocolTable() string {
 	return proof.String()
 }
 
-// Export the complete domain of the production decision function. Both
-// checkers consume the same results. No generated table lives in git.
+// Export the complete domain of the production decision function. No
+// generated table lives in git.
 func TestFmCommitTable(t *testing.T) {
-	var tla, proof []string
+	var proof []string
 	for i := range 16 {
 		c, s, e, a := i&8 != 0, i&4 != 0, i&2 != 0, i&1 != 0
 		d := decideCommit(c, s, e, a)
@@ -224,16 +207,10 @@ func TestFmCommitTable(t *testing.T) {
 			t.Fatalf("unknown decision %d", d)
 		}
 		proof = append(proof, fmt.Sprintf("| %t, %t, %t, %t => %s", c, s, e, a, name))
-		tla = append(tla, fmt.Sprintf("<<c,s,e,a>> = <<%s,%s,%s,%s>> -> %q",
-			tlaBool(c), tlaBool(s), tlaBool(e), tlaBool(a), name))
 	}
 	if dir := os.Getenv("FM_MODEL_DIR"); dir != "" {
-		data := "---- MODULE DecisionTable ----\nGo(c,s,e,a) == CASE " + strings.Join(tla, "\n                 [] ") + "\n====\n"
-		if err := os.WriteFile(filepath.Join(dir, "DecisionTable.tla"), []byte(data), 0600); err != nil {
-			t.Fatal(err)
-		}
-		data = "Definition go_decide (c s e a : bool) : decision :=\nmatch c,s,e,a with\n" + strings.Join(proof, "\n") + "\nend.\n"
-		data += fmProtocolTable()
+		data := "Definition go_decide (c s e a : bool) : decision :=\nmatch c,s,e,a with\n" + strings.Join(proof, "\n") + "\nend.\n"
+		data += fmBatchTable()
 		if err := os.WriteFile(filepath.Join(dir, "DecisionTable.v"), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
