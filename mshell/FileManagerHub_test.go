@@ -540,3 +540,58 @@ func TestShareReplyTimeout(t *testing.T) {
 		}
 	}
 }
+
+// Stop precisely after the save and before the acknowledgement. Reopen
+// from disk on each connection and let the actual pane code resend.
+func TestHubLostAcknowledgement(t *testing.T) {
+	dir := t.TempDir()
+	link := &shareLink{wake: make(chan struct{}, 1), news: make(chan struct{}, 1), quit: make(chan struct{})}
+	pane := fmShare{link: link}
+	pane.edit(copies("/first"))
+	for attempt := range 2 {
+		contents, err := loadContents(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 1 && !holds("/first")(contents) {
+			t.Fatal("saved edit missing at restart")
+		}
+		here, peer := net.Pipe()
+		defer peer.Close()
+		peer.SetDeadline(time.Now().Add(5 * time.Second))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			link.use(here, 5*time.Second)
+		}()
+		b, err := readShareFrame(peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edit, err := decodeEdit(b)
+		if err != nil || !reflect.DeepEqual(edit, copies("/first")) {
+			t.Fatalf("attempt %d: %+v, %v", attempt, edit, err)
+		}
+		h := newHub(dir, contents)
+		p := &hubPane{conn: peer, wake: make(chan struct{}, 1)}
+		h.panes[p] = true
+		h.apply(p, edit)
+		if attempt == 0 {
+			peer.Close() // discard the queued reply
+			<-done
+			if len(link.pending) != 1 {
+				t.Fatal("an unconfirmed edit was retired")
+			}
+		} else {
+			go p.write(h.stopped)
+			if !pane.close() {
+				t.Fatal("resent edit was not confirmed")
+			}
+			close(h.stopped)
+			<-done
+		}
+	}
+	if got := fileText(t, dir, clipboardFileName); got != "copy\t/first\n" {
+		t.Fatalf("after acknowledged restart: %q", got)
+	}
+}

@@ -209,7 +209,13 @@ func TestFmCopyCancellation(t *testing.T) {
 	if copyForPaste(ctx, src, dest) == nil || fileText(t, dir, "dest") != dest {
 		t.Fatal("cancelled copy changed destination")
 	}
-	if err := copyForPaste(context.Background(), src, dest); err != nil || fileText(t, dir, "dest") != src {
+	if err := copyForPaste(context.Background(), src, dest); !os.IsExist(err) || fileText(t, dir, "dest") != dest {
+		t.Fatal("unconfirmed overwrite", err)
+	}
+	parent, _ := os.Stat(dir)
+	old, _ := os.Stat(dest)
+	target := fmDestination{path: dest, parent: parent, replace: old}
+	if err := target.copyFrom(context.Background(), src); err != nil || fileText(t, dir, "dest") != src {
 		t.Fatal("copy failed", err)
 	}
 	if copyForPaste(context.Background(), dir, filepath.Join(dir, "nested")) == nil {
@@ -364,13 +370,17 @@ func TestFmLeavingFinishesWork(t *testing.T) {
 			}
 		})
 	}
-	shared := t.TempDir()
-	os.WriteFile(filepath.Join(shared, clipboardFileName), []byte("copy\t/no/such/file\n"), 0644)
-	x := startFmTerminalWith(t, nil, shared, 12, 80, "a")
-	x.waitFrame("the clipboard", has("COPY 1 file"))
-	x.send("pq")
-	x.waitFrame("the failure", has("Paste: "))
-	x.quit()
+	for _, keys := range []string{"pq", "pqq"} {
+		t.Run("missing-"+keys, func(t *testing.T) {
+			shared := t.TempDir()
+			fmTestFile(t, shared, clipboardFileName, "copy\t"+filepath.Join(t.TempDir(), "missing")+"\n")
+			x := startFmTerminalWith(t, nil, shared, 12, 80, "a")
+			x.waitFrame("the clipboard", has("COPY 1 file"))
+			x.send(keys)
+			x.waitFrame("the failure", has("Paste: "))
+			x.quit()
+		})
+	}
 }
 
 // Size calls that hang in one directory leave another its sizes.
@@ -395,5 +405,19 @@ func TestFmStuckSizesElsewhere(t *testing.T) {
 	}
 	if fm.totalFileSize != 5 {
 		t.Fatalf("%d bytes, want 5", fm.totalFileSize)
+	}
+}
+
+func TestFmCopyLink(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
+	if err := os.Symlink("missing", src); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyForPaste(context.Background(), src, dst); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(dst); err != nil || target != "missing" {
+		t.Fatalf("link target %q: %v", target, err)
 	}
 }

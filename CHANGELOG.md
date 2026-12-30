@@ -160,6 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `['cp' from to]`, `[...rest '--help']`, `[["num" a] ["op" "+"] ["num" b]]`, `{ 'cmd': 'move', 'to': [x y] }`.
 - The file manager follows changes to the directory shown, and to the folder previewed, as they happen. Listings, sizes and previews load in the background.
   You can keep navigating while file operations run and press Escape to stop waiting.
+  Rename and paste protect newly occupied names, failed operations stay visible through queued quits, and a failed startup read discards pending commands.
+  Time-limited file manager bindings prepare a replacement before `writeFile` changes an existing file.
 - The file manager's clipboard and bookmarks show at once in every file manager that is open. A small background process shares them while any is open.
 
 ### Changed

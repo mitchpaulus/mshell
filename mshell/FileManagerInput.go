@@ -32,6 +32,7 @@ type fmLine struct {
 	index  ByteOffset
 	// renames is the path of the entry that a rename renames.
 	renames string
+	source, parent os.FileInfo
 	// scroll is where the part of the text shown starts, when the line is
 	// wider than the terminal.
 	scroll ByteOffset
@@ -77,7 +78,14 @@ func (fm *FileManager) nextToken() (TerminalToken, error) {
 		fm.queued = fm.queued[1:]
 		return token, nil
 	}
-	return fm.readToken()
+	// Questions can start the next terminal read, too. A key already
+	// buffered when the error arose can never acknowledge it.
+	fresh := fm.input.i >= fm.input.n
+	token, err := fm.readToken()
+	if fresh && fm.failure != nil && fm.failure.written.Load() {
+		fm.failure = nil
+	}
+	return token, err
 }
 
 func (fm *FileManager) readToken() (TerminalToken, error) {
@@ -136,8 +144,32 @@ func (fm *FileManager) bindingTable() *keymap[*fmBindingEntry] {
 // file manager should end.
 func (fm *FileManager) handleNextInput() bool {
 	for {
+		// Consume complete tokens, including bracketed pastes. Dropping raw
+		// bytes could turn the remainder of a paste into commands.
 		token, err := fm.nextToken()
-		if err != nil || fm.handleToken(token) || fm.quit {
+		if _, eof := token.(EofTerminalToken); eof || err != nil {
+			return true
+		}
+		end := false
+		if fm.failure == nil {
+			end = fm.handleToken(token) || fm.quit
+		} else if fm.failure.failed.Load() {
+			// The terminal is broken. run reports the error on stderr.
+			fm.quitNoCd = true
+			return true
+		} else if !fm.failure.discard && fm.mode == fmModeNormal {
+			// Browsing remains responsive even when output stalls. Do
+			// not run a quote or a longer binding over the failure.
+			if key, ok := keyOfToken(token); ok {
+				if op, ok := fm.loneOp(key); ok && (op.isMove() || op.kind == fmOpBookmarkGo || op.kind == fmOpParent) {
+					fm.runOp(op, key)
+				}
+			}
+		}
+		if fm.observe != nil {
+			fm.observe()
+		}
+		if end {
 			return true
 		}
 		if len(fm.queued) == 0 && fm.input.i >= fm.input.n {
@@ -184,7 +216,7 @@ func (fm *FileManager) handleToken(token TerminalToken) bool {
 
 // clearStatus takes away the message of the last key, once it was drawn.
 func (fm *FileManager) clearStatus() {
-	if !fm.unseen {
+	if fm.failure == nil {
 		fm.statusMsg = ""
 	}
 }
@@ -411,7 +443,7 @@ func (fm *FileManager) runProgram(program []fmOp, key KeyCode) bool {
 			}
 		}
 		result := fm.runOp(op, key)
-		if fm.cancelled || fm.quit {
+		if fm.cancelled || fm.quit || fm.failure != nil {
 			return fm.quit
 		}
 		switch result {
@@ -429,8 +461,7 @@ func (fm *FileManager) runOp(op fmOp, key KeyCode) fmOpResult {
 		fm.helpMove(op)
 		return fmNext
 	}
-	if op.ends() && fm.unseen {
-		fm.unseen = false // the next one quits
+	if op.ends() && fm.failure != nil {
 		return fmStop
 	}
 	switch op.kind {
@@ -713,6 +744,14 @@ func (fm *FileManager) openPrompt(p fmPrompt) {
 		}
 		name := fm.entries[fm.cursor].Name()
 		line.renames = filepath.Join(fm.currentDir, name)
+		line.parent = fm.listing.identity
+		if !fm.fileOp("Rename", func(ctx context.Context) error {
+			var err error
+			line.source, err = fmLstat(line.renames)
+			return err
+		}) {
+			return
+		}
 		line.text = SourceText(name)
 		line.index = ByteOffset(len(name))
 		// The cursor goes before the extension.
@@ -745,7 +784,7 @@ func (fm *FileManager) acceptLine() fmOpResult {
 	case fmLineSearch:
 		fm.commitSearch(string(line.text))
 	case fmLineRename:
-		fm.commitRename(line.renames, string(line.text))
+		fm.commitRename(line)
 	case fmLineAsk:
 		if !fm.evaluatorReady() {
 			return fmStop
@@ -1051,9 +1090,6 @@ func (fm *FileManager) ask(lines func() []string) (KeyCode, bool) {
 	fm.question = lines
 	defer func() { fm.question = nil }()
 	fm.render()
-	if len(fm.queued) == 0 && fm.input.i >= fm.input.n {
-		fm.unseen = false
-	}
 	return fm.readQuestionKey()
 }
 

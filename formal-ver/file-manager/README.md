@@ -3,6 +3,9 @@
 - [FileManager.tla](FileManager.tla): the event loop of one file manager.
 - [Responsiveness.tla](Responsiveness.tla) checks input progress with stalled output and background work.
 - [FileOps.tla](FileOps.tla) checks that leaving does not drop a paste, delete or other operation without a word.
+- [Replay.tla](Replay.tla) checks observed Go transitions against `FileOps`.
+- [Commit.tla](Commit.tla) checks the Go decision table for publishing one filesystem entry.
+- [Commit.v](Commit.v) proves that table agrees with the commit rule and proves a prefix property for an abstract batch of any length.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
 - [Replies.tla](Replies.tla) checks what a pane can infer from a reply and when it may quit without a warning.
 - [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
@@ -11,16 +14,22 @@
 
 ## Run the checks
 
-Run `./check.sh` with Java and a [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases).
+Run `./check.sh` with Go, Java and a [TLA+ tools jar](https://github.com/tlaplus/tlaplus/releases).
 It uses `~/.local/share/tlaplus/tla2tools.jar`, or the absolute path in `TLA2TOOLS`.
 
-It checks each model.
+It runs the Go trace fixtures and generates the decision table in a fresh temporary directory before checking each model.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
+Run `./check-proof.sh` with Go and Coq (`coqc`) or Rocq (set `ROCQBIN` to its bin directory).
+It regenerates the table and compiles the proof.
+The Tests workflow runs both scripts and the Linux race tests.
+It also runs the filesystem tests on native macOS and Windows runners.
 
-TLC checks finite models. It does not run the Go code or establish that the Go code implements each step.
+TLC explores finite models.
+Only `Replay` and `Commit` consume observations of the implementation.
+The other models have independent Go regression tests and no automatic correspondence check.
 The tables below pair the counterexamples with Go regression tests.
 Run those from `mshell/` with `go test -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile|TerminalRead)'` on Linux.
-For each row, a named test was seen to fail with the mistake made in the Go code. Do the same for a new row.
+For new rows, check that the named Go test fails when the corresponding mistake is made in Go.
 
 ## Event loop
 
@@ -82,26 +91,73 @@ It abstracts away type-ahead and the time allotted for terminal restoration and 
 
 ## File operations
 
-[FileOps.tla](FileOps.tla) models a paste, a delete, a rename or a copy to the system clipboard, followed by a key to quit or go to the parent.
-The Go code is in `mshell/FileManagerJobs.go`.
+[FileOps.tla](FileOps.tla) models one two-item operation and up to two queued quit or parent keys.
+The implementation accepts up to 1024 queued tokens.
 
-- `Kept`: only Escape or an error ends an operation early.
-- `Told`: when the file manager is gone, the operation is finished or the user saw why not.
-- `KeyProgress`: the queued key gets its turn if the disk answers. If it does not, Escape stops the wait.
+- `Kept` checks that an operation is never silently dropped and that completion agrees with the remaining count.
+- `Intended` requires a failed start in another directory to leave both items untouched.
+- `Told` requires completion or a successful terminal write of a failure before a normal quit.
+  The writer can stall forever. In that case an outstanding error can keep the pane open.
+- `KeyProgress` checks that pending keys drain or the pane closes if listing and work eventually progress.
+  Escape discards the queue.
 
 | Mistake | What goes wrong | Go test |
 | --- | --- | --- |
 | LeaveNow | `pq` quits before the paste is done, and says nothing. | TestFmLeavingFinishesWork |
 | LeaveWaiting | `xyq` typed while the directory loads quits without the delete. | TestFmLeavingFinishesWork |
-| QuitOnError | `pq` closes the screen on the error of the paste. | TestFmLeavingFinishesWork |
+| QuitOnError | `pq` or `pqq` closes the screen on a paste error. | TestFmLeavingFinishesWork, TestFmFileOpsTraces |
+| Retarget | `xyq` trashes an entry in the fallback directory. | TestFmFallbackDropsTrash |
+| SkipWork | Every sample satisfies the invariants but the trace skips a required work step. | TestFmFileOpsTraces supplies the positive traces. ReplayMistakes supplies the invalid trace. |
 
-What the Go code must do:
+### How replay connects to Go
 
-- Quit and go to the parent at once only when what waits, and every key queued before, just moves around (`canLeave`).
-- Report every operation that was not done with `fail`, which holds a quit typed before the message was drawn.
+[TestFmFileOpsTraces](../../mshell/FileManagerTrace_test.go) drives real input handling, listing, paste workers and frame writing in temporary directories.
+It holds the first listing until the type-ahead has been consumed.
+The six runs cover success, a missing source with one or two quits, partial completion, failed startup and Escape.
+On failure the test withholds the output writer through another quit, then checks the text sent and presses quit again.
 
-Left out: the end of the terminal or of the process, which stops an operation where it is,
-what the operation does to the files, and the question about a name that exists.
+| FileOps variable | Observation |
+| --- | --- |
+| `op` | The fixture begins idle. Listing state, cancellation, a failure receipt and the remaining count distinguish waiting, stopped, failed, running and done. |
+| `left` | Count the two destination files whose expected contents have yet to appear. |
+| `later` | Map queued Go tokens to quit keys. Reject unexpected tokens. |
+| `message` | Retain the failure receipt and read its successful-write flag even after dismissal. |
+| `open`, `sameDir` | Check the quit flag and compare the current directory to the requested path. |
+
+The UI samples at waits, queue insertions and token dispatch. The test also samples frame submission and completion.
+`StartsRight` checks the initial state of each run.
+`Refines` requires every adjacent pair to satisfy `FileOps.Next` or leave all projected variables unchanged.
+This covers the recorded schedules and their observation points.
+It cannot exclude a transient effect between samples, an incorrect projection, untested inputs or an infinite wait.
+Terminal acceptance of bytes does not establish that a person read the message.
+EOF, a broken terminal and process termination are outside normal quit. The UI attempts to report an unwritten error on stderr.
+
+### Commit rule and assumptions
+
+[TestFmCommitTable](../../mshell/FileManagerTrace_test.go) calls [decideCommit](../../mshell/FileManagerCommit.go) on all 16 combinations of cancellation, matching identity, occupancy and overwrite permission.
+The only generated inputs to the proof are those results.
+`decision_refines` checks the table against an independent specification.
+`publish_refines` includes a concurrent creator and I/O failure.
+`batch_refines` proves by induction that the abstract loop completes exactly a permitted prefix up to the first refusal or error.
+The proof trusts the Go build and exporter. It does not verify the Go loop, the collection of those four inputs or the syscall implementations.
+
+| Boundary | Assumption and executable check |
+| --- | --- |
+| New name | Linux uses `RENAME_NOREPLACE`, macOS uses `RENAME_EXCL` and Windows omits `MOVEFILE_REPLACE_EXISTING`. The OS must reject an occupied name atomically. An unsupported operation fails. `TestFmExclusiveInstall` inserts a competing file or directory at the final check. `BlindRename` must violate `Preserved`. |
+| Cancellation | Staged writes and moves sample cancellation before the rename. `IgnoreCancel` must violate `Authorized`. `TestFmBindingWrite` and `TestFmCommitBoundary` cover cancellation, write failure and completed replacement. A syscall past this boundary may still finish. |
+| Confirmed targets | `TestFmReplacedDuringQuestion` replaces an entry or parent while a question is open. `TestFmRenameConflict` checks that rename cannot replace an occupied name. |
+| Partial progress | `TestFmPartialCutAndOtherPane` checks the clipboard snapshot and retirement of completed cuts while another pane edits it. `TestFmCopyTree` checks explicit directory merging. |
+| Terminal | `TestFmFrameReceipt` checks coalescing and failed writes. A submitted frame alone cannot acknowledge a failure. |
+
+The model assumes that a validated identity remains stable through an authorized replacing rename.
+Linux and macOS pin the destination directory for publication.
+Windows captures the file ID from a handle before confirmation because Go can defer the ID lookup for path-based stat results.
+Source paths, Windows destination paths, trash and confirmed replacements still depend on path lookups.
+`os.SameFile` cannot prevent swaps after validation, detect edits to the same inode or exclude inode reuse.
+Clipboard entries and selections identify paths until the operation snapshots them.
+The proof covers publication of one entry at a time.
+Merges publish children separately, and trash, direct append, concurrent content changes, metadata preservation and cleanup after a crash are outside that proof.
+An interrupted batch can leave completed entries in place.
 
 ## Pane sync
 
@@ -170,6 +226,8 @@ The actual file and messages hold the current contents.
 
 - Replay can still repeat a saved edit after another pane has changed the same path.
   The checks establish which edits reached disk, with no guarantee of exactly-once delivery.
+  `TestHubLostAcknowledgement` disconnects immediately after the hub saves, reloads the file and checks retry and confirmation.
+  This tests recovery across a process restart. It assumes the OS retains successful writes and makes no power-loss durability claim.
 - A hub can hang without stopping. A pane times out an unanswered initial snapshot or outstanding edit and reconnects.
   Pending edits are bounded by count and memory.
 - File replacement and socket addresses depend on the OS.

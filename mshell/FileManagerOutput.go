@@ -4,10 +4,19 @@ import (
 	"bytes"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/term"
 )
+
+// All frames carrying the same failure share a receipt. Coalescing or
+// abandoning a frame cannot acknowledge it. Only a complete write can.
+type fmReceipt struct {
+	written, failed atomic.Bool
+	message string
+	discard bool // on directory fallback, even queued navigation is invalid
+}
 
 // fmFrame is one whole screen: text, with the image, which never changes
 // once made, drawn at split.
@@ -15,15 +24,22 @@ type fmFrame struct {
 	text  []byte
 	split int
 	image []byte
+	receipt *fmReceipt
 }
 
 func (f fmFrame) write(out *os.File) error {
 	for _, part := range [...][]byte{f.text[:f.split], f.image, f.text[f.split:]} {
 		if len(part) != 0 {
 			if _, err := out.Write(part); err != nil {
+				if f.receipt != nil {
+					f.receipt.failed.Store(true)
+				}
 				return err
 			}
 		}
+	}
+	if f.receipt != nil {
+		f.receipt.written.Store(true)
 	}
 	return nil
 }
@@ -99,7 +115,7 @@ func (fm *FileManager) writeFrame(frame fmFrame) {
 		return
 	}
 	w.shown.text = append(w.shown.text[:0], frame.text...)
-	w.shown.split, w.shown.image = frame.split, frame.image
+	w.shown.split, w.shown.image, w.shown.receipt = frame.split, frame.image, frame.receipt
 	w.mu.Lock()
 	next := w.frame.text // never written, as this frame replaces it
 	if n := len(w.free); next == nil && n > 0 {
@@ -112,7 +128,7 @@ func (fm *FileManager) writeFrame(frame fmFrame) {
 }
 
 func (f fmFrame) same(g fmFrame) bool {
-	return f.split == g.split && len(f.image) == len(g.image) &&
+	return f.receipt == g.receipt && f.split == g.split && len(f.image) == len(g.image) &&
 		(len(f.image) == 0 || &f.image[0] == &g.image[0]) && bytes.Equal(f.text, g.text)
 }
 

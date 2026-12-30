@@ -55,6 +55,9 @@ func (fm *FileManager) waitJob(done <-chan struct{}, ready func() bool) bool {
 			return false
 		}
 	}
+	if fm.observe != nil {
+		fm.observe()
+	}
 	if ready != nil && ready() {
 		return true
 	}
@@ -99,11 +102,8 @@ func (fm *FileManager) waitJob(done <-chan struct{}, ready func() bool) bool {
 			t, _ := token.(KeyToken)
 			if key == NamedEscape || t.EscOf != 0 && !fm.keyUsed(key) {
 				fm.cancelled = true
-				fm.statusMsg = "Stopped waiting. An operation already started may still finish."
+				fm.fail("Stopped waiting. An operation already started may still finish.")
 				fm.queued = nil
-				if t.EscOf != 0 {
-					fm.queued = []TerminalToken{KeyToken{Code: t.EscOf}}
-				}
 				return false
 			}
 			if fm.busyKey(key) {
@@ -114,6 +114,9 @@ func (fm *FileManager) waitJob(done <-chan struct{}, ready func() bool) bool {
 		}
 		if len(fm.queued) < 1024 {
 			fm.queued = append(fm.queued, token)
+			if fm.observe != nil {
+				fm.observe()
+			}
 		} else {
 			fm.statusMsg = "Too many keys waiting. Press Escape to cancel."
 		}
@@ -126,7 +129,7 @@ func (fm *FileManager) waitJob(done <-chan struct{}, ready func() bool) bool {
 // fail says why something the user asked for was not done. A quit that was
 // typed before the message is drawn does not close the screen on it.
 func (fm *FileManager) fail(message string) {
-	fm.statusMsg, fm.unseen = message, true
+	fm.statusMsg, fm.failure = message, &fmReceipt{message: message}
 }
 
 // loneOp is the op of a binding that is one key and one op.
@@ -224,51 +227,98 @@ func (fm *FileManager) openable(path string) bool {
 	})
 }
 
-// Never truncate the destination of a copy in progress. Cancellation or
-// loss of the source leaves the previous file intact. Only regular files
-// are opened: opening a FIFO might never return.
+// Copy into a new directory. Its children get no overwrite permission.
 func copyForPaste(ctx context.Context, src, dest string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	info, err := os.Lstat(src)
+	parent, err := fmStat(filepath.Dir(dest))
 	if err != nil {
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		target, err := os.Readlink(src)
-		if err != nil {
-			return err
-		}
-		return os.Symlink(target, dest)
+	return (fmDestination{path: dest, parent: parent}).copyFrom(ctx, src)
+}
+
+func (d fmDestination) copyFrom(ctx context.Context, src string) error {
+	return d.copyEntry(ctx, src, nil)
+}
+
+func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if info.IsDir() {
-		realSrc, err := filepath.EvalSymlinks(src)
+	info, err := fmLstat(src)
+	if err != nil {
+		return err
+	}
+	if expected != nil && !os.SameFile(expected, info) {
+		return errFmChanged
+	}
+	if info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err := d.checkParent(); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			realSrc, err := filepath.EvalSymlinks(src)
+			if err != nil {
+				return err
+			}
+			parent, err := filepath.EvalSymlinks(filepath.Dir(d.path))
+			if err != nil {
+				return err
+			}
+			if rel, err := filepath.Rel(realSrc, parent); err == nil && (rel == "." || filepath.IsLocal(rel)) {
+				return errors.New("cannot copy a directory into itself")
+			}
+			if d.replace != nil {
+				if !d.replace.IsDir() || os.SameFile(info, d.replace) || !sameEntry(d.path, d.replace) {
+					return errFmChanged
+				}
+				return copyChildren(ctx, src, d.path, d.replace, true)
+			}
+		}
+		// Stage a new tree or link privately. An incomplete tree never
+		// occupies the requested name, even if another writer wins.
+		tmp, err := os.MkdirTemp(filepath.Dir(d.path), ".fm-stage-*")
 		if err != nil {
 			return err
 		}
-		parent, err := filepath.EvalSymlinks(filepath.Dir(dest))
+		stage, err := fmStat(tmp)
 		if err != nil {
 			return err
 		}
-		if rel, err := filepath.Rel(realSrc, parent); err == nil && (rel == "." || filepath.IsLocal(rel)) {
-			return errors.New("cannot copy a directory into itself")
-		}
-		if err := os.Mkdir(dest, info.Mode().Perm()); err != nil {
-			if existing, e := os.Lstat(dest); e != nil || !existing.IsDir() || os.SameFile(existing, info) {
+		defer func() {
+			if sameEntry(tmp, stage) {
+				os.RemoveAll(tmp)
+			}
+		}()
+		next := filepath.Join(tmp, "entry")
+		if info.IsDir() {
+			if err := os.Mkdir(next, 0700); err != nil {
+				return err
+			}
+		} else {
+			target, err := os.Readlink(src)
+			if err != nil {
+				return err
+			}
+			if err := os.Symlink(target, next); err != nil {
 				return err
 			}
 		}
-		entries, err := os.ReadDir(src)
+		item, err := fmLstat(next)
 		if err != nil {
 			return err
 		}
-		for _, entry := range entries {
-			if err := copyForPaste(ctx, filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name())); err != nil {
+		if info.IsDir() {
+			if err := copyChildren(ctx, src, next, item, false); err != nil {
+				return err
+			}
+			if err := os.Chmod(next, info.Mode().Perm()); err != nil {
 				return err
 			}
 		}
-		return nil
+		if !sameEntry(src, info) {
+			return errFmChanged
+		}
+		return d.install(ctx, next, item)
 	}
 	if !info.Mode().IsRegular() {
 		return errors.New("cannot copy a special file")
@@ -278,25 +328,43 @@ func copyForPaste(ctx context.Context, src, dest string) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.CreateTemp(filepath.Dir(dest), ".fm-copy-*")
+	actual, err := in.Stat()
+	if err != nil || !os.SameFile(actual, info) {
+		return errFmChanged
+	}
+	return d.stage(ctx, info.Mode(), func(out *os.File) error {
+		_, err := io.Copy(out, fmCopyReader{ctx, in})
+		return err
+	})
+}
+
+func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, merge bool) error {
+	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(out.Name())
-	_, err = io.Copy(out, fmCopyReader{ctx, in})
-	if err == nil {
-		err = out.Chmod(info.Mode().Perm())
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !sameEntry(dest, parent) {
+			return errFmChanged
+		}
+		from, to := filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name())
+		child := fmDestination{path: to, parent: parent}
+		if merge {
+			// Only a confirmed directory overwrite permits merging.
+			old, e := fmLstat(to)
+			if e != nil && !errors.Is(e, os.ErrNotExist) {
+				return e
+			}
+			child.replace = old
+		}
+		if err := child.copyFrom(ctx, from); err != nil {
+			return err
+		}
 	}
-	if closeErr := out.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return os.Rename(out.Name(), dest)
+	return nil
 }
 
 type fmCopyReader struct {

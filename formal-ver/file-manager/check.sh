@@ -9,6 +9,7 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|FileOpsTraces)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log.
@@ -30,7 +31,9 @@ model() {
 # mistake MODULE STEP WRONG KIND PROPERTY: with WRONG from MODULE in place of
 # STEP, PROPERTY fails.
 mistake() {
-    printf 'SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\nCONSTANT %s <- %s\n%s %s\n' "$2" "$3" "$4" "$5" > "$3.cfg"
+    spec=Spec
+    if [ "$1" = ReplayMistakes ]; then spec=ReplaySpec; fi
+    printf 'SPECIFICATION %s\nCHECK_DEADLOCK FALSE\nCONSTANT %s <- %s\n%s %s\n' "$spec" "$2" "$3" "$4" "$5" > "$3.cfg"
     if tlc "$3" "$1" ||
         ! grep -Eq "Invariant $5 is violated|Temporal properties were violated|Temporal property $5 was violated|Action property $5 is violated" "$3.log"; then
         cat "$3.log"
@@ -62,7 +65,17 @@ mistake ResponsivenessMistakes Dispatch WaitForOutput PROPERTY InputProgress & p
 mistake ResponsivenessMistakes Dispatch WaitForJob PROPERTY InputProgress & pids="$pids $!"
 finish
 
+model Commit & pids="$pids $!"
+mistake CommitMistakes CanPublish BlindRename PROPERTY Preserved & pids="$pids $!"
+mistake CommitMistakes Decide IgnoreCancel INVARIANT Authorized & pids="$pids $!"
+finish
+
+model Replay & pids="$pids $!"
+mistake ReplayMistakes Traces SkipWork PROPERTY Refines & pids="$pids $!"
+finish
+
 model FileOps & pids="$pids $!"
+mistake FileOpsMistakes Fallback Retarget INVARIANT Intended & pids="$pids $!"
 mistake FileOpsMistakes Leave LeaveNow INVARIANT Kept & pids="$pids $!"
 mistake FileOpsMistakes Leave LeaveWaiting INVARIANT Kept & pids="$pids $!"
 mistake FileOpsMistakes Act QuitOnError INVARIANT Told & pids="$pids $!"

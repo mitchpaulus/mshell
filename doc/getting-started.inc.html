@@ -830,6 +830,8 @@ You can still cut, copy and set bookmarks.
 If too many unsaved changes build up, the file manager tells you when it skips a change.
 Saved bookmarks and clipboard entries survive closing the last file manager.
 Cut entries stay on the clipboard until you paste them, and copied entries stay until you clear it.
+Paste uses the list you started with, even if another file manager changes the clipboard.
+If only part of the batch succeeds, the message gives the count and the remaining cut entries stay on the clipboard.
 If a change could not be saved or the file manager is still waiting for confirmation after two seconds when you quit,
 it prints a warning on standard error.
 </p>
@@ -844,11 +846,20 @@ On some network drives, changes made by another computer are not reported.
 <p>
 While a file operation is taking time, you can still move the cursor with the usual single keys.
 Other commands wait their turn, also quitting and going to the parent directory, so typing <code>pq</code> finishes the paste and then quits.
-If the operation fails, the file manager stays open to show why.
+If the operation fails, the file manager stays open to show why, even if you typed several quit keys.
+Press quit again after the message appears.
+If the starting directory cannot be read, the file manager discards pending commands before returning to the original directory.
 Press Escape to stop waiting and discard queued keys.
 When only a directory is still loading, you can quit or go to the parent directory at once.
 Changes already made stay in place, and a system call that has started may still finish.
 An editor or a command given the terminal takes input itself until it returns.
+</p>
+
+<p>
+When you paste, choose <code>o</code> to overwrite an existing entry or <code>v</code> to use a numbered name.
+Overwriting a folder by copying into it merges the contents and may replace matching names inside it.
+If the merge stops partway through, files already copied stay in place.
+If a new name is taken while a copy or move is in progress, paste reports a conflict.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>
@@ -863,7 +874,7 @@ An editor or a command given the terminal takes input itself until it returns.
     </thead>
     <tbody>
         <tr> <td><code>fmPromptSearch</code></td> <td><code>/</code> and an empty line; the matches are highlighted as you type</td> <td>Put the cursor on the first match at or after it. Case does not matter.</td> </tr>
-        <tr> <td><code>fmPromptRename</code></td> <td><code>rename:</code> and the name of the entry under the cursor, the cursor before its extension</td> <td>Rename the entry, and put the cursor on it.</td> </tr>
+        <tr> <td><code>fmPromptRename</code></td> <td><code>rename:</code> and the name of the entry under the cursor, the cursor before its extension</td> <td>Give the entry an unused name in the same directory and put the cursor on it.</td> </tr>
         <tr> <td><code>fmPromptAsk str str (str FmState -- Maybe[FmProgram])</code></td> <td>The first string as the label, the second as the line, the cursor at its end</td> <td>Run the quotation with the line and the state, and then the program it returns.</td> </tr>
     </tbody>
 </table>
@@ -922,6 +933,18 @@ After 1 second the file manager requests cancellation and discards the result.
 Some system calls cannot be interrupted.
 While a cancelled quotation finishes, you can browse files, but another quotation and the return to the calling shell may have to wait.
 Use <code>fmRun</code> or <code>fmRunWait</code> for slow or interactive work.
+</p>
+
+<p>
+In the time-limited quotations of <code>fmFunc</code> and <code>fmPromptAsk</code>,
+<code>writeFile</code> prepares a replacement before changing the destination.
+It requires a writable directory and follows links to existing regular files.
+Replacement preserves ordinary permission bits, but other hard links still refer to the old file and ownership and other metadata can change.
+New files start with mode <code>0600</code> on Unix.
+<code>appendFile</code> appends directly to an existing regular file.
+Both operations reject special files.
+Cancellation can stop a write before the final rename or append begins.
+A write already in progress may finish, and an append can be partial on error.
 </p>
 
 <table class="function-table">

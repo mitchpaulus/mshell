@@ -23,6 +23,7 @@ type fmListing struct {
 	initial bool // starting directory still needs validation
 	loading bool
 	err     error
+	identity os.FileInfo // directory that supplied these entries
 
 	stale   bool            // the directory has to be read
 	reading map[string]bool // the directories being read
@@ -64,6 +65,7 @@ const maxListingReads = 32
 type listingRead struct {
 	dir             string
 	entries         []os.DirEntry
+	identity        os.FileInfo
 	sizes           map[string]int64
 	err             error
 	inCloudSyncRoot bool
@@ -138,6 +140,7 @@ func (fm *FileManager) followListing() {
 func (fm *FileManager) leaveListing() {
 	l := &fm.listing
 	l.watch.stop()
+	l.identity = nil
 	l.dir, l.watch, l.err, l.loading, l.stale, l.want = "", nil, nil, false, false, ""
 	l.asked, l.after, l.rest = false, time.Time{}, nil
 	fm.showingWindowsVolumes = false
@@ -181,6 +184,7 @@ func (fm *FileManager) readListing() {
 		if !watched && watcher != nil {
 			read.watch = watcher.watchNearest(dir, changed)
 		}
+		read.identity, _ = fmStat(dir)
 		read.entries, read.err = readDir(dir)
 		read.inCloudSyncRoot = isCloudSyncRoot(dir)
 		read.sizes = listingSizes(dir, read.entries)
@@ -282,7 +286,14 @@ func (fm *FileManager) takeListing(read listingRead) {
 		l.initial = false
 		if read.err != nil && fm.currentDir != fm.startedIn {
 			read.watch.stop()
-			fm.statusMsg = "Cannot read " + fm.currentDir + ": " + read.err.Error()
+			// A command waiting on this directory must never resume in
+			// the fallback directory. This includes a pending key prefix.
+			fm.fail("Cannot read " + fm.currentDir + ": " + read.err.Error())
+			fm.failure.discard = true
+			fm.cancelled = true
+			fm.keys.clear()
+			fm.popup = false
+			fm.queued = nil
 			fm.currentDir = fm.startedIn
 			fm.loadDirectory()
 			return
@@ -302,6 +313,7 @@ func (fm *FileManager) takeListing(read listingRead) {
 	}
 	l.loading, l.err, l.want = false, read.err, ""
 	fm.inCloudSyncRoot = read.inCloudSyncRoot
+	l.identity = read.identity
 	fm.entries = read.entries
 	fm.countEntries()
 	for name, size := range read.sizes {
