@@ -33,6 +33,7 @@ type fmLine struct {
 	// renames is the path of the entry that a rename renames.
 	renames string
 	source, parent os.FileInfo
+	pins fmPins
 	// scroll is where the part of the text shown starts, when the line is
 	// wider than the terminal.
 	scroll ByteOffset
@@ -631,22 +632,39 @@ func (fm *FileManager) currentName() string {
 // cd shows a directory: one under the directory shown, or an absolute one.
 func (fm *FileManager) cd(dir string) {
 	if !filepath.IsAbs(dir) {
-		dir = filepath.Join(fm.currentDir, dir)
+		// Join would erase link/.. before the OS can follow the link.
+		dir = fm.currentDir + string(os.PathSeparator) + dir
 	}
-	isDir, ok := fmWork(fm, func(context.Context) bool {
-		info, err := os.Stat(dir)
-		return err == nil && info.IsDir()
-	})
-	if !ok {
+	var resolved string
+	var identity os.FileInfo
+	var pins fmPins
+	if !fm.doFileOp("Change directory", func(context.Context) error {
+		f, err := os.OpenFile(dir, fmDirectoryFlags, 0)
+		if err != nil {
+			return err
+		}
+		pins = append(pins, f)
+		identity, err = f.Stat()
+		if err != nil || !identity.IsDir() {
+			return fmt.Errorf("not a directory: %s", dir)
+		}
+		resolved, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return err
+		}
+		if !sameEntry(resolved, identity) {
+			return errFmChanged
+		}
+		return nil
+	}, false, pins.close) {
 		return
 	}
-	if !isDir {
-		fm.fail("Not a directory: " + dir)
-		return
-	}
-	fm.currentDir = filepath.Clean(dir)
+	fm.leaveListing()
+	fm.listing.initial = false
+	fm.currentDir = resolved
 	fm.cursor, fm.offset = 0, 0
 	fm.loadDirectory()
+	fm.listing.pins, fm.listing.expected = pins, identity
 }
 
 // reload reads the directory shown again.
@@ -797,11 +815,11 @@ func (fm *FileManager) openPrompt(p fmPrompt) {
 		name := fm.entries[fm.cursor].Name()
 		line.renames = filepath.Join(fm.currentDir, name)
 		line.parent = fm.listing.identity
-		if !fm.fileOp("Rename", func(ctx context.Context) error {
+		if !fm.doFileOp("Rename", func(ctx context.Context) error {
 			var err error
-			line.source, err = fmLstat(line.renames)
+			line.source, err = line.pins.entry(line.renames)
 			return err
-		}) {
+		}, false, line.pins.close) {
 			return
 		}
 		line.text = SourceText(name)
@@ -824,6 +842,7 @@ func (fm *FileManager) openPrompt(p fmPrompt) {
 
 // closeLine closes the prompt line, and goes back to normal mode.
 func (fm *FileManager) closeLine() {
+	fm.line.pins.close()
 	fm.line = fmLine{}
 	fm.mode = fmModeNormal
 }
@@ -831,6 +850,8 @@ func (fm *FileManager) closeLine() {
 // acceptLine does what the prompt does on Enter, after closing the line.
 func (fm *FileManager) acceptLine() fmOpResult {
 	line := fm.line
+	fm.line.pins = nil
+	defer line.pins.close()
 	fm.closeLine()
 	switch line.prompt.kind {
 	case fmLineSearch:
@@ -1168,7 +1189,7 @@ func (fm *FileManager) askBookmark(set bool) {
 			fm.fail("A bookmark cannot hold a name with a line break.")
 			return
 		}
-		fm.editShare(shareEdit{shareEditBookmark, c, []string{fm.currentDir}})
+		fm.editShare(shareEdit{kind: shareEditBookmark, key: c, paths: []string{fm.currentDir}})
 		return
 	}
 	if !fm.shareReady() {

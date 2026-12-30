@@ -15,6 +15,7 @@ import (
 type fmReceipt struct {
 	written, failed atomic.Bool
 	message string
+	reported bool // retained for stderr after terminal release
 	discard bool // on directory fallback, even queued navigation is invalid
 }
 

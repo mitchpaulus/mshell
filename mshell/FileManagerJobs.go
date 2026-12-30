@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"time"
 )
 
@@ -16,6 +17,21 @@ import (
 var fmJobSlots = make(chan struct{}, 16)
 
 func fmWork[T any](fm *FileManager, work func(context.Context) T) (T, bool) {
+	return fmRunJob(fm, work, false, nil)
+}
+
+// A mutation may spend a long time reading or staging before its first
+// public rename. Cancellation and the worker cross this boundary in
+// opposite order. Either the UI waits or the worker observes cancellation.
+type fmMutationContext struct {
+	context.Context
+	started atomic.Bool
+	observer fmCommitObserver
+}
+
+// A read can be abandoned. When it returns handles, release them even if
+// Escape won the race. A mutation must deliver its result exactly once.
+func fmRunJob[T any](fm *FileManager, work func(context.Context) T, mutation bool, abandon func()) (T, bool) {
 	var zero T
 	if fm.cancelled || fm.quit {
 		return zero, false
@@ -29,6 +45,14 @@ func fmWork[T any](fm *FileManager, work func(context.Context) T) (T, bool) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	var job *fmMutationContext
+	if mutation {
+		job = &fmMutationContext{Context: ctx, observer: fm.commitObserver}
+		ctx = job
+	}
+	if fm.reader != nil && fm.observe != nil {
+		fm.observe() // before the worker can publish
+	}
 	done := make(chan struct{})
 	var result T
 	go func() {
@@ -37,9 +61,61 @@ func fmWork[T any](fm *FileManager, work func(context.Context) T) (T, bool) {
 		result = work(ctx)
 	}()
 	if !fm.waitJob(done, nil) {
-		return zero, false
+		cancel()
+		if job == nil || !job.started.Load() {
+			if abandon != nil {
+				go func() {
+					<-done
+					abandon()
+				}()
+			}
+			return zero, false
+		}
+		fm.finishMutation(done)
 	}
 	return result, true
+}
+
+// Escape requests cancellation but cannot decide the result of a rename
+// already in the kernel. Keep serving display events until it settles.
+// Discard type-ahead here just as at the original cancellation boundary.
+func (fm *FileManager) finishMutation(done <-chan struct{}) {
+	select {
+	case <-done:
+		return
+	default:
+	}
+	if fm.hasTerminal {
+		fm.fail("Stopping. Waiting for the filesystem to finish.")
+		fm.render()
+	}
+	for fm.reader != nil && !fm.quit {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if fm.input.i >= fm.input.n {
+			if !fm.event(done) {
+				continue
+			}
+			n, err := fm.reader.read(fm.input.array)
+			if err != nil {
+				fm.quit, fm.quitNoCd = true, true
+				break
+			}
+			fm.input.i, fm.input.n = 0, n
+			if n == 0 {
+				continue
+			}
+		}
+		token, err := fm.readToken()
+		if _, eof := token.(EofTerminalToken); eof || err != nil {
+			fm.quit, fm.quitNoCd = true, true
+			break
+		}
+	}
+	<-done
 }
 
 // waitJob keeps serving events until the command can continue. Keys that
@@ -55,7 +131,7 @@ func (fm *FileManager) waitJob(done <-chan struct{}, ready func() bool) bool {
 			return false
 		}
 	}
-	if fm.observe != nil {
+	if done == nil && fm.observe != nil {
 		fm.observe()
 	}
 	if ready != nil && ready() {
@@ -204,15 +280,23 @@ func (fm *FileManager) needListing() bool {
 }
 
 func (fm *FileManager) fileOp(label string, work func(context.Context) error) bool {
-	err, ok := fmWork(fm, work)
+	return fm.doFileOp(label, work, false, nil)
+}
+
+func (fm *FileManager) doFileOp(label string, work func(context.Context) error, mutation bool, abandon func()) bool {
+	err, ok := fmRunJob(fm, work, mutation, abandon)
 	if !ok {
 		return false
 	}
 	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			fm.fail(label + ": " + err.Error())
+		if abandon != nil {
+			abandon()
 		}
+		fm.fail(label + ": " + err.Error())
 		return false
+	}
+	if mutation && fm.cancelled {
+		fm.fail(label + " finished before cancellation took effect.")
 	}
 	return true
 }
@@ -352,15 +436,19 @@ func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, mer
 		}
 		from, to := filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name())
 		child := fmDestination{path: to, parent: parent}
+		var pins fmPins
 		if merge {
 			// Only a confirmed directory overwrite permits merging.
-			old, e := fmLstat(to)
+			old, e := pins.entry(to)
 			if e != nil && !errors.Is(e, os.ErrNotExist) {
+				pins.close()
 				return e
 			}
 			child.replace = old
 		}
-		if err := child.copyFrom(ctx, from); err != nil {
+		err := child.copyFrom(ctx, from)
+		pins.close()
+		if err != nil {
 			return err
 		}
 	}

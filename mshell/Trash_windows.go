@@ -52,5 +52,8 @@ func TrashFile(absPath string) error {
 	if ret != 0 {
 		return fmt.Errorf("SHFileOperationW failed with code %d", ret)
 	}
+	if op.FAnyOperationsAborted != 0 {
+		return fmt.Errorf("trash operation aborted")
+	}
 	return nil
 }

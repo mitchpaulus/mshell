@@ -80,16 +80,19 @@ func bindingWrite(c *evalCancel, path string, data []byte, appendMode bool) erro
 	if err != nil || !os.SameFile(original, parent) {
 		return errFmChanged
 	}
-	info, err := fmLstat(abs)
+	var pins fmPins
+	defer pins.close()
+	info, err := pins.entry(abs)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if info != nil && info.Mode()&os.ModeSymlink != 0 {
-		info, err = fmStat(path)
+		target, err := filepath.EvalSymlinks(abs)
 		if err != nil {
 			return err
 		}
-		abs, err = filepath.EvalSymlinks(abs)
+		abs = target
+		info, err = pins.entry(abs)
 		if err != nil {
 			return err
 		}
@@ -97,7 +100,8 @@ func bindingWrite(c *evalCancel, path string, data []byte, appendMode bool) erro
 		if err != nil {
 			return err
 		}
-		if !sameEntry(abs, info) {
+		actual, err := fmStat(path)
+		if err != nil || !os.SameFile(info, actual) || info.Mode()&os.ModeSymlink != 0 {
 			return errFmChanged
 		}
 	}

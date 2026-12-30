@@ -11,6 +11,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -26,6 +28,7 @@ import (
 type fmContents struct {
 	clipboard clipboardLists
 	bookmarks map[byte]string
+	cutIDs map[string]string
 }
 
 type shareEditKind byte
@@ -43,9 +46,37 @@ type shareEdit struct {
 	kind  shareEditKind
 	key   byte
 	paths []string
+	ids   []string // parallel to paths for cuts and their retirement
+}
+
+func (e shareEdit) id(i int) string {
+	if len(e.ids) == 0 {
+		return "" // clipboard from before versioned cuts
+	}
+	return e.ids[i]
+}
+
+func (c *fmContents) idsFor(paths []string) []string {
+	ids := make([]string, len(paths))
+	for i, p := range paths {
+		ids[i] = c.cutIDs[p]
+	}
+	return ids
 }
 
 func (e shareEdit) valid() bool {
+	if len(e.ids) != 0 {
+		if len(e.ids) != len(e.paths) || (e.kind != shareEditCut && e.kind != shareEditUncut) {
+			return false
+		}
+		for _, id := range e.ids {
+			if id != "" {
+				if _, err := hex.DecodeString(id); err != nil || len(id) != 32 {
+					return false
+				}
+			}
+		}
+	}
 	if e.kind == shareEditBookmark {
 		return isBookmarkChar(e.key) && len(e.paths) == 1
 	}
@@ -55,19 +86,28 @@ func (e shareEdit) valid() bool {
 func (c *fmContents) apply(e shareEdit) {
 	switch e.kind {
 	case shareEditCut:
-		for _, p := range e.paths {
+		if c.cutIDs == nil {
+			c.cutIDs = make(map[string]string)
+		}
+		for i, p := range e.paths {
 			c.clipboard.add("cut", p)
+			c.cutIDs[p] = e.id(i)
 		}
 	case shareEditCopy:
 		for _, p := range e.paths {
 			c.clipboard.add("copy", p)
+			delete(c.cutIDs, p)
 		}
 	case shareEditUncut:
-		for _, p := range e.paths {
-			c.clipboard.cut.remove(p)
+		for i, p := range e.paths {
+			if retireCut(c.cutIDs[p], e.id(i)) {
+				c.clipboard.cut.remove(p)
+				delete(c.cutIDs, p)
+			}
 		}
 	case shareEditClear:
 		c.clipboard = clipboardLists{}
+		c.cutIDs = nil
 	case shareEditBookmark:
 		if c.bookmarks == nil {
 			c.bookmarks = map[byte]string{}
@@ -148,12 +188,12 @@ func (r *shareReader) strings() []string {
 }
 
 func encodeEdit(e shareEdit) []byte {
-	return appendStrings([]byte{byte(e.kind), e.key}, e.paths)
+	return appendStrings(appendStrings([]byte{byte(e.kind), e.key}, e.paths), e.ids)
 }
 
 func decodeEdit(b []byte) (shareEdit, error) {
 	r := shareReader{b: b}
-	e := shareEdit{kind: shareEditKind(r.byte()), key: r.byte(), paths: r.strings()}
+	e := shareEdit{kind: shareEditKind(r.byte()), key: r.byte(), paths: r.strings(), ids: r.strings()}
 	if r.bad || len(r.b) > 0 || !e.valid() {
 		return shareEdit{}, errShareFrame
 	}
@@ -163,6 +203,7 @@ func decodeEdit(b []byte) (shareEdit, error) {
 func encodeContents(c *fmContents) []byte {
 	cut, copied := c.clipboard.lists()
 	b := appendStrings(appendStrings(nil, cut), copied)
+	b = appendStrings(b, c.idsFor(cut))
 	b = binary.AppendUvarint(b, uint64(len(c.bookmarks)))
 	for _, key := range slices.Sorted(maps.Keys(c.bookmarks)) {
 		b = appendString(append(b, key), c.bookmarks[key])
@@ -172,10 +213,18 @@ func encodeContents(c *fmContents) []byte {
 
 func (r *shareReader) contents() fmContents {
 	cut := r.strings()
-	c := fmContents{clipboard: *newClipboardLists(cut, r.strings())}
+	copied, ids := r.strings(), r.strings()
+	c := fmContents{}
+	e := shareEdit{kind: shareEditCut, paths: cut, ids: ids}
+	if len(ids) != len(cut) || !e.valid() {
+		r.bad = true
+		return c
+	}
+	c.apply(e)
+	c.apply(shareEdit{kind: shareEditCopy, paths: copied})
 	for n := r.number(); n > 0 && !r.bad; n-- {
 		key := r.byte()
-		c.apply(shareEdit{shareEditBookmark, key, []string{r.string()}})
+		c.apply(shareEdit{kind: shareEditBookmark, key: key, paths: []string{r.string()}})
 	}
 	return c
 }
@@ -481,10 +530,22 @@ func (e shareEdit) cost() int {
 	for _, path := range e.paths {
 		size += 16 + len(path)
 	}
+	for _, id := range e.ids {
+		size += 16 + len(id)
+	}
 	return size
 }
 
 func (s *fmShare) edit(e shareEdit) bool {
+	if e.kind == shareEditCut && len(e.ids) == 0 {
+		var nonce [16]byte
+		rand.Read(nonce[:])
+		id := hex.EncodeToString(nonce[:])
+		e.ids = make([]string, len(e.paths))
+		for i := range e.ids {
+			e.ids[i] = id
+		}
+	}
 	if l := s.link; l != nil {
 		size := e.cost()
 		l.mu.Lock()

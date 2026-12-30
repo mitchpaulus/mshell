@@ -42,16 +42,22 @@ Capture ==
     /\ incoming' = source /\ source' = "empty"
     /\ UNCHANGED <<input, command, disk, saved>>
 
-CanPublish == disk = "empty" /\ incoming = "chosen"
+\* Cancellation observed before the publication boundary prevents commit.
+\* Cancellation after that boundary belongs to the batch controller.
+Cancel ==
+    /\ phase \in {"held", "captured"} /\ ~cancelled /\ cancelled' = TRUE
+    /\ UNCHANGED <<same, exists, authorized, phase, command, files>>
+
+CanPublish == ~cancelled /\ disk = "empty" /\ incoming = "chosen"
 
 \* Independent restores. An occupied name leaves a recovery file.
 RestoreSource ==
-    IF source = "empty" THEN source' = incoming /\ incoming' = "empty"
-    ELSE UNCHANGED <<source, incoming>>
+    \/ source = "empty" /\ source' = incoming /\ incoming' = "empty"
+    \/ UNCHANGED <<source, incoming>>  \* occupied or I/O failure
 
 RestoreDestination ==
-    IF disk = "empty" THEN disk' = saved /\ saved' = "empty"
-    ELSE UNCHANGED <<disk, saved>>
+    \/ disk = "empty" /\ disk' = saved /\ saved' = "empty"
+    \/ UNCHANGED <<disk, saved>>
 
 Rollback == phase' = "failed" /\ RestoreSource /\ RestoreDestination
 
@@ -63,12 +69,18 @@ Finish ==
        \/ Rollback
     /\ UNCHANGED <<input, command>>
 
-Next == Decide \/ Other \/ ChangeSource \/ Save \/ Capture \/ Finish
+Next == Cancel \/ Decide \/ Other \/ ChangeSource \/ Save \/ Capture \/ Finish
 Spec == Init /\ [][Next]_vars
 
-Authorized == phase = "done" => same /\ ~cancelled /\ (~exists \/ authorized)
+Authorized ==
+    /\ (phase = "decided" /\ cancelled) => command = "Cancel"
+    /\ phase = "done" => same /\ ~cancelled /\ (~exists \/ authorized)
 Preserved == [][\A file \in {"other", "late", "refill", "substitute"} :
                     file \in {disk, saved, source, incoming} =>
                     file \in {disk', saved', source', incoming'}]_vars
+KeepsOld == [][(saved = "old" /\ phase' = "failed") =>
+                  "old" \in {disk', saved'}]_vars
+KeepsIncoming == [][(incoming # "empty" /\ phase' = "failed") =>
+                       incoming \in {source', incoming'}]_vars
 Accounted == (disk = "chosen") <=> (phase = "done")
 ===========================================================================

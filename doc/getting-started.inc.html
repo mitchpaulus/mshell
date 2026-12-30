@@ -776,7 +776,7 @@ and <code>fmHelp</code> and <code>fmHelpClose</code> to the help screen and back
         <tr> <td colspan="2"><em>In <code>fmModeNormal</code>.</em></td> </tr>
         <tr> <td><code>fmOpen</code></td> <td>Enter the directory under the cursor, or open the file: a text file in <code>$EDITOR</code>, anything else with the system's opener.</td> </tr>
         <tr> <td><code>fmParent</code></td> <td>Show the parent directory, with the cursor on the one you left. On Windows, at a drive's root, show the drives.</td> </tr>
-        <tr> <td><code>fmCd str</code></td> <td>Show this directory, absolute or under the one shown. If the path cannot be found or is not a directory, show an error and stop the binding. A bare <code>~/repos</code> is a <code>str</code> after <code>~</code> is replaced.</td> </tr>
+        <tr> <td><code>fmCd str</code></td> <td>Show this directory, absolute or under the one shown. Follow links and <code>..</code> in the order the operating system resolves them. If the path cannot be found, is not a directory or changes before the listing arrives, show an error and stop the binding. A bare <code>~/repos</code> is a <code>str</code> after <code>~</code> is replaced.</td> </tr>
         <tr> <td><code>fmReload</code></td> <td>Read the directory again.</td> </tr>
         <tr> <td><code>fmOpenEditor</code></td> <td>Open the selected files, or the file under the cursor, in <code>$EDITOR</code> (<code>vi</code> when that is not set).</td> </tr>
         <tr> <td><code>fmToggle</code></td> <td>Add the entry under the cursor to the selection, or take it out.</td> </tr>
@@ -831,6 +831,8 @@ If too many unsaved changes build up, the file manager tells you when it skips a
 Saved bookmarks and clipboard entries survive closing the last file manager.
 Cut entries stay on the clipboard until you paste them, and copied entries stay until you clear it.
 Paste uses the list you started with, even if another file manager changes the clipboard.
+Finishing a move leaves a newer cut of the same path on the clipboard.
+Close older versions of the file manager before upgrading. They cannot read cuts saved by this version.
 If only part of the batch succeeds, the message gives the count and the remaining cut entries stay on the clipboard.
 If a change could not be saved or the file manager is still waiting for confirmation after two seconds when you quit,
 it prints a warning on standard error.
@@ -853,7 +855,11 @@ Other commands wait their turn, also quitting and going to the parent directory,
 If the operation fails, the file manager stays open to show why, even if you typed several quit keys.
 Press quit again after the message appears.
 If the starting directory cannot be read, the file manager discards pending commands before returning to the original directory.
-Press Escape to stop waiting and discard queued keys.
+Press Escape to request cancellation and discard queued keys.
+You can leave a pending read immediately.
+Once a move, replacement or recovery has started, the file manager waits for the filesystem result before running another command or quitting.
+This can take as long as the filesystem takes to respond.
+If the current move finishes, it leaves the cut list and the rest of the batch stops.
 When only a directory is still loading, you can quit or go to the parent directory at once.
 Changes already made stay in place, and a system call that has started may still finish.
 An editor or a command given the terminal takes input itself until it returns.
@@ -872,6 +878,9 @@ If a new name is taken while a copy or move is in progress, paste reports a conf
 </p>
 
 <p>
+When you answer a rename, overwrite or trash question, the file manager checks the identity of the entry it opened before asking.
+A replacement at the same name cannot inherit that approval.
+Changes to the contents of the same open file can still occur.
 When you rename or move an entry, the file manager first moves it into a temporary directory in the destination directory
 and checks that it got the expected entry before giving it the new name.
 An overwrite by paste or a time-limited binding also saves and checks the previous destination there.
@@ -880,6 +889,16 @@ If installation fails, the file manager tries to restore each entry without over
 If another file occupies a name during recovery, the message gives the recovery location.
 After an interruption, look in <code>.fm-backup-*</code> in the destination directory.
 <code>incoming</code> holds the entry being moved or a prepared copy, and <code>original</code> holds the previous destination.
+If restoration or cleanup fails, look for <code>RECOVERY.txt</code> there with the paths and error.
+A crash or a failed write can leave the files without that record.
+Long failure messages appear again on standard error when you leave.
+</p>
+
+<p>
+On Linux, trash requires the trash folder to be on the same filesystem as the entry.
+If the move cannot be made safely, it fails.
+On macOS and Windows, the system trash service receives the entry from a temporary <code>.fm-trash-*</code> folder beside its old name.
+When recovering from the system trash, check the restore location and move the item back to its original directory if necessary.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>

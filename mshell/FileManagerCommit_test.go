@@ -431,7 +431,7 @@ func TestFmPartialCutAndOtherPane(t *testing.T) {
 		// Another pane copies a file while this one answers the question.
 		newer := fmTestFile(t, src, "other", "other")
 		snapshot := &fmContents{}
-		snapshot.apply(shareEdit{kind: shareEditCut, paths: []string{first, second}})
+		snapshot.apply(shareEdit{kind: shareEditCut, paths: []string{first, second}, ids: fm.share.contents.idsFor([]string{first, second})})
 		snapshot.apply(copies(newer))
 		fm.share.link = &shareLink{latest: snapshot, wake: make(chan struct{}, 1)}
 		fm.takeShare()

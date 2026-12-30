@@ -9,7 +9,7 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
-(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|FileOpsTraces|ExclusiveInstall|ExclusiveReplace|SourceChange|CaptureRecovery|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|FileOpsTraces|ProtocolEffects|CutSwap|EscapeBeforeMutation|ReusedID|RetireCut|EscapeAfterMove|CdParent|RecoveryReceipt|CancelBeforeCapture|ExclusiveInstall|ExclusiveReplace|SourceChange|CaptureRecovery|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log.
@@ -66,12 +66,23 @@ mistake ResponsivenessMistakes Dispatch WaitForJob PROPERTY InputProgress & pids
 finish
 
 model Commit & pids="$pids $!"
+mistake CommitMistakes Rollback DropOld PROPERTY KeepsOld & pids="$pids $!"
+mistake CommitMistakes Rollback DropIncoming PROPERTY KeepsIncoming & pids="$pids $!"
+mistake CommitMistakes CanPublish IgnoreLateCancel INVARIANT Authorized & pids="$pids $!"
 mistake CommitMistakes CanPublish BlindRename PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes CanCapture BlindReplace PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes CanPublish BlindSource INVARIANT Accounted & pids="$pids $!"
 mistake CommitMistakes RestoreSource BlindSourceRestore PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes Rollback BlindRestore PROPERTY Preserved & pids="$pids $!"
 mistake CommitMistakes Decide IgnoreCancel INVARIANT Authorized & pids="$pids $!"
+finish
+
+model EffectReplay & pids="$pids $!"
+model CutReplay & pids="$pids $!"
+model Cut & pids="$pids $!"
+mistake CutMistakes Pin LatePin INVARIANT Target & pids="$pids $!"
+mistake CutMistakes Retire LoseResult INVARIANT Settled & pids="$pids $!"
+mistake CutMistakes Retire ByPath PROPERTY NewerSurvives & pids="$pids $!"
 finish
 
 model Replay & pids="$pids $!"

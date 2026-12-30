@@ -3,14 +3,13 @@ package main
 import (
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
-	"syscall"
+	"context"
 	"time"
 )
 
-func TrashFile(absPath string) error {
+func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
 	// Determine trash directory per FreeDesktop.org Trash spec
 	trashDir := os.Getenv("XDG_DATA_HOME")
 	if trashDir == "" {
@@ -53,45 +52,28 @@ func TrashFile(absPath string) error {
 	}
 
 	// Write .trashinfo content
-	encodedPath := url.PathEscape(absPath)
-	// url.PathEscape encodes '/' which we want to keep as literal
-	// Re-encode: PathEscape is close but we need to unescape slashes
-	// Actually, per the spec we need percent-encoding per RFC 2396.
-	// url.PathEscape does the right thing except it encodes '/'.
-	// Let's just use a simple approach: encode each component.
-	encodedPath = encodeTrashPath(absPath)
+	encodedPath := encodeTrashPath(absPath)
 
 	deletionDate := time.Now().Format("2006-01-02T15:04:05")
 	content := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodedPath, deletionDate)
 	_, err := infoFile.WriteString(content)
-	infoFile.Close()
-	if err != nil {
-		os.Remove(filepath.Join(infoDir, trashName+".trashinfo"))
-		return err
+	if closeErr := infoFile.Close(); err == nil {
+		err = closeErr
 	}
-
-	// Move the file into the trash files directory
-	destPath := filepath.Join(filesDir, trashName)
-	err = os.Rename(absPath, destPath)
-	if err != nil {
-		// Check for cross-device link error
-		var linkErr *os.LinkError
-		if errors.As(err, &linkErr) && errors.Is(linkErr.Err, syscall.EXDEV) {
-			// Fall back to copy + remove
-			if copyErr := CopyFile(absPath, destPath); copyErr != nil {
-				os.Remove(filepath.Join(infoDir, trashName+".trashinfo"))
-				return copyErr
-			}
-			if removeErr := os.RemoveAll(absPath); removeErr != nil {
-				return removeErr
-			}
-			return nil
+	if err == nil {
+		var parent os.FileInfo
+		parent, err = fmStat(filesDir)
+		if err == nil {
+			// Capture and verify before publication. Never copy and then
+			// recursively remove a public path on another filesystem.
+			dest := fmDestination{path: filepath.Join(filesDir, trashName), parent: parent}
+			err = dest.install(ctx, absPath, expected)
 		}
-		os.Remove(filepath.Join(infoDir, trashName+".trashinfo"))
-		return err
 	}
-
-	return nil
+	if err != nil {
+		os.Remove(infoFile.Name())
+	}
+	return err
 }
 
 // encodeTrashPath percent-encodes a path per the FreeDesktop trash spec.

@@ -159,7 +159,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an enum member without payload values, or another list or dict pattern:
   `['cp' from to]`, `[...rest '--help']`, `[["num" a] ["op" "+"] ["num" b]]`, `{ 'cmd': 'move', 'to': [x y] }`.
 - The file manager follows changes to the directory shown, and to the folder previewed, as they happen. Listings, sizes and previews load in the background.
-  You can keep navigating while file operations run and press Escape to stop waiting.
+  Press Escape to cancel a batch. A move already in progress settles before the next command, and a completed move leaves any newer cut of the same path alone.
+  Confirmation holds the original entry open, and failed restores keep recovery instructions beside the saved files.
+  On Linux, trash now requires a move within the same filesystem.
+  Close older file managers before upgrading because they cannot read newly saved cuts.
   Rename and paste protect newly occupied names, failed operations stay visible through queued quits, and a failed startup read discards pending commands.
   A binding can reload, move to a named entry and act on it in order. A missing name or failed `fmCd` stops the binding.
   A move onto another hard link to the same file keeps the cut pending.

@@ -37,6 +37,26 @@ func decideCommit(cancelled, sameTarget, exists, authorized bool) fmDecision {
 
 var errFmChanged = errors.New("entry or directory changed, try again")
 
+// A stat result alone can compare equal to a later, unrelated entry
+// after unlink. Hold the handle from the first observation through use.
+type fmPins []*os.File
+
+func (pins *fmPins) entry(path string) (os.FileInfo, error) {
+	f, err := fmOpenEntry(path)
+	if err != nil {
+		return nil, err
+	}
+	*pins = append(*pins, f)
+	return f.Stat()
+}
+
+func (pins *fmPins) close() {
+	for _, f := range *pins {
+		f.Close()
+	}
+	*pins = nil
+}
+
 // A nil replace means no permission to overwrite, including when the user
 // chose a version number. Any permission belongs to one particular entry.
 type fmDestination struct {
@@ -138,6 +158,11 @@ func (e *fmBackupLeft) Error() string {
 	return "installed new entry. Previous entry left at " + e.path
 }
 
+// Tests can sample the real filesystem after every attempted action.
+type fmCommitObserver interface {
+	observed(fmCommitStep, string, error)
+}
+
 // Rename cannot condition the move on the identity at either name.
 // Capture each entry privately and verify the entry actually moved.
 // Publish only from there. Never replace a new arrival during recovery.
@@ -176,56 +201,94 @@ func (d fmDestination) publish(ctx interface{ Err() error }, from, dir, pin *os.
 		info, err := root.Lstat(filepath.Base(path))
 		return err == nil && os.SameFile(info, want)
 	}
-	restore := func(path string, parent *os.File, name string, cause error) error {
-		if err := fmMoveExclusive(backup, path, parent, name); err != nil {
-			return fmt.Errorf("recovery file at %s (restore failed: %w, original error: %v)", path, err, cause)
+	// Keep a recovery record beside any entries that could not be put
+	// back. Never truncate an existing file or hide the original error.
+	record := func(cause error) error {
+		file, err := root.OpenFile("RECOVERY.txt", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+		if err == nil {
+			_, err = fmt.Fprintf(file, "Source %q\nDestination %q\n%v\n", src, d.path, cause)
+			if err == nil {
+				err = file.Sync()
+			}
+			if closeErr := file.Close(); err == nil {
+				err = closeErr
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%w (cannot write recovery record: %v)", cause, err)
 		}
 		return cause
 	}
-	// Restore both names independently, even if the first restore fails.
-	rollback := func(cause error) error {
-		if pin != nil {
-			return restore(saved, dir, d.path, cause)
+	replace := pin != nil
+	var cause error
+	var recovery bool
+	observer, _ := ctx.(fmCommitObserver)
+	if job, ok := ctx.(*fmMutationContext); ok {
+		job.started.Store(true)
+		if err := job.Err(); err != nil {
+			return err
 		}
-		return cause
+		observer = job.observer
 	}
-	if pin != nil {
-		if err := fmMoveExclusive(dir, d.path, backup, saved); err != nil {
-			return &os.LinkError{Op: "save", Old: d.path, New: saved, Err: err}
+	for step := fmStart; ; {
+		var actionErr error
+		switch step {
+		case fmStart:
+		case fmSave:
+			if err := fmMoveExclusive(dir, d.path, backup, saved); err != nil {
+				actionErr = &os.LinkError{Op: "save", Old: d.path, New: saved, Err: err}
+			}
+		case fmCheckSaved:
+			if !matches(saved, d.replace) {
+				actionErr = errFmChanged
+			} else {
+				actionErr = ctx.Err()
+			}
+		case fmCapture:
+			if err := fmMoveExclusive(from, src, backup, incoming); err != nil {
+				actionErr = &os.LinkError{Op: "capture", Old: src, New: incoming, Err: err}
+			}
+		case fmCheckIncoming:
+			if !matches(incoming, source) {
+				actionErr = errFmChanged
+			} else if err := d.checkParent(); err != nil {
+				actionErr = err
+			} else {
+				actionErr = ctx.Err()
+			}
+		case fmPublish:
+			if err := fmMoveExclusive(backup, incoming, dir, d.path); err != nil {
+				actionErr = &os.LinkError{Op: "rename", Old: src, New: d.path, Err: err}
+			}
+		case fmRestoreSource, fmRestoreDestination:
+			path, parent, name := incoming, from, src
+			if step == fmRestoreDestination {
+				path, parent, name = saved, dir, d.path
+			}
+			if err := fmMoveExclusive(backup, path, parent, name); err != nil {
+				recovery = true
+				actionErr = fmt.Errorf("recovery file at %s (restore failed: %w, original error: %v)", path, err, cause)
+			}
+		case fmCleanup:
+			pin.Close()
+			if !matches(saved, d.replace) || root.Remove("original") != nil {
+				recovery = true
+				actionErr = &fmBackupLeft{saved}
+			}
+		case fmInstalled, fmRejected:
+			if recovery {
+				return record(cause)
+			}
+			return cause
 		}
-		if !matches(saved, d.replace) {
-			return rollback(errFmChanged)
+		if observer != nil {
+			observer.observed(step, tmp, actionErr)
 		}
-		if err := ctx.Err(); err != nil {
-			return rollback(err)
+		if actionErr != nil {
+			cause = actionErr
 		}
+		step = step.next(replace, actionErr == nil)
 	}
-	if err := fmMoveExclusive(from, src, backup, incoming); err != nil {
-		return rollback(&os.LinkError{Op: "capture", Old: src, New: incoming, Err: err})
-	}
-	restoreBoth := func(cause error) error {
-		return rollback(restore(incoming, from, src, cause))
-	}
-	if !matches(incoming, source) {
-		return restoreBoth(errFmChanged)
-	}
-	if err := d.checkParent(); err != nil {
-		return restoreBoth(err)
-	}
-	if err := ctx.Err(); err != nil {
-		return restoreBoth(err)
-	}
-	if err := fmMoveExclusive(backup, incoming, dir, d.path); err != nil {
-		return restoreBoth(&os.LinkError{Op: "rename", Old: src, New: d.path, Err: err})
-	}
-	if pin != nil {
-		// Release the handle before removing the backup on Windows.
-		pin.Close()
-		if !matches(saved, d.replace) || root.Remove("original") != nil {
-			return &fmBackupLeft{saved}
-		}
-	}
-	return nil
 }
 
 // Never truncate the old file while preparing its replacement. Clean up
@@ -249,6 +312,17 @@ func (d fmDestination) stage(ctx interface{ Err() error }, mode os.FileMode, wri
 	}
 	if err = write(out); err == nil {
 		err = out.Chmod(mode.Perm())
+	}
+	// Keep the staged ID live through the close (which can still report
+	// a write failure) and the subsequent exclusive capture.
+	var pins fmPins
+	defer pins.close()
+	if err == nil {
+		var staged os.FileInfo
+		staged, err = pins.entry(out.Name())
+		if err == nil && !os.SameFile(staged, info) {
+			err = errFmChanged
+		}
 	}
 	if closeErr := out.Close(); err == nil {
 		err = closeErr

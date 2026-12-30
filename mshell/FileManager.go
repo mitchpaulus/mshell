@@ -284,6 +284,8 @@ type FileManager struct {
 	queued []TerminalToken
 	// Optional UI-thread observation points for FileOps trace validation.
 	observe func()
+	pasteProgress func(int) // UI count, independent of the disk observations
+	commitObserver fmCommitObserver // worker-side filesystem observations in tests
 	busy, cancelled bool
 	onlyMoving bool // the rest of the program running only moves around
 	jobNotice <-chan time.Time
@@ -295,6 +297,7 @@ type FileManager struct {
 
 	// Status message (shown once at bottom, cleared on first keypress)
 	statusMsg string
+	reports   []string // full errors that did not fit on the status line
 	failure   *fmReceipt // keep the error until a frame carrying it was written
 
 	// The evaluator whose key bindings and definitions the file manager
@@ -492,6 +495,10 @@ func (fm *FileManager) run() error {
 		}
 	}()
 	defer close(fm.ended)
+	defer func() {
+		fm.line.pins.close()
+		fm.listing.pins.close()
+	}()
 	defer fm.stopWatching()
 	// Resizes are reported from before takeTerminal asks for the size, so
 	// none is missed.
@@ -506,7 +513,10 @@ func (fm *FileManager) run() error {
 	}
 	defer func() {
 		fm.releaseTerminal()
-		if fm.failure != nil && !fm.failure.written.Load() {
+		for _, message := range fm.reports {
+			fmPrintln(os.Stderr, message)
+		}
+		if fm.failure != nil && !fm.failure.written.Load() && !fm.failure.reported {
 			fmPrintln(os.Stderr, terminalSafeText(fm.failure.message, false))
 		}
 	}()
@@ -1564,7 +1574,16 @@ func truncateLabel(label []byte, maxRunes int) []byte {
 func (fm *FileManager) writeStatus(buf *bytes.Buffer) {
 	msg := terminalSafeText(fm.statusMsg, false)
 	if utf8.RuneCountInString(msg) > fm.cols {
-		msg = string([]rune(msg)[:fm.cols])
+		if fm.failure != nil {
+			// Allow the terminal to wrap the full diagnostic. Repeat it
+			// outside the alternate screen even after a successful write.
+			if !fm.failure.reported {
+				fm.failure.reported = true
+				fm.reports = append(fm.reports, msg)
+			}
+		} else {
+			msg = string([]rune(msg)[:fm.cols])
+		}
 	}
 	buf.WriteString("\033[33m") // yellow
 	buf.WriteString(msg)
@@ -2147,9 +2166,9 @@ func (fm *FileManager) commitRename(line fmLine) {
 		return
 	}
 	dest := fmDestination{path: filepath.Join(filepath.Dir(oldPath), newName), parent: line.parent}
-	if !fm.releasePreviewWatch() || !fm.fileOp("Rename", func(ctx context.Context) error {
+	if !fm.releasePreviewWatch() || !fm.doFileOp("Rename", func(ctx context.Context) error {
 		return dest.install(ctx, oldPath, line.source)
-	}) {
+	}, true, nil) {
 		return
 	}
 
@@ -2394,6 +2413,7 @@ func (fm *FileManager) clipboardPaste() {
 	// Freeze the batch before the first wait. Another pane can edit the
 	// clipboard during any file call or question.
 	cut, copied := fm.share.contents.clipboard.lists()
+	ids := fm.share.contents.idsFor(cut)
 	total := len(cut) + len(copied)
 	if total == 0 || !fm.releasePreviewWatch() {
 		return
@@ -2402,7 +2422,7 @@ func (fm *FileManager) clipboardPaste() {
 	done := 0
 	defer func() {
 		if n := min(done, len(cut)); n > 0 {
-			fm.editShare(shareEdit{kind: shareEditUncut, paths: cut[:n]})
+			fm.editShare(shareEdit{kind: shareEditUncut, paths: cut[:n], ids: ids[:n]})
 		}
 		if done != total && done > 0 {
 			fm.fail(fmt.Sprintf("Pasted %d of %d. %s", done, total, fm.statusMsg))
@@ -2413,11 +2433,15 @@ func (fm *FileManager) clipboardPaste() {
 	}()
 	for _, paths := range [][]string{cut, copied} {
 		for _, src := range paths {
-			if !fm.pasteOne(src, done < len(cut), parent) {
-				return
+			installed := fm.pasteOne(src, done < len(cut), parent)
+			count, more := fmBatchStep(installed, fm.failure != nil, fm.cancelled)
+			if count {
+				done++
 			}
-			done++
-			if fm.failure != nil {
+			if fm.pasteProgress != nil {
+				fm.pasteProgress(done)
+			}
+			if !more {
 				return
 			}
 		}
@@ -2432,23 +2456,25 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 		return true
 	}
 	var source, existing os.FileInfo
-	if !fm.fileOp("Paste", func(ctx context.Context) error {
+	var pins fmPins
+	if !fm.doFileOp("Paste", func(ctx context.Context) error {
 		if err := dest.checkParent(); err != nil {
 			return err
 		}
 		var err error
-		source, err = fmLstat(src)
+		source, err = pins.entry(src)
 		if err != nil {
 			return err
 		}
-		existing, err = fmLstat(dest.path)
+		existing, err = pins.entry(dest.path)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
-	}) {
+	}, false, pins.close) {
 		return false
 	}
+	defer pins.close()
 	if existing != nil && !version {
 		switch fm.promptConflict(base) {
 		case 0:
@@ -2465,7 +2491,7 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 			version = true
 		}
 	}
-	err, ok := fmWork(fm, func(ctx context.Context) error {
+	err, ok := fmRunJob(fm, func(ctx context.Context) error {
 		if version {
 			name, err := versionedPathContext(ctx, dest.path)
 			if err != nil {
@@ -2477,7 +2503,7 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 			return dest.install(ctx, src, source)
 		}
 		return dest.copyEntry(ctx, src, source)
-	})
+	}, true, nil)
 	if !ok {
 		return false
 	}
@@ -2487,6 +2513,9 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool 
 		// copy may have stopped in the middle of a merge.
 		var left *fmBackupLeft
 		return move && errors.As(err, &left)
+	}
+	if fm.cancelled {
+		fm.fail("Paste finished this entry before cancellation took effect.")
 	}
 	return true
 }
@@ -2550,7 +2579,8 @@ func (fm *FileManager) deleteEntry() {
 	// a replacement with the same name while the question is on screen.
 	dir, parent := fm.currentDir, fm.listing.identity
 	before := make([]os.FileInfo, len(paths))
-	if !fm.fileOp("Trash", func(ctx context.Context) error {
+	var pins fmPins
+	if !fm.doFileOp("Trash", func(ctx context.Context) error {
 		for i, p := range paths {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -2560,26 +2590,24 @@ func (fm *FileManager) deleteEntry() {
 					return err
 				}
 			}
-			info, err := fmLstat(p)
+			info, err := pins.entry(p)
 			if err != nil {
 				return err
 			}
 			before[i] = info
 		}
 		return nil
-	}) || !fm.promptDelete(paths) || !fm.releasePreviewWatch() {
+	}, false, pins.close) {
+		return
+	}
+	defer pins.close()
+	if !fm.promptDelete(paths) || !fm.releasePreviewWatch() {
 		return
 	}
 	for i, p := range paths {
-		if !fm.fileOp("Trash", func(ctx context.Context) error {
-			if !sameEntry(p, before[i]) {
-				return errFmChanged
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			return TrashFile(p)
-		}) {
+		if !fm.doFileOp("Trash", func(ctx context.Context) error {
+			return fmTrash(ctx, p, before[i])
+		}, true, nil) {
 			if i > 0 {
 				fm.fail(fmt.Sprintf("Trashed %d of %d. %s", i, len(paths), fm.statusMsg))
 				fm.loadDirectory()

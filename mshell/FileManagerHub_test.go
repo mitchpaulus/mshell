@@ -104,7 +104,7 @@ func TestShareEncoding(t *testing.T) {
 	for _, e := range []shareEdit{
 		{kind: shareEditCut, paths: []string{"/a", "/b c", "/ü\n"}}, copies("/b c", "/d"),
 		{kind: shareEditUncut, paths: []string{"/a"}},
-		{shareEditBookmark, 'a', []string{"/x"}}, {shareEditBookmark, 'Z', []string{""}},
+		{kind: shareEditBookmark, key: 'a', paths: []string{"/x"}}, {kind: shareEditBookmark, key: 'Z', paths: []string{""}},
 	} {
 		again, err := decodeEdit(encodeEdit(e))
 		if err != nil || !reflect.DeepEqual(again, e) {

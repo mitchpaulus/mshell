@@ -29,7 +29,7 @@ const hubArgument = "__fm-hub"
 
 // hubProtocol is the version of what is sent. Change it with the frames, or
 // panes of different versions of msh misunderstand each other.
-const hubProtocol = 1
+const hubProtocol = 2
 
 const (
 	hubStartTimeout = 5 * time.Second  // for a hub to say that it listens
@@ -381,8 +381,17 @@ func loadContents(dir string) (*fmContents, error) {
 func parseClipboard(c *fmContents, text string) {
 	for line := range strings.SplitSeq(text, "\n") {
 		op, path, _ := strings.Cut(line, "\t")
-		if path != "" && (op == "cut" || op == "copy") {
+		if path == "" {
+			continue
+		}
+		if id, tagged := strings.CutPrefix(op, "cut:"); tagged {
+			e := shareEdit{kind: shareEditCut, paths: []string{path}, ids: []string{id}}
+			if e.valid() {
+				c.apply(e)
+			}
+		} else if op == "cut" || op == "copy" {
 			c.clipboard.add(op, path)
+			delete(c.cutIDs, path)
 		}
 	}
 }
@@ -391,7 +400,11 @@ func clipboardText(c *fmContents) string {
 	var sb strings.Builder
 	cut, copied := c.clipboard.lists()
 	for _, p := range cut {
-		sb.WriteString("cut\t" + p + "\n")
+		sb.WriteString("cut")
+		if id := c.cutIDs[p]; id != "" {
+			sb.WriteString(":" + id)
+		}
+		sb.WriteString("\t" + p + "\n")
 	}
 	for _, p := range copied {
 		sb.WriteString("copy\t" + p + "\n")
@@ -404,7 +417,7 @@ func clipboardText(c *fmContents) string {
 func parseBookmarks(c *fmContents, text string) {
 	for line := range strings.SplitSeq(text, "\n") {
 		if len(line) >= 3 && line[1] == ' ' && isBookmarkChar(line[0]) {
-			c.apply(shareEdit{shareEditBookmark, line[0], []string{line[2:]}})
+			c.apply(shareEdit{kind: shareEditBookmark, key: line[0], paths: []string{line[2:]}})
 		}
 	}
 }

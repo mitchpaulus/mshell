@@ -26,6 +26,8 @@ type fmListing struct {
 	reloading bool // an explicit reload still needs a read begun after the request
 	err     error
 	identity os.FileInfo // directory that supplied these entries
+	expected os.FileInfo // directory opened by fmCd
+	pins fmPins
 
 	stale   bool            // the directory has to be read
 	reading map[string]bool // the directories being read
@@ -142,7 +144,8 @@ func (fm *FileManager) followListing() {
 func (fm *FileManager) leaveListing() {
 	l := &fm.listing
 	l.watch.stop()
-	l.identity = nil
+	l.pins.close()
+	l.expected, l.identity = nil, nil
 	l.reloading = false
 	l.dir, l.watch, l.err, l.loading, l.stale, l.want = "", nil, nil, false, false, ""
 	l.asked, l.after, l.rest = false, time.Time{}, nil
@@ -301,6 +304,11 @@ func (fm *FileManager) takeListing(read listingRead) {
 			fm.loadDirectory()
 			return
 		}
+	}
+	if l.expected != nil && (read.identity == nil || !os.SameFile(read.identity, l.expected)) {
+		read.err, read.entries, read.identity = errFmChanged, nil, nil
+		fm.fail("Change directory: " + errFmChanged.Error())
+		fm.queued, fm.cancelled = nil, true
 	}
 	if read.watch != nil {
 		l.watch.stop()

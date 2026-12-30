@@ -5,7 +5,10 @@
 - [FileOps.tla](FileOps.tla) checks that leaving does not drop a paste, delete or other operation without a word.
 - [Replay.tla](Replay.tla) checks observed Go transitions against `FileOps`.
 - [Commit.tla](Commit.tla) checks the Go decision table for publishing one filesystem entry.
-- [Commit.v](Commit.v) proves that table agrees with the commit rule and proves a prefix property for an abstract batch of any length.
+- [Commit.v](Commit.v) checks the compiled decision, commit controller and batch step, and proves refinement for arbitrary sequences of step results.
+- [EffectReplay.tla](EffectReplay.tla) checks observed filesystem effects after every attempted step.
+- [Cut.tla](Cut.tla) checks identity lifetime, cancellation and retirement of a particular cut.
+- [CutReplay.tla](CutReplay.tla) checks actual cut outcomes against the accounting step.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
 - [Replies.tla](Replies.tla) checks what a pane can infer from a reply and when it may quit without a warning.
 - [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
@@ -19,15 +22,20 @@ It uses `~/.local/share/tlaplus/tla2tools.jar`, or the absolute path in `TLA2TOO
 
 It runs the Go trace fixtures and generates the decision table in a fresh temporary directory before checking each model.
 The same command also runs the Go regression tests for source and destination races, recovery, failed navigation, rename and pending parent keys.
-Those tests exercise the OS and UI boundaries directly. They do not export additional traces.
+The fixtures also export filesystem actions and clipboard outcomes.
+No generated inputs are kept in the repository.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
 Run `./check-proof.sh` with Go and Coq (`coqc`) or Rocq (set `ROCQBIN` to its bin directory).
 It regenerates the table and compiles the proof.
-The Tests workflow runs both scripts and the Linux race tests.
+Run [check-mutations.sh](check-mutations.sh) to temporarily substitute three faulty Go implementations through overlays.
+The script requires the named regression test and the expected assertion to fail for each change.
+With `--proof`, as run in CI, the script also requires Rocq to reject the changed rollback transition.
+The Tests workflow runs all three scripts and the Linux race tests.
 It also runs the filesystem tests on native macOS and Windows runners.
 
 TLC explores finite models.
-Only `Replay` and `Commit` consume observations of the implementation.
+The implementation supplies observations to `Replay`, `Commit`, `EffectReplay` and `CutReplay`.
+The last of these checks the `Account` action from `Cut`.
 The other models have independent Go regression tests and no automatic correspondence check.
 The tables below pair the counterexamples with Go regression tests.
 Run those from `mshell/` with `go test -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile|TerminalRead)'` on Linux.
@@ -123,13 +131,14 @@ On failure the test withholds the output writer through another quit, then check
 
 | FileOps variable | Observation |
 | --- | --- |
-| `op` | The fixture begins idle. Listing state, cancellation, a failure receipt and the remaining count distinguish waiting, stopped, failed, running and done. |
+| `op` | The fixture begins idle. Listing state, cancellation, a failure receipt and the UI's completed count distinguish waiting, stopped, failed, running and done. |
 | `left` | Count the two destination files whose expected contents have yet to appear. |
 | `later` | Map queued Go tokens to quit keys. Reject unexpected tokens. |
 | `message` | Retain the failure receipt and read its successful-write flag even after dismissal. |
 | `open`, `sameDir` | Check the quit flag and compare the current directory to the requested path. |
 
-The UI samples at waits, queue insertions and token dispatch. The test also samples frame submission and completion.
+The UI samples before worker dispatch, at waits, queue insertions and token dispatch.
+After each paste result the fixture independently checks the exact ordered prefix on disk against the completed count. The test also samples frame submission and completion.
 `StartsRight` checks the initial state of each run.
 `Refines` requires every adjacent pair to satisfy `FileOps.Next` or leave all projected variables unchanged.
 This covers the recorded schedules and their observation points.
@@ -140,13 +149,43 @@ EOF, a broken terminal and process termination are outside normal quit. The UI a
 ### Commit rule and assumptions
 
 [TestFmCommitTable](../../mshell/FileManagerTrace_test.go) calls [decideCommit](../../mshell/FileManagerCommit.go) on all 16 combinations of cancellation, matching identity, occupancy and overwrite permission.
-The only generated inputs to the proof are those results.
-`decision_refines` checks the table against an independent specification.
-`publish_refines` includes a competing entry and I/O failure.
-It abstracts substitution at either public name before capture and creation at the destination before publication as `arrived`.
-The TLA+ model separates these steps and models recovery.
-`batch_refines` proves by induction that the abstract loop completes exactly a permitted prefix up to the first refusal or error.
-The proof trusts the Go build and exporter. It does not verify the Go loop, the collection of those four inputs or the syscall implementations.
+The same exporter enumerates all 44 combinations of action, replacement and last action result,
+and all eight combinations of installation, failure and cancellation for [the production controller](../../mshell/FileManagerProtocol.go).
+The installer dispatches one action and calls this controller to select the next action.
+The paste loop uses its batch step to count the result and decide whether to continue.
+
+- `decision_refines` and `transition_refines` check the compiled tables against independent definitions in Rocq.
+  `execution_refines` lifts this equality to every finite sequence of results.
+  `progress` checks a decreasing rank for nonterminal steps, assuming the calls return.
+  `both_restores` requires an attempt to restore the destination even when restoring the source failed.
+- `publish_refines` reasons about a single abstract attempt.
+  It represents substitution or competing creation by `arrived` and successful I/O by `io_ok`.
+  `batch_step` and `batch_refines` prove a prefix property over such results, including a warning or Escape after completion.
+- `KeepsOld` and `KeepsIncoming` check the location of each captured entry on failed installation.
+  A failed restore can leave an entry in recovery even if the intended name is vacant.
+  `DropOld` and `DropIncoming` have to violate the respective properties.
+  `IgnoreCancel` and `IgnoreLateCancel` exercise cancellation at decision and before publication.
+- [TestFmProtocolEffects](../../mshell/FileManagerEffects_test.go) records the actual identity and contents at each public and private name,
+  along with the action, result and cancellation state.
+  Eleven deterministic schedules cover create and replace, cancellation at both checks, substitution, late arrivals and failed restores.
+  [EffectReplay](EffectReplay.tla) checks the action order, the exact effects on all four names and a terminal result for each schedule.
+- [Cut](Cut.tla) separates the identity held during a prompt, an in-flight call, and the result that the UI must account for.
+  [CutReplay](CutReplay.tla) checks the accounting step for a changed destination, a newer cut and Escape after publication.
+  The tests measure installation by source and destination identity and observe which cut remains.
+  They supply the precondition of the accounting step from the scheduled input.
+  The rest of this model is checked independently of Go.
+
+The proof assumes the Go compiler and exporter faithfully map these pure, deterministic functions and their finite input domains.
+It does not verify the interpreter that runs each filesystem action, the collection of the inputs,
+the wiring of the batch loop, the kernel, the scheduling of Go workers or the recovery of interrupted processes.
+The replays exercise those boundaries on specific schedules.
+They cannot establish equivalence for all executions of the file manager.
+
+| Mutation of Go in CI | Test that must reject it |
+| --- | --- |
+| Skip destination restore when cancellation follows backup | TestFmCancelBeforeCapture |
+| Discard a move completed during Escape | TestFmEscapeAfterMove |
+| Retire a newer cut by path alone | TestFmRetireCut |
 
 | Boundary | Assumption and executable check |
 | --- | --- |
@@ -171,7 +210,10 @@ Both public names can be briefly absent.
 If a restore fails, the affected entry needs manual recovery from `incoming` or `original`.
 The model assumes exclusive access to the private backup, and treats cleanup of an authorized backup after installation as successful.
 Linux and macOS pin the source, destination and backup directories for the renames.
-Open handles keep the incoming entry and any destination occupant alive through verification.
+Paste holds handles from the first observation of source and destination through the question and verification.
+Rename and trash keep the selected entries open across confirmation.
+`TestFmReusedID` unlinks and recreates a destination on platforms allowing that interleaving.
+Use a filesystem that promptly reuses inode numbers when running this test locally.
 This prevents an unlink from freeing either ID for immediate reuse during those checks.
 Windows captures the file ID from a handle before confirmation because Go can defer the ID lookup for path-based stat results.
 Windows renames and trash still depend on path lookups.
@@ -180,10 +222,18 @@ Clipboard entries and selections identify paths until the operation snapshots th
 The proof covers publication of one entry at a time.
 Merges publish children separately, and trash, direct append, concurrent content changes, metadata preservation and cleanup after a crash are outside that proof.
 An interrupted batch can leave completed entries in place.
+On failure the installer attempts to write and sync a recovery record beside retained files.
+There is no atomic transaction between a filesystem rename and saving the shared clipboard.
+The model assumes a live process, successful reporting and storage that retains acknowledged operations.
+A deployment requiring power-loss safety needs a durable journal, restart reconciliation and fault injection on its own filesystems.
 
 ## Pane sync
 
 The Go code is in `mshell/FileManagerShare.go`, the pane's side, and `mshell/FileManagerHub.go`.
+A cut carries an edit ID through the wire protocol and the saved clipboard.
+A completed batch only retires matching IDs.
+Older saved cuts have an empty ID until recut.
+The model assumes fresh IDs and successful delivery of retirement edits.
 
 One background process, the hub, holds the clipboard and the bookmarks.
 Panes connect to it over a socket, send it edits, and get the new contents back.
@@ -296,6 +346,7 @@ Only Linux tells the two apart. Elsewhere every report is taken as a change of n
 - `TestFmReloadBeforeCut` checks ordering within a binding, outside the listing model.
   An older read cannot satisfy an explicit reload, and an unsuccessful named lookup stops the binding before the cut.
 - `TestFmFailedCdStopsPaste` checks that a failed `fmCd` stops the binding before a paste can run in the old directory.
+  `TestFmCdParent` checks the destination of a paste through a link followed by `..`.
 
 A previewed folder has a watch of its own, and its preview is made again after a report.
 

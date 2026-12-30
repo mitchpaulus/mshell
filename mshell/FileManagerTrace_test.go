@@ -62,6 +62,16 @@ func pasteTrace(t *testing.T, available int, keys string, fallback, conflict boo
 	var states []string
 	var failure *fmReceipt
 	stopped := false
+	completed := 0
+	fm.pasteProgress = func(done int) {
+		completed = done
+		for i, name := range names {
+			data, err := os.ReadFile(filepath.Join(fm.startedIn, name))
+			if (err == nil && string(data) == name) != (i < done) {
+				t.Fatalf("published entries disagree with completed prefix %d at %s", done, name)
+			}
+		}
+	}
 	observe := func() {
 		left := len(names)
 		for _, name := range names {
@@ -96,7 +106,7 @@ func pasteTrace(t *testing.T, available int, keys string, fallback, conflict boo
 			}
 		case fm.listing.loading:
 			op = "waiting"
-		case left == 0:
+		case completed == len(names):
 			op = "done"
 		}
 		var queue []string
@@ -170,6 +180,35 @@ func TestFmFileOpsTraces(t *testing.T) {
 	}
 }
 
+// These names are also the constructors in Commit.v. Exhaust the closed
+// domain of the production controller, including error and terminal cases.
+var fmStepNames = [...]string{
+	fmStart: "Start", fmSave: "Save", fmCheckSaved: "CheckSaved",
+	fmCapture: "Capture", fmCheckIncoming: "CheckIncoming", fmPublish: "Publish",
+	fmRestoreSource: "RestoreSource", fmRestoreDestination: "RestoreDestination",
+	fmCleanup: "Cleanup", fmInstalled: "Installed", fmRejected: "Rejected",
+}
+
+func fmProtocolTable() string {
+	var proof strings.Builder
+	proof.WriteString("Definition go_next (s : action) (replace ok : bool) : action :=\nmatch s,replace,ok with\n")
+	for i, name := range fmStepNames {
+		for j := range 4 {
+			r, ok := j&2 != 0, j&1 != 0
+			next := fmCommitStep(i).next(r, ok)
+			fmt.Fprintf(&proof, "| %s, %t, %t => %s\n", name, r, ok, fmStepNames[next])
+		}
+	}
+	proof.WriteString("end.\nDefinition go_batch (i f c : bool) : bool * bool :=\nmatch i,f,c with\n")
+	for j := range 8 {
+		i, f, c := j&4 != 0, j&2 != 0, j&1 != 0
+		count, more := fmBatchStep(i, f, c)
+		fmt.Fprintf(&proof, "| %t, %t, %t => (%t, %t)\n", i, f, c, count, more)
+	}
+	proof.WriteString("end.\n")
+	return proof.String()
+}
+
 // Export the complete domain of the production decision function. Both
 // checkers consume the same results. No generated table lives in git.
 func TestFmCommitTable(t *testing.T) {
@@ -194,6 +233,7 @@ func TestFmCommitTable(t *testing.T) {
 			t.Fatal(err)
 		}
 		data = "Definition go_decide (c s e a : bool) : decision :=\nmatch c,s,e,a with\n" + strings.Join(proof, "\n") + "\nend.\n"
+		data += fmProtocolTable()
 		if err := os.WriteFile(filepath.Join(dir, "DecisionTable.v"), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}

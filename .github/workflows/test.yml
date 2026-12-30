@@ -75,7 +75,7 @@ jobs:
       working-directory: mshell
       run: |
         go build -o mshell
-        go test -run '^TestFm(BindingWrite|BindingWriteSymlinkParent|CommitBoundary|ExclusiveInstall|ExclusiveReplace|SourceChange|CaptureRecovery|PendingParent|RenameThenCut|FailedCdStopsPaste|CutHardLink|ReloadBeforeCut|FileOpsTraces|ReplacedDuringQuestion|RenameConflict|CopyTree|CopyLink)$'
+        go test -run '^TestFm(BindingWrite|BindingWriteSymlinkParent|CommitBoundary|ExclusiveInstall|ExclusiveReplace|SourceChange|CaptureRecovery|PendingParent|RenameThenCut|FailedCdStopsPaste|CutHardLink|ReloadBeforeCut|FileOpsTraces|ReplacedDuringQuestion|RenameConflict|CopyTree|CopyLink|ReusedID|EscapeAfterMove|CutSwap|EscapeBeforeMutation|CancelBeforeCapture|CdParent|RecoveryReceipt|RetireCut|ProtocolEffects)$'
 
   file-manager-proof:
     runs-on: ubuntu-latest
@@ -89,3 +89,5 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends coq
         formal-ver/file-manager/check-proof.sh
+    - name: Verify tests and proof reject faulty production transitions
+      run: formal-ver/file-manager/check-mutations.sh --proof
