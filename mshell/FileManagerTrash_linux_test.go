@@ -39,6 +39,38 @@ func TestFmTrashCapture(t *testing.T) {
 	}
 }
 
+// What an overwrite replaced can be restored to where it was. It includes
+// what a program that has the file open writes at the last moment.
+func TestFmTrashReplaced(t *testing.T) {
+	defer func(trash fmTrashFunc) { fmTestTrash = trash }(fmTestTrash)
+	fmTestTrash = nil
+	dir := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dir)
+	src, dst := fmTestFile(t, dir, "src", "chosen"), fmTestFile(t, dir, "a file", "old")
+	handle, err := os.OpenFile(dst, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+	d := fmDestination{path: dst, parent: fmTestInfo(t, dir), replace: fmTestInfo(t, dst)}
+	ctx := &fmMutationContext{Context: context.Background(), publishing: func(p *fmPublication) {
+		p.before = func(step string) error {
+			if step == "trashSpare" || step == "trashHeld" {
+				handle.WriteString(" and new")
+			}
+			return nil
+		}
+	}}
+	if err := d.install(ctx, src, fmTestInfo(t, src)); err != nil {
+		t.Fatal(err)
+	}
+	info := fileText(t, filepath.Join(dir, "Trash", "info"), "a file.trashinfo")
+	if fileText(t, dir, "a file") != "chosen" || fileText(t, filepath.Join(dir, "Trash", "files"), "a file") != "old and new" ||
+		!strings.Contains(info, "Path="+encodeTrashPath(dst)+"\n") {
+		t.Fatal(info)
+	}
+}
+
 // A file system other than that of the home directory has its own trash.
 func TestFmTrashElsewhere(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())

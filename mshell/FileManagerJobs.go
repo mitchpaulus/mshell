@@ -356,7 +356,7 @@ func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.Fi
 				if !d.replace.IsDir() || os.SameFile(info, d.replace) || !sameEntry(d.path, d.replace) {
 					return errFmChanged
 				}
-				return copyChildren(ctx, src, d.path, d.replace, true)
+				return copyChildren(ctx, src, d.path, d.replace, true, d.kept)
 			}
 		}
 		if !info.IsDir() {
@@ -378,7 +378,7 @@ func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.Fi
 				removeStagedTree(tmp)
 			}
 		}()
-		if err := copyChildren(ctx, src, tmp, stage, false); err != nil {
+		if err := copyChildren(ctx, src, tmp, stage, false, nil); err != nil {
 			return err
 		}
 		if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
@@ -414,6 +414,9 @@ func (d fmDestination) copyLink(ctx context.Context, src string, info os.FileInf
 		return err
 	}
 	tmp := filepath.Join(filepath.Dir(d.path), ".fm-copy-"+rand.Text())
+	if d.replace != nil {
+		tmp = fmAsideName(d.path) // see stage
+	}
 	if err := os.Symlink(target, tmp); err != nil {
 		return err
 	}
@@ -443,7 +446,7 @@ func removeStagedTree(dir string) {
 	os.RemoveAll(dir)
 }
 
-func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, merge bool) error {
+func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, merge bool, kept *[]string) error {
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return err
@@ -456,7 +459,7 @@ func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, mer
 			return errFmChanged
 		}
 		from, to := filepath.Join(src, entry.Name()), filepath.Join(dest, entry.Name())
-		child := fmDestination{path: to, parent: parent}
+		child := fmDestination{path: to, parent: parent, kept: kept}
 		var pins fmPins
 		if merge {
 			// Only a confirmed directory overwrite permits merging.

@@ -111,42 +111,6 @@ func TestFmEscapeBeforeMutation(t *testing.T) {
 	}
 }
 
-// Hold the worker after the final rename, before it can return. The UI
-// consumes Escape while the move is already effective.
-func TestFmEscapeAfterMove(t *testing.T) {
-	fm := fmTestManager(t, "")
-	dir := t.TempDir()
-	src := fmTestFile(t, dir, "report", "chosen")
-	next := fmTestFile(t, dir, "later", "queued")
-	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src, next}})
-	first, chosen := fm.share.contents.cutIDs[src], fmTestInfo(t, src)
-	fmTestInputChunks(t, fm)
-	release := make(chan struct{})
-	fm.publishing = func(p *fmPublication) {
-		p.before = func(step string) {
-			if step == "dstF" {
-				fm.reader.ready <- struct{}{}
-				<-release
-			}
-		}
-	}
-	fm.reader.read = func(buf []byte) (int, error) {
-		<-fm.reader.ask
-		close(release)
-		return copy(buf, "\x1b"), nil
-	}
-	fm.clipboardPaste()
-	finishTestListing(fm)
-	if !fm.cancelled || fileText(t, fm.currentDir, "report") != "chosen" {
-		t.Fatal("did not deliver Escape during the completed move")
-	}
-	writeCutSample(t, "EscapeCut", fm, src, filepath.Join(fm.currentDir, "report"), chosen, first, "first", false)
-	cut, _ := fm.share.contents.clipboard.lists()
-	if len(cut) != 1 || cut[0] != next || fileText(t, dir, "later") != "queued" {
-		t.Fatalf("wrong cut list after Escape: %v, status=%q", cut, fm.statusMsg)
-	}
-}
-
 // Other programs take both names of an overwrite, so the old entry has to
 // stay under its random name. The cut is done, and the user is told where
 // to look, also on a narrow screen.
@@ -157,7 +121,7 @@ func TestFmLeftoverReceipt(t *testing.T) {
 	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src}})
 	fm.publishing = func(p *fmPublication) {
 		p.noSwap, p.noFlag = true, true
-		p.before = func(step string) {
+		p.before = func(step string) error {
 			switch step {
 			case "retire":
 				os.Rename(src, src+".away")
@@ -165,6 +129,7 @@ func TestFmLeftoverReceipt(t *testing.T) {
 			case "putS":
 				fmTestFile(t, dir, "report", "second newcomer")
 			}
+			return nil
 		}
 	}
 	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
@@ -194,5 +159,46 @@ func TestFmLeftoverReceipt(t *testing.T) {
 	}
 	if fm.failure == nil || fm.share.contents.clipboard.cut.has(src) {
 		t.Fatal("the cut was done, with a warning")
+	}
+}
+
+// Some file systems have no trash. An overwrite then leaves the old entry
+// beside the new one. That must not stop a batch, which would start over
+// from its first entry, and the user has to hear of every one at the end.
+func TestFmNoTrash(t *testing.T) {
+	defer func(trash fmTrashFunc) { fmTestTrash = trash }(fmTestTrash)
+	fmTestTrash = func(context.Context, string, string, os.FileInfo) error { return os.ErrPermission }
+	fm := fmTestManager(t, "", "a", "b", "tree/")
+	fmTestFile(t, filepath.Join(fm.currentDir, "tree"), "inner", "tree/inner")
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "tree"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, name := range []string{"a", "tree/inner", "b"} {
+		fmTestFile(t, dir, name, "new")
+		paths = append(paths, filepath.Join(dir, strings.TrimSuffix(name, "/inner")))
+	}
+	fm.share.edit(shareEdit{kind: shareEditCut, paths: paths[:1]})
+	fm.share.edit(copies(paths[1:]...))
+	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
+	fm.input = &StdinReaderState{array: make([]byte, 1024), read: chunkReads("o", "o", "o")}
+	fm.clipboardPaste()
+	finishTestListing(fm)
+	for _, name := range []string{"a", "tree/inner", "b"} {
+		beside, _ := filepath.Glob(filepath.Join(fm.currentDir, name+".fm-old-*"))
+		if name == "a" { // a move swaps the two, so the old one is where the new one was
+			beside, _ = filepath.Glob(filepath.Join(dir, name+".fm-old-*"))
+			if len(beside) == 0 {
+				beside, _ = filepath.Glob(filepath.Join(fm.currentDir, name+".fm-old-*"))
+			}
+		}
+		if len(beside) != 1 || fileText(t, filepath.Dir(beside[0]), filepath.Base(beside[0])) != name ||
+			fileText(t, fm.currentDir, name) != "new" || fm.failure == nil || !strings.Contains(fm.statusMsg, beside[0]) {
+			t.Errorf("%s: old entry at %v, status %q", name, beside, fm.statusMsg)
+		}
+	}
+	if fm.share.contents.clipboard.cut.has(paths[0]) {
+		t.Error("the move was done")
 	}
 }

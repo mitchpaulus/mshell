@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,11 +16,23 @@ import (
 	"time"
 )
 
-// TestMain lets the test program be the hub process that a test starts.
+// TestMain lets the test program be the hub process that a test starts, or
+// a file manager that gets killed.
 func TestMain(m *testing.M) {
 	if len(os.Args) == 3 && os.Args[1] == hubArgument {
 		os.Exit(RunFileManagerHub(os.Args[2]))
 	}
+	if plan := os.Getenv("FM_TEST_KILL"); plan != "" {
+		if runtime.GOOS != "linux" {
+			fmTestTrash = func(_ context.Context, path, _ string, _ os.FileInfo) error {
+				return os.Rename(path, filepath.Join(os.Getenv("FM_TEST_DIR"), "data", "trashed"))
+			}
+		}
+		fmKillChild(plan, os.Getenv("FM_TEST_DIR"))
+		return
+	}
+	// Nothing that a test overwrites goes to the trash of whoever runs it.
+	fmTestTrash = func(_ context.Context, path, _ string, _ os.FileInfo) error { return os.Remove(path) }
 	os.Exit(m.Run())
 }
 

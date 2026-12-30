@@ -134,7 +134,7 @@ func bindingWrite(c *evalCancel, path string, data []byte, appendMode bool) erro
 		}
 		mode = info.Mode()
 	}
-	dest := fmDestination{path: abs, parent: parent, replace: info}
+	dest := fmDestination{path: abs, parent: parent, replace: info, discard: true}
 	return dest.stage(c, mode, func(out *os.File) error {
 		_, err := out.Write(data)
 		return err

@@ -10,39 +10,56 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // commitWorld runs fmPublication on real files and acts as another program
 // between its calls. A state is what formal-ver/file-manager/Commit.tla has
-// in vars, read from the disk.
+// in vars. It comes from the disk, and from an account of which files were
+// there before a call and are not after it. The code under test only gives
+// the name of the call that is next.
 type commitWorld struct {
-	t                         *testing.T
-	root, away                string
-	src, dst                  string
-	over, staged, swap, flag  bool
-	displaced                 int
-	chosen                    os.FileInfo
-	states                    []string
-	next                      []map[int]bool // by state, those one step later
+	t                                  *testing.T
+	dir, bin                           string // bin stands in for the trash
+	src, dst                           string
+	over, staged, discard, swap, flag  bool
+	states                             []string
+	next                               []map[int]bool // by state, those one step later
 }
 
-// commitEvents is what another program can do. Each fits the action of the
-// model that the comment names.
+// commitEvents is what another program can do. It never keeps a copy of
+// what it replaces. Each fits the action of the model that the comment
+// names.
 var commitEvents = []string{
 	"-src", "xs", // AtSource
 	"-dst", "xd", // AtDestination
-	"es", "ed", // Edit
+	"es", "ed", "eh", "hid", // Write
 	"src>dst", "dst>src", // Rename
+	"fail", // Fail: the call that is next returns an error
 }
 
-func (w *commitWorld) at(path string) string {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "-"
-	} else if err != nil {
-		w.t.Fatal(err)
+var errCommitTest = errors.New("the test let this call fail")
+
+// commitDisk is what has a name: at the source, the destination, under the
+// random names beside the destination and the source, and in the trash.
+type commitDisk [5]commitFile
+
+type commitFile struct {
+	path, text string // text is "-" without a file
+	info       os.FileInfo
+}
+
+func (disk *commitDisk) has(file os.FileInfo) bool {
+	for _, f := range disk {
+		if f.info != nil && os.SameFile(f.info, file) {
+			return true
+		}
 	}
-	return string(data)
+	return false
+}
+
+func (disk *commitDisk) same(i, j int) bool {
+	return disk[i].info != nil && disk[j].info != nil && os.SameFile(disk[i].info, disk[j].info)
 }
 
 func (w *commitWorld) must(err error) {
@@ -52,170 +69,229 @@ func (w *commitWorld) must(err error) {
 	}
 }
 
-// names are the paths that hold something: the two names, then those made
-// up beside the destination and the source.
-func (w *commitWorld) names() [4]string {
-	names := [4]string{w.src, w.dst, "", ""}
-	for i, path := range []string{w.dst, w.src} {
-		random, err := filepath.Glob(path + ".fm-old-*")
+func (w *commitWorld) read() (disk commitDisk) {
+	for i := range disk {
+		disk[i].text = "-"
+	}
+	for _, dir := range []string{filepath.Dir(w.src), filepath.Dir(w.dst), w.bin} {
+		entries, err := os.ReadDir(dir)
 		w.must(err)
-		if len(random) > 1 {
-			w.t.Fatal("more than one random name", random)
-		} else if len(random) == 1 {
-			names[2+i] = random[0]
+		for _, e := range entries {
+			path, i := filepath.Join(dir, e.Name()), 4
+			switch {
+			case path == w.src:
+				i = 0
+			case path == w.dst:
+				i = 1
+			case strings.HasPrefix(path, w.dst+".fm-old-"):
+				i = 2
+			case strings.HasPrefix(path, w.src+".fm-old-"):
+				i = 3
+			}
+			if disk[i].info != nil {
+				w.t.Fatal("two entries with the same role", disk[i].path, path)
+			}
+			text, err := os.ReadFile(path)
+			w.must(err)
+			disk[i].path, disk[i].text, disk[i].info = path, string(text), fmTestInfo(w.t, path)
 		}
 	}
-	return names
+	return disk
 }
 
-// isAway tells whether the other program took this file elsewhere.
-func (w *commitWorld) isAway(file os.FileInfo) bool {
-	entries, err := os.ReadDir(w.away)
-	w.must(err)
-	return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
-		return sameEntry(filepath.Join(w.away, e.Name()), file)
-	})
+func (w *commitWorld) state(disk *commitDisk, seen, theirs, lost bool, pc string) string {
+	return fmt.Sprintf("<<%s,%s,%s,%s,%s,%q,%q,%q,%q,%q,%s,%s,%s,%q>>",
+		tlaBool(w.over), tlaBool(w.staged), tlaBool(w.discard), tlaBool(w.swap), tlaBool(w.flag),
+		disk[0].text, disk[1].text, disk[2].text, disk[3].text, disk[4].text,
+		tlaBool(seen), tlaBool(theirs), tlaBool(lost), pc)
 }
 
-func (w *commitWorld) state(pc string, lost bool) string {
-	var files [4]string
-	for i, name := range w.names() {
-		if files[i] = "-"; name != "" {
-			files[i] = w.at(name)
+// other gives what does an event, or nil if it cannot happen now.
+func (w *commitWorld) other(event string, disk *commitDisk) func() {
+	old := func(i int) bool { return disk[i].text == "old" || disk[i].text == "hid" }
+	if w.staged && slices.Contains([]string{"-src", "xs", "es", "src>dst", "dst>src"}, event) {
+		return nil // nobody else uses a random name
+	}
+	when := func(can bool, do func() error) func() {
+		if !can {
+			return nil
 		}
+		return func() { w.must(do()) }
 	}
-	return fmt.Sprintf("<<%s,%s,%s,%s,%q,%q,%q,%q,%s,%s,%q>>", tlaBool(w.over), tlaBool(w.staged), tlaBool(w.swap), tlaBool(w.flag),
-		files[0], files[1], files[2], files[3], tlaBool(w.isAway(w.chosen)), tlaBool(lost), pc)
-}
-
-// other does an event, or reports false if it cannot happen now. It never
-// destroys anything either, so whatever is missing was destroyed by us.
-func (w *commitWorld) other(event string) bool {
-	displace := func(path string) {
-		if w.at(path) != "-" {
-			w.displaced++
-			w.must(os.Rename(path, filepath.Join(w.away, fmt.Sprint(w.displaced))))
+	put := func(i, held int) func() {
+		text := event
+		if disk[held].text == text {
+			text = "x2" // another file than the one we hold
 		}
+		return when(disk[i].text != text, func() error {
+			path := []string{w.src, w.dst}[i]
+			if disk[i].info != nil {
+				w.must(os.Remove(path))
+			}
+			return os.WriteFile(path, []byte(text), 0600)
+		})
 	}
-	src, dst := w.at(w.src), w.at(w.dst)
-	if w.staged && !strings.Contains("-dst xd ed", event) {
-		return false // nobody else uses a random name
+	write := func(can bool) func() {
+		return when(can, func() error {
+			at := 0
+			for !old(at) {
+				at++
+			}
+			f := disk[at]
+			w.must(os.WriteFile(f.path, []byte(event), 0600)) // the same file
+			if event != "hid" {
+				return nil
+			}
+			w.must(os.Chtimes(f.path, time.Time{}, f.info.ModTime()))
+			if now := fmTestInfo(w.t, f.path); now.Size() != f.info.Size() || !now.ModTime().Equal(f.info.ModTime()) {
+				return errors.New("a look can tell this write")
+			}
+			return nil
+		})
 	}
-	path, there := w.src, src
-	if strings.Contains("-dst xd ed dst>src", event) {
-		path, there = w.dst, dst
+	move := func(from, to int) func() {
+		return when(disk[0].text != disk[1].text && (disk[from].text == "chosen" || old(from)), func() error {
+			return os.Rename([]string{w.src, w.dst}[from], []string{w.src, w.dst}[to])
+		})
 	}
 	switch event {
-	case "-src", "-dst":
-		if there == "-" {
-			return false
-		}
-		displace(path)
-	case "xs", "xd":
-		if there == event {
-			return false
-		}
-		displace(path)
-		w.must(os.WriteFile(path, []byte(event), 0600))
-	case "es", "ed":
-		if there != "old" {
-			return false
-		}
-		w.must(os.WriteFile(path, []byte(event), 0600)) // the same file
-	default:
-		if src == dst || there != "chosen" && there != "old" {
-			return false
-		}
-		to := w.src
-		if path == w.src {
-			to = w.dst
-		}
-		displace(to)
-		w.must(os.Rename(path, to))
+	case "-src":
+		return when(disk[0].info != nil, func() error { return os.Remove(w.src) })
+	case "-dst":
+		return when(disk[1].info != nil, func() error { return os.Remove(w.dst) })
+	case "xs":
+		return put(0, 3)
+	case "xd":
+		return put(1, 2)
+	case "es":
+		return write(old(0))
+	case "ed":
+		return write(old(1))
+	case "eh":
+		return write((old(0) || old(2) || old(3)) && !old(1) && (w.staged || !old(0)))
+	case "hid":
+		return write(slices.ContainsFunc(disk[:4], func(f commitFile) bool { return f.text == "old" }))
+	case "src>dst":
+		return move(0, 1)
+	case "dst>src":
+		return move(1, 0)
+	case "fail":
+		return func() {} // see run
 	}
-	return true
+	panic(event)
 }
 
-// run does the events of script[i] before call i, and gives each state to
-// visit with the one before it.
-func (w *commitWorld) run(script [][]string, visit func(call int, from, to string)) {
-	root, err := os.MkdirTemp(w.root, "")
-	w.must(err)
-	defer os.RemoveAll(root)
-	w.away = filepath.Join(root, "away")
-	w.src, w.dst = filepath.Join(root, "from", "src"), filepath.Join(root, "to", "dst")
-	for _, dir := range []string{w.away, filepath.Dir(w.src), filepath.Dir(w.dst)} {
-		w.must(os.Mkdir(dir, 0700))
+// commitScript has the events before each call, and whether another program
+// had destroyed the chosen file when it came to the last of those calls.
+type commitScript struct {
+	events [][]string
+	theirs bool
+}
+
+// run follows a script. From its last call it gives each state to visit,
+// with the one before it.
+func (w *commitWorld) run(script commitScript, visit func(call int, theirs bool, from, to string)) {
+	for _, dir := range []string{filepath.Dir(w.src), filepath.Dir(w.dst), w.bin} {
+		entries, err := os.ReadDir(dir)
+		w.must(err)
+		for _, e := range entries {
+			w.must(os.Remove(filepath.Join(dir, e.Name())))
+		}
 	}
-	w.chosen = fmTestInfo(w.t, fmTestFile(w.t, filepath.Dir(w.src), "src", "chosen"))
-	d := fmDestination{path: w.dst, parent: fmTestInfo(w.t, filepath.Dir(w.dst))}
+	chosen := fmTestInfo(w.t, fmTestFile(w.t, filepath.Dir(w.src), "src", "chosen"))
+	var kept []string
+	d := fmDestination{path: w.dst, parent: fmTestInfo(w.t, filepath.Dir(w.dst)), discard: w.discard, kept: &kept}
 	if w.over {
 		d.replace = fmTestInfo(w.t, fmTestFile(w.t, filepath.Dir(w.dst), "dst", "old"))
 	}
 
-	call, last := 0, ""
-	type entry struct {
-		info os.FileInfo
-		text string
-	}
-	var before []entry
-	lost := false
+	call, known := 0, max(0, len(script.events)-1)
+	last, seen, theirs, lost := "", false, script.theirs, false
+	var before commitDisk
 	enter := func(pc string) {
-		// Compare files, not contents: every one that was there has to be
-		// somewhere, except the old one that nobody wrote to.
-		var now []os.FileInfo
-		var entries []entry
-		for _, name := range w.names() {
-			if name == "" || w.at(name) == "-" {
+		now := w.read()
+		// Everything that had a name has to have one still.
+		for _, f := range before {
+			if f.info == nil || now.has(f.info) || f.text == "chosen" && w.staged ||
+				w.discard && slices.Contains([]string{"old", "hid", "eh"}, f.text) {
 				continue
 			}
-			info := fmTestInfo(w.t, name)
-			now, entries = append(now, info), append(entries, entry{info, w.at(name)})
-		}
-		for _, e := range before {
-			same := func(info os.FileInfo) bool { return os.SameFile(info, e.info) }
-			if e.text != "old" && !slices.ContainsFunc(now, same) && !w.isAway(e.info) {
+			if !seen {
 				lost = true
+			} else if f.text == "chosen" {
+				theirs = true
 			}
 		}
-		state := w.state(pc, lost)
-		visit(call, last, state)
-		last, before = state, entries
+		switch pc {
+		case "dropSpare":
+			seen = now.same(1, 3)
+		case "putSUnlink", "backSUnlink":
+			seen = now.same(0, 3)
+		case "putDUnlink":
+			seen = now.same(1, 2)
+		default:
+			seen = false
+		}
+		state := w.state(&now, seen, theirs, lost, pc)
+		at := theirs
+		visit(call, at, last, state)
+		last, before = state, now
+		if call >= len(script.events) {
+			return
+		}
+		for _, event := range script.events[call] {
+			w.other(event, &now)()
+			now = w.read()
+			if before.has(chosen) && !now.has(chosen) {
+				theirs = true
+			}
+			state = w.state(&now, seen, theirs, lost, pc)
+			visit(call, at, last, state)
+			last, before = state, now
+		}
 	}
-	w.displaced = 0
 	ctx := &fmMutationContext{Context: context.Background(), publishing: func(p *fmPublication) {
 		p.noSwap, p.noFlag = !w.swap, !w.flag
-		p.before = func(step string) {
-			enter(step)
-			if call < len(script) {
-				for _, event := range script[call] {
-					before = nil // what it changes is not our doing
-					w.other(event)
-					enter(step)
+		p.trash = func(_ context.Context, path, original string, expected os.FileInfo) error {
+			if original != w.dst || !sameEntry(path, expected) {
+				w.t.Fatal("wrong entry for the trash", path, original)
+			}
+			return os.Rename(path, filepath.Join(w.bin, "trashed"))
+		}
+		p.before = func(step string) error {
+			if call >= known {
+				enter(step)
+			} else {
+				for _, event := range script.events[call] {
+					now := w.read()
+					w.other(event, &now)()
 				}
 			}
 			call++
+			if call <= len(script.events) && slices.Contains(script.events[call-1], "fail") {
+				return errCommitTest
+			}
+			return nil
 		}
 	}}
 	end := "ok"
-	err = d.publish(ctx, w.src, w.chosen, w.staged)
+	err := d.publish(ctx, w.src, chosen, w.staged)
 	var installed *fmInstalled
 	var misplaced *fmMisplaced
-	if errors.As(err, &installed) || errors.As(err, &misplaced) {
+	if errors.As(err, &installed) || errors.As(err, &misplaced) || len(kept) > 0 {
 		end = "report"
 	} else if err != nil {
 		end = "retry"
 	}
 	enter(end)
 	// Whatever is under a random name now has to be in the message.
-	names := w.names()
-	random := names[2:]
-	if left := w.at(w.src); left == "xd" || left == "ed" || w.staged && left != "-" && left != "chosen" {
+	random := []string{before[2].path, before[3].path}
+	if left := before[0].text; slices.Contains([]string{"xd", "ed", "eh"}, left) || w.staged && left != "-" && left != "chosen" {
 		random = append(random, w.src)
 	}
 	for _, name := range random {
-		if name != "" && (err == nil || !strings.Contains(err.Error(), name)) {
-			w.t.Fatalf("not told that %s is at %s: %v", w.at(name), name, err)
+		if name != "" && !strings.Contains(fmt.Sprint(err, kept), name) {
+			w.t.Fatalf("not told of %s: %v", name, err)
 		}
 	}
 }
@@ -231,10 +307,10 @@ func (w *commitWorld) explore() {
 		}
 		return i, !seen
 	}
-	for queue := [][][]string{nil}; len(queue) > 0; {
+	for queue := []commitScript{{}}; len(queue) > 0; {
 		script := queue[0]
 		queue = queue[1:]
-		w.run(script, func(call int, from, to string) {
+		w.run(script, func(call int, theirs bool, from, to string) {
 			i, fresh := id(to)
 			if from != "" && from != to {
 				j, _ := id(from)
@@ -248,11 +324,15 @@ func (w *commitWorld) explore() {
 				return
 			}
 			// Get here again, and then have each event happen.
+			disk := w.read()
 			for _, event := range commitEvents {
-				longer := make([][]string, max(call+1, len(script)))
-				copy(longer, script)
+				if w.other(event, &disk) == nil {
+					continue
+				}
+				longer := make([][]string, max(call+1, len(script.events)))
+				copy(longer, script.events)
 				longer[call] = append(slices.Clone(longer[call]), event)
-				queue = append(queue, longer)
+				queue = append(queue, commitScript{longer, theirs})
 			}
 		})
 	}
@@ -274,12 +354,19 @@ func TestFmCommitGraph(t *testing.T) {
 	d.Close()
 
 	// The states of different file systems and operations never meet.
-	var worlds [16]*commitWorld
+	var worlds [20]*commitWorld
 	t.Run("worlds", func(t *testing.T) {
 		for i := range worlds {
-			t.Run(fmt.Sprintf("%04b", i), func(t *testing.T) {
+			kind := i / 4 // create, overwrite, both with our own copy, writeFile
+			w := &commitWorld{over: kind%2 == 1 || kind == 4, staged: kind >= 2, discard: kind == 4, swap: i&2 != 0, flag: i&1 != 0}
+			t.Run(fmt.Sprintf("over=%t,staged=%t,discard=%t,swap=%t,flag=%t", w.over, w.staged, w.discard, w.swap, w.flag), func(t *testing.T) {
 				t.Parallel()
-				w := &commitWorld{t: t, root: t.TempDir(), over: i&8 != 0, staged: i&4 != 0, swap: i&2 != 0, flag: i&1 != 0}
+				w.t = t
+				w.dir = t.TempDir()
+				w.src, w.dst, w.bin = filepath.Join(w.dir, "from", "src"), filepath.Join(w.dir, "to", "dst"), filepath.Join(w.dir, "bin")
+				for _, dir := range []string{filepath.Dir(w.src), filepath.Dir(w.dst), w.bin} {
+					w.must(os.Mkdir(dir, 0700))
+				}
 				if !w.swap || canSwap {
 					w.explore()
 					worlds[i] = w
@@ -324,15 +411,16 @@ func TestFmCommitGraph(t *testing.T) {
 // runs without it.
 func checkCommitState(t *testing.T, state string) {
 	t.Helper()
-	f := strings.Split(strings.Trim(state, "<>"), ",")
-	src, dst, held, spare := f[4], f[5], f[6], f[7]
-	if f[9] == "TRUE" {
-		t.Fatal("destroyed a file of another program", state)
+	f := strings.Split(strings.NewReplacer("<", "", ">", "", `"`, "").Replace(state), ",")
+	staged, src, dst, held, spare, trash, pc := f[1] == "TRUE", f[5], f[6], f[7], f[8], f[9], f[13]
+	if f[12] == "TRUE" {
+		t.Fatal("destroyed a file that nobody gave up", state)
 	}
-	if f[8] == "FALSE" && !slices.Contains(f[4:8], `"chosen"`) {
+	if !staged && f[11] == "FALSE" && !slices.Contains(f[5:9], "chosen") {
 		t.Fatal("the chosen file is gone", state)
 	}
-	if (f[10] == `"ok"` || f[10] == `"retry"`) && (held != `"-"` || spare != `"-"` || src == `"xd"` || src == `"ed"` || dst == `"xs"` || dst == `"es"`) {
+	if (pc == "ok" || pc == "retry") && (held != "-" || spare != "-" || slices.Contains([]string{"xd", "ed", "eh"}, src) ||
+		slices.Contains([]string{"xs", "es"}, dst) || !slices.Contains([]string{"-", "old", "hid", "eh"}, trash)) {
 		t.Fatal("moved a file of another program without a word", state)
 	}
 }

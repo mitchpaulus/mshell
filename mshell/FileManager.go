@@ -2420,6 +2420,7 @@ func (fm *FileManager) clipboardPaste() {
 	}
 	parent := fm.listing.identity
 	done := 0
+	var kept []string // replaced entries that no trash could take
 	defer func() {
 		if n := min(done, len(cut)); n > 0 {
 			fm.editShare(shareEdit{kind: shareEditUncut, paths: cut[:n], ids: ids[:n]})
@@ -2427,13 +2428,20 @@ func (fm *FileManager) clipboardPaste() {
 		if done != total && done > 0 {
 			fm.fail(fmt.Sprintf("Pasted %d of %d. %s", done, total, fm.statusMsg))
 		}
+		if len(kept) > 0 {
+			message := "No trash could take what was replaced. It is still at " + strings.Join(kept, ", ")
+			if fm.failure != nil {
+				message = strings.TrimSuffix(fm.statusMsg, ".") + ". " + message
+			}
+			fm.fail(message)
+		}
 		if done > 0 {
 			fm.loadDirectory()
 		}
 	}()
 	for _, paths := range [][]string{cut, copied} {
 		for _, src := range paths {
-			installed := fm.pasteOne(src, done < len(cut), parent)
+			installed := fm.pasteOne(src, done < len(cut), parent, &kept)
 			count, more := fmBatchStep(installed, fm.failure != nil, fm.cancelled)
 			if count {
 				done++
@@ -2448,9 +2456,9 @@ func (fm *FileManager) clipboardPaste() {
 	}
 }
 
-func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo) bool {
+func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept *[]string) bool {
 	base := filepath.Base(src)
-	dest := fmDestination{path: filepath.Join(fm.currentDir, base), parent: parent}
+	dest := fmDestination{path: filepath.Join(fm.currentDir, base), parent: parent, kept: kept}
 	version := src == dest.path
 	if version && move {
 		return true

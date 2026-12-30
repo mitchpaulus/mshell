@@ -16,6 +16,12 @@ import (
 // fmTrash moves an entry to a trash of the FreeDesktop.org Trash spec. That is
 // always one on the same file system, so nothing is copied and then deleted.
 func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
+	return fmTrashOld(ctx, absPath, absPath, expected)
+}
+
+// fmTrashOld moves the entry at absPath to the trash, to be restored to
+// original, which is on the same file system.
+func fmTrashOld(ctx context.Context, absPath, original string, expected os.FileInfo) error {
 	home := os.Getenv("XDG_DATA_HOME")
 	if home == "" {
 		dir, err := os.UserHomeDir()
@@ -24,7 +30,7 @@ func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
 		}
 		home = filepath.Join(dir, ".local", "share")
 	}
-	err := trashInto(ctx, filepath.Join(home, "Trash"), absPath, absPath, expected)
+	err := trashInto(ctx, filepath.Join(home, "Trash"), absPath, original, original, expected)
 	if !errors.Is(err, unix.EXDEV) {
 		return err
 	}
@@ -39,11 +45,15 @@ func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) error {
 		return fmt.Errorf("no trash can be made on the file system at %s: %w", top, err)
 	}
 	// The drive can be mounted elsewhere when the entry is restored.
-	original, err := filepath.Rel(top, filepath.Join(parent, filepath.Base(absPath)))
+	dir, err := filepath.EvalSymlinks(filepath.Dir(original))
 	if err != nil {
 		return err
 	}
-	return trashInto(ctx, trash, absPath, original, expected)
+	relative, err := filepath.Rel(top, filepath.Join(dir, filepath.Base(original)))
+	if err != nil {
+		return err
+	}
+	return trashInto(ctx, trash, absPath, original, relative, expected)
 }
 
 // fmTopDir returns the directory where the file system of dir is mounted.
@@ -96,8 +106,8 @@ func topTrash(top string, uid int) (string, error) {
 }
 
 // trashInto moves an entry to the trash in trashDir. original is the path
-// to restore it to.
-func trashInto(ctx context.Context, trashDir, absPath, original string, expected os.FileInfo) error {
+// to restore it to, and restore is how the trash writes that.
+func trashInto(ctx context.Context, trashDir, absPath, original, restore string, expected os.FileInfo) error {
 	filesDir := filepath.Join(trashDir, "files")
 	infoDir := filepath.Join(trashDir, "info")
 
@@ -108,7 +118,7 @@ func trashInto(ctx context.Context, trashDir, absPath, original string, expected
 		return err
 	}
 
-	baseName := filepath.Base(absPath)
+	baseName := filepath.Base(original)
 
 	// Find a unique trash name using O_CREATE|O_EXCL for atomicity
 	trashName := baseName
@@ -129,7 +139,7 @@ func trashInto(ctx context.Context, trashDir, absPath, original string, expected
 	}
 
 	// Write .trashinfo content
-	encodedPath := encodeTrashPath(original)
+	encodedPath := encodeTrashPath(restore)
 
 	deletionDate := time.Now().Format("2006-01-02T15:04:05")
 	content := fmt.Sprintf("[Trash Info]\nPath=%s\nDeletionDate=%s\n", encodedPath, deletionDate)

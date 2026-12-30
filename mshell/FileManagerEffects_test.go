@@ -2,9 +2,13 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestFmRetireCut(t *testing.T) {
@@ -15,7 +19,6 @@ func TestFmRetireCut(t *testing.T) {
 	edit := shareEdit{kind: shareEditCut, paths: []string{src}}
 	fm.share.edit(edit)
 	old := fm.share.contents.cutIDs[src]
-	chosen := fmTestInfo(t, src)
 	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
 	fm.input = &StdinReaderState{array: make([]byte, 1024), read: func(buf []byte) (int, error) {
 		fm.share.edit(edit)
@@ -23,7 +26,6 @@ func TestFmRetireCut(t *testing.T) {
 	}}
 	fm.clipboardPaste()
 	finishTestListing(fm)
-	writeCutSample(t, "NewCut", fm, src, filepath.Join(fm.currentDir, "report"), chosen, old, "new", false)
 	id := fm.share.contents.cutIDs[src]
 	if id == "" || old == id || !fm.share.contents.clipboard.cut.has(src) || fileText(t, fm.currentDir, "report") != "chosen" {
 		t.Fatal("retired a newer cut or did not move the original")
@@ -47,49 +49,162 @@ func TestFmRetireCut(t *testing.T) {
 	}
 }
 
-// The two ends of Cut.Account come from different sources. The worker's
-// effect is determined by file identity. The clipboard is read after the
-// batch has settled, independently of its reported completion count.
-func writeCutSample(t *testing.T, module string, fm *FileManager, src, dst string, chosen os.FileInfo, first, before string, replaced bool) {
-	t.Helper()
-	clip := "empty"
-	if fm.share.contents.clipboard.cut.has(src) {
-		clip = "first"
-		if fm.share.contents.cutIDs[src] != first {
-			clip = "new"
+// TestFmCutGraph pastes a cut of two entries, the first over an existing one.
+// Another program replaces that one, the entry is cut again, Escape comes or
+// the call fails, in every order there is. A row has what happened in which
+// phase of formal-ver/file-manager/Cut.tla, and the disk, the clipboard and
+// the message at the end. check.sh compares the rows with the model.
+func TestFmCutGraph(t *testing.T) {
+	phases := []string{"no", "prompt", "ready", "call", "result"}
+	rows := map[string]bool{}
+	for i := range 2 * 2 * 2 * len(phases) * len(phases) {
+		replaced, fails, escapeFirst := i&1 != 0, i&2 != 0, i&4 != 0
+		recut, escape := phases[i/8%len(phases)], phases[i/8/len(phases)]
+		if row := cutRow(t, replaced, fails, escapeFirst, recut, escape); row != "" {
+			rows[row] = true
 		}
 	}
-	installed := sameEntry(dst, chosen)
-	if installed == sameEntry(src, chosen) {
-		t.Fatal("move lost or duplicated the chosen entry")
-	}
+	list := slices.Sorted(maps.Keys(rows))
+	t.Logf("%d rows", len(list))
 	if dir := os.Getenv("FM_MODEL_DIR"); dir != "" {
-		data := fmt.Sprintf("---- MODULE %s ----\n%sSample == <<%s, %s, %s, %q, %q>>\n====\n",
-			module, module, tlaBool(replaced), tlaBool(fm.cancelled), tlaBool(installed), before, clip)
-		if err := os.WriteFile(filepath.Join(dir, module+".tla"), []byte(data), 0600); err != nil {
+		data := "---- MODULE CutRows ----\nRows == {\n" + strings.Join(list, ",\n") + "}\n====\n"
+		if err := os.WriteFile(filepath.Join(dir, "CutRows.tla"), []byte(data), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
 }
 
-func TestFmCutSwap(t *testing.T) {
+// cutRow is one such paste, or "" if it ended before all of that happened.
+func cutRow(t *testing.T, replaced, fails, escapeFirst bool, recut, escape string) string {
 	fm := fmTestManager(t, "", "report")
-	src := fmTestFile(t, t.TempDir(), "report", "chosen")
-	chosen := fmTestInfo(t, src)
-	dst := filepath.Join(fm.currentDir, "report")
-	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src}})
+	dir := t.TempDir()
+	src, later := fmTestFile(t, dir, "report", "chosen"), fmTestFile(t, dir, "later", "queued")
+	chosen, dst := fmTestInfo(t, src), filepath.Join(fm.currentDir, "report")
+	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src, later}})
 	first := fm.share.contents.cutIDs[src]
-	fm.output = &fmOutput{wake: make(chan struct{}, 1)}
-	fm.input = &StdinReaderState{array: make([]byte, 1024), read: func(buf []byte) (int, error) {
-		if err := os.Rename(dst, dst+".away"); err != nil {
-			t.Fatal(err)
+	fmTestInputChunks(t, fm)
+
+	happened := map[string]string{"recut": "no", "escape": "no", "call": "no"}
+	// events are those of a phase, each on the UI goroutine. One that types
+	// something returns that.
+	events := func(phase string) (list []func() string) {
+		if recut == phase {
+			list = append(list, func() string {
+				happened["recut"] = phase
+				fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src}})
+				return ""
+			})
 		}
-		fmTestFile(t, fm.currentDir, "report", "substitute")
-		return copy(buf, "o"), nil
-	}}
-	fm.clipboardPaste()
-	if fm.failure == nil || fileText(t, fm.currentDir, "report") != "substitute" || !fm.share.contents.clipboard.cut.has(src) {
-		t.Fatal("changed target was accepted or cut retired")
+		if escape == phase {
+			list = append(list, func() string {
+				happened["escape"] = phase
+				return "\x1b"
+			})
+		}
+		if escapeFirst {
+			slices.Reverse(list)
+		}
+		return list
 	}
-	writeCutSample(t, "SwapCut", fm, src, dst, chosen, first, "first", true)
+	fm.input.read = func(buf []byte) (int, error) {
+		if fm.question == nil {
+			t.Fatal("read without a question")
+		}
+		if replaced {
+			if err := os.Rename(dst, dst+".away"); err != nil {
+				t.Fatal(err)
+			}
+			fmTestFile(t, fm.currentDir, "report", "substitute")
+		}
+		for _, event := range events("prompt") {
+			if text := event(); text != "" {
+				return copy(buf, text), nil
+			}
+		}
+		return copy(buf, "o"), nil
+	}
+	var event func() string
+	ran, left := make(chan struct{}), make(chan struct{})
+	fm.reader.read = func(buf []byte) (int, error) {
+		<-fm.reader.ask
+		defer func() { ran <- struct{}{} }()
+		return copy(buf, event()), nil
+	}
+	// hold keeps the worker until the UI has handled the events. Only when
+	// the UI takes the next one is it done with an Escape.
+	hold := func(phase string) {
+		for _, e := range append(events(phase), func() string { return "" }) {
+			event = e
+			fm.reader.ready <- struct{}{}
+			<-ran
+			if phase == "ready" && happened["escape"] == phase {
+				<-left // the UI does not wait for a worker that has not started
+				return
+			}
+		}
+	}
+	fm.publishing = func(p *fmPublication) {
+		if p.src != src {
+			return
+		}
+		hold("ready")
+		p.before = func(step string) error {
+			switch step {
+			case "src1":
+				hold("call")
+			case "swap":
+				if fails {
+					happened["call"] = "fail"
+					hold("result")
+					return os.ErrPermission
+				}
+			case "dst2", "dstF", "linked": // it is in place
+				happened["call"] = "ok"
+				hold("result")
+			}
+			return nil
+		}
+	}
+	fm.clipboardPaste()
+	close(left)
+	for len(fmJobSlots) > 0 {
+		time.Sleep(100 * time.Microsecond) // a worker that was left behind
+	}
+	finishTestListing(fm)
+	if happened["recut"] != recut || happened["escape"] != escape || fails && happened["call"] != "fail" {
+		return ""
+	}
+
+	committed := sameEntry(dst, chosen)
+	if committed == sameEntry(src, chosen) {
+		t.Fatal("lost or duplicated the chosen entry")
+	}
+	contents := &fm.share.contents
+	clip, rest, told := "empty", "left", "nothing"
+	if contents.clipboard.cut.has(src) {
+		clip = "first"
+		if contents.cutIDs[src] != first {
+			clip = "new"
+		}
+	}
+	if _, err := os.Lstat(later); err != nil {
+		rest = "moved"
+	}
+	if contents.clipboard.cut.has(later) != (rest == "left") {
+		t.Fatal("the second entry is not where the clipboard has it")
+	}
+	if fm.failure != nil {
+		told = "failure"
+	}
+	row := fmt.Sprintf("<<%s, %q, %q, %q, %s, %q, %q, %q>>", tlaBool(replaced),
+		recut, escape, happened["call"], tlaBool(committed), clip, rest, told)
+	// The main promises, for systems and test runs without the model.
+	if clip == "empty" && !committed || clip == "first" && committed {
+		t.Fatal("wrong cut list", row)
+	} else if (clip == "new") != (recut != "no") {
+		t.Fatal("retired a newer cut", row)
+	} else if (rest == "moved" || told == "nothing") && (!committed || escape != "no") {
+		t.Fatal("did not stop, or did not say so", row)
+	}
+	return row
 }

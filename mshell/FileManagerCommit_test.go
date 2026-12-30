@@ -93,7 +93,7 @@ func TestFmCommitBoundary(t *testing.T) {
 		t.Run(point, func(t *testing.T) {
 			dir := t.TempDir()
 			path := fmTestFile(t, dir, "file", "old")
-			target := fmDestination{path, fmTestInfo(t, dir), fmTestInfo(t, path)}
+			target := fmDestination{path: path, parent: fmTestInfo(t, dir), replace: fmTestInfo(t, path)}
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			want := "old"
@@ -391,7 +391,7 @@ func TestFmCopyTree(t *testing.T) {
 	if err := copyForPaste(ctx, src, dest); !os.IsExist(err) || fileText(t, dest, name) != "first" {
 		t.Fatal("unconfirmed directory merge", err)
 	}
-	target := fmDestination{dest, fmTestInfo(t, dir), fmTestInfo(t, dest)}
+	target := fmDestination{path: dest, parent: fmTestInfo(t, dir), replace: fmTestInfo(t, dest)}
 	if err := target.copyFrom(ctx, src); err != nil {
 		t.Fatal(err)
 	}

@@ -7,8 +7,8 @@
 - [Commit.tla](Commit.tla): putting one entry under its final name while other programs change the same names.
 - [CommitGraph.tla](CommitGraph.tla) checks that the Go code and `Commit` have the same states and steps.
 - [Commit.v](Commit.v) checks the compiled decision and batch step for all inputs, and proves a prefix property for batches of any length.
-- [Cut.tla](Cut.tla) checks identity lifetime, cancellation and retirement of a particular cut.
-- [CutReplay.tla](CutReplay.tla) checks actual cut outcomes against the accounting step.
+- [Cut.tla](Cut.tla) checks identity lifetime, cancellation, retirement of a particular cut, and what the user is told.
+- [CutReplay.tla](CutReplay.tla) checks that the Go code and `Cut` end in the same ways for every order of events.
 - [PaneSync.tla](PaneSync.tla): how file managers in several panes share the clipboard and the bookmarks.
 - [Replies.tla](Replies.tla) checks what a pane can infer from a reply and when it may quit without a warning.
 - [Listing.tla](Listing.tla): how one pane keeps the directory it shows up to date.
@@ -26,16 +26,19 @@ No generated inputs are kept in the repository.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
 Run `./check-proof.sh` with Go and Coq (`coqc`) or Rocq (set `ROCQBIN` to its bin directory).
 It regenerates the table and compiles the proof.
-Run [check-mutations.sh](check-mutations.sh) to temporarily substitute seven faulty Go implementations through overlays.
+Run [check-mutations.sh](check-mutations.sh) to temporarily substitute eleven faulty Go implementations through overlays.
 The script requires the named regression test and the expected assertion to fail for each change.
 With `--proof`, as run in CI, the script also requires Rocq to reject the changed batch step.
 The Tests workflow runs all three scripts and the Linux race tests.
 It also runs the filesystem tests on native macOS and Windows runners.
 
 TLC explores finite models.
-The implementation supplies all of its states and steps to `CommitGraph`, and observations of some runs to `Replay` and `CutReplay`.
-The last of these checks the `Account` action from `Cut`.
+The implementation supplies all of its states and steps to `CommitGraph`, all of its outcomes to `CutReplay`, and observations of some runs to `Replay`.
 The other models have independent Go regression tests and no automatic correspondence check.
+
+Two different things can be wrong: the Go code can differ from the model, or the model can leave out what a real system does.
+The comparisons only help with the first.
+For the second, see [what the models assume](#what-a-file-system-has-to-do), and add to `Other` in `Commit` and `commitEvents` in Go when something is missing there.
 The tables below pair the counterexamples with Go regression tests.
 Run those from `mshell/` with `go test -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile|TerminalRead)'` on Linux.
 For new rows, check that the named Go test fails when the corresponding mistake is made in Go.
@@ -149,42 +152,58 @@ EOF, a broken terminal and process termination are outside normal quit. The UI a
 
 Rename, move, copy, overwrite, trash on Linux and `writeFile` in a binding all end in `fmPublication` in [FileManagerCommit.go](../../mshell/FileManagerCommit.go).
 Another program can change the source or the destination between any two calls, and no call says "only if it is still this file".
-So there is no check that makes a destructive call safe.
-Instead every call is one that cannot destroy a file: it exchanges two names, or it fails when the new name is taken.
-Then a look tells what was really moved.
+So there is no check that makes it safe to destroy a file.
+Instead the calls that move a file exchange two names, or fail when the new name is taken, and then a look tells what was really moved.
+The old file of an overwrite goes to the trash, not away, because nothing can tell that nobody has it open and writes to it.
+A `writeFile` in a binding gives up the old contents, so it does remove the old file.
 
 | System has | New name | Overwrite |
 | --- | --- | --- |
-| Exchange and exclusive rename (Linux on most local file systems, macOS on APFS) | Exclusive rename | Exchange the two, look at both, remove the old file |
-| Exclusive rename only (Windows, sshfs) | Exclusive rename | Set the old file aside as `name.fm-old-*`, exclusive rename, look, remove the old file |
-| Neither (NFS, Windows drives in WSL) | Hard link, look, remove the source | Set aside, hard link, look, remove |
+| Exchange and exclusive rename (Linux on most local file systems, macOS on APFS) | Exclusive rename | Exchange the two, look at both, trash the old file |
+| Exclusive rename only (Windows, sshfs) | Exclusive rename | Set the old file aside as `name.fm-old-*`, exclusive rename, look, trash the old file |
+| Neither (NFS, Windows drives in WSL) | Hard link, look, remove the source | Set aside, hard link, look, remove the source, trash the old file |
 
 A file at a public name is never removed there. It first moves to a random name and is looked at once more.
+With hard links, the source is the second name of one file.
+It is removed right after a look saw the file under its new name, and another look follows.
+Another program can replace the new name between the first look and the removal.
+The file is then gone, just as when a program replaces it right after an ordinary rename, and the last look reports it.
+If the first look already sees another file there, the source goes back.
+
 A file system without exclusive rename and without hard links refuses files, and says so.
+Without a trash, the old file stays under its random name, the batch goes on, and the message at the end has the path.
 
 `Commit` has one step for each of those calls, of the same name as in Go, and no bound on what the other program does.
+The other program can remove, rename and replace files without keeping a copy, write to the old file through its name,
+write to it through a handle while it only has a random name, and do that without a change of size or time.
+Every call can also fail.
 
-- `NoLoss`: the only file ever destroyed is the old one that the user agreed to overwrite, and only with the size and time it had then.
-- `Quiet`: unless the message says so, no file was left under another name. `retry` stands for a message that nothing was moved.
-- `Kept`, and `Named` with nobody else around: the chosen file always exists, under one of its two names.
+- `NoLoss`: we destroy no file that someone still wants. That leaves the old file of a `writeFile`, our own copy, and a second name right after a look at the first.
+- `Quiet`: unless the message says so, no file was left under another name, and nothing but the old file went to the trash. `retry` stands for a message that nothing was moved.
+- `Kept`, and `Named` with nobody else around: the chosen file exists until another program destroys it, under one of its two names.
   Invariants hold in every state, so also in the one that a kill leaves.
 - `NoGap`: with an exchange, the destination always holds the old or the new file.
-- `Works`, `Ending`: undisturbed it succeeds, and it always ends.
+- `Works`, `Ending`: undisturbed it succeeds and the old file is in the trash, and it always ends.
 
 | Mistake | What goes wrong |
 | --- | --- |
 | CheckThenRename | A file that appears after the check is overwritten. |
+| UnlinkOld | A program writes to the old file through a handle after the last look, and it is removed. |
+| DropUnseen | A program replaces the new name of a linked file, and then its last name is removed. |
 | DeleteInPlace | A file saved at the source name just before the old one is removed there is removed instead. |
 | BlindRetire | The same, with the source set aside but not looked at. |
 | SilentSpare | A file that could not be put back stays under a random name, without a message. |
 | TrustUndo | Files saved around an undone exchange are exchanged too, and the message says that nothing was moved. |
 | HideSource | A kill leaves the chosen file only under a random name, as with the private directory used before. |
 
+An earlier version of this model moved whatever the other program replaced to a safe place, and had no writes through a handle.
+`UnlinkOld` and `DropUnseen` were then in the Go code, and every check passed.
+
 ### Go and the model are the same graph
 
 [TestFmCommitGraph](../../mshell/FileManagerCommitGraph_test.go) runs the Go code on real files and acts as the other program.
-Before every call it stops, reads the disk, and tries each thing that the other program can do, again from every state that this leads to.
-It follows files by identity to see whether any was destroyed.
+Before every call it stops, reads the disk, and tries each thing that the other program can do, and a failure of the call, again from every state that this leads to.
+It keeps its own account of the files, by identity, to see whether any was destroyed. The code under test only gives the name of the next call.
 The result is every state the code can get to, and every step between them, for each combination of operation and system.
 
 `CommitGraph` then compares in both directions.
@@ -192,36 +211,65 @@ The result is every state the code can get to, and every step between them, for 
 With the same starting states, the two graphs are equal, so what holds in all states of the model holds in all states of the Go code.
 The Go test checks the main invariants by itself too, on macOS and Windows, and that a message has the path of everything left under another name.
 
-The rest of what that rests on:
+[TestFmKill](../../mshell/FileManagerKill_test.go) kills a process of its own at each call, also while another program saves files and while the old ones are put back.
+That covers the calls that move a file to the trash, and copies of whole directories.
+Then it deletes `.fm-copy-*` and `.fm-stage-*`, as the user documentation says one can, and requires that everything anyone saved is still on the disk.
+For that, a finished copy gets a `name.fm-old-*` name before an exchange can put the old file there.
 
-- The calls behave as their manuals say, also on a network file system. The missing ones are simulated.
-- A file is identified by device and inode, or volume and file ID. Handles stay open meanwhile, so an ID cannot be reused.
-- Nobody else uses our random names, and a file edited in place gets another size or time.
-  A program that had the old file open and writes to it after the last look writes to a file that is gone.
+### What a file system has to do
+
+| | Linux, local | macOS, APFS | Windows, NTFS | Network drives, WSL |
+| --- | --- | --- | --- | --- |
+| Calls behave as their manuals say | yes | yes | yes | Assumed. A lost reply can report a failure for a call that was done. |
+| Identity of a file | device and inode | device and inode | volume and file ID | As the server gives it. It has to stay the same while we hold the file open. |
+| Changes by another computer | | | | Seen at the next look, if nothing is cached. Do not let two computers change the same names at once. |
+| Overwritten file | trash | trash, under a random name | recycle bin, under a random name. The system asks where there is none. | trash if one can be made at the top of the drive, else beside the new file |
+| Checked by | TestFmCommitGraph and TestFmKill, with real calls. The missing ones are simulated. | the same tests in CI, with a stand-in for the trash | the same | the simulated systems only |
+
+- Handles stay open meanwhile, so an ID cannot be reused.
+- Nobody else uses our random names, but a program can still have the file open.
 - The files in the graph are regular files. `TestFmEntryKinds` covers links, directories and permissions without a second program.
   Without exclusive rename a directory can replace an empty directory that appears at that moment.
 - `changeCase`, for `Foo` to `foo` where these are one name, is outside the graph. `TestFmRenameCase` covers it.
 - The trash of macOS and Windows takes a path. A file saved there just before goes to the trash.
-- A kill is not a power cut. What the disk has after that depends on the file system.
+- A copy reads its source once. A program that writes to the source meanwhile can leave a mix of both in the copy. The source keeps everything.
+- A kill is not a power cut. What the disk has after that depends on the file system, and nothing is synced.
 
 [TestFmCommitTable](../../mshell/FileManagerTrace_test.go) calls [decideCommit](../../mshell/FileManagerCommit.go) on all 16 combinations of cancellation, matching identity, occupancy and permission,
 and the [batch step](../../mshell/FileManagerProtocol.go) on all eight of installation, failure and cancellation.
 `decision_refines` and `batch_step` check these against independent definitions in Rocq.
 `publish_refines` and `batch_refines` prove that a batch of any length completes a prefix of its entries.
 
-[Cut](Cut.tla) separates the identity held during a prompt, an in-flight call, and the result that the UI must account for.
-[CutReplay](CutReplay.tla) checks the accounting step for a changed destination, a newer cut and Escape after publication.
-The rest of this model is checked independently of Go.
+[Cut](Cut.tla) separates the identity held during a prompt, a worker that has yet to start, a call under way, and the result that the UI must account for.
+[TestFmCutGraph](../../mshell/FileManagerEffects_test.go) runs a paste of two cut entries for every order of a replaced destination, a newer cut, Escape and a failed call.
+Each row has when these happened, and what was then on the disk, on the clipboard and in the message.
+[CutReplay](CutReplay.tla) requires every row to be an end of `Cut`, and every end of `Cut` to be a row.
+
+- `Settled`, `NewerSurvives`: a cut leaves the clipboard exactly when its entry moved, and a newer cut stays.
+- `InTime`: Escape before the call starts changes nothing.
+- `Stops`, `Silent`: after an Escape or a failure the second entry stays and the user is told, and without a message everything was done.
+
+| Mistake | What goes wrong |
+| --- | --- |
+| LatePin | The identity is not held during the question, and a new file with the same one is overwritten. |
+| LoseResult | Escape during a finished call leaves the entry on the clipboard. |
+| ByPath | A newer cut of the same path is retired. |
+| IgnoreEscape | The next entry moves after Escape. In Go two checks prevent this: the batch step, and `fmRunJob`, which starts nothing after a cancellation. |
+| Hush | Escape comes too late for the first entry, and nothing says so. |
 
 | Mutation of Go in CI | Test that must reject it |
 | --- | --- |
+| Remove the old file in place of moving it to the trash | TestFmCommitGraph |
+| Remove the second name without a look at the first | TestFmCommitGraph |
+| Put a file back without a look before its other name goes | TestFmCommitGraph |
 | Remove the source by its public name | TestFmCommitGraph |
 | Do not look at the source once it is set aside | TestFmCommitGraph |
 | Ignore that the old file was written to | TestFmCommitGraph |
 | Use a replacing rename in place of a hard link | TestFmCommitGraph |
 | Do not report that the destination has another file | TestFmCommitGraph |
-| Discard a move completed during Escape | TestFmEscapeAfterMove |
-| Retire a newer cut by path alone | TestFmRetireCut |
+| Exchange the old file into a `.fm-copy-*` name | TestFmKill |
+| Discard a move completed during Escape | TestFmCutGraph |
+| Retire a newer cut by path alone | TestFmCutGraph |
 
 | Boundary | Check |
 | --- | --- |
@@ -229,7 +277,7 @@ The rest of this model is checked independently of Go.
 | Confirmed targets | `TestFmReplacedDuringQuestion` replaces an entry, the source or a directory while a question is open. `TestFmReusedID` reuses the inode, on file systems that do that. |
 | Paths and aliases | `TestFmBindingWriteSymlinkParent` compares the binding's target with an ordinary read through a link and `..`. `TestFmCutHardLink` checks that a move between aliases cannot retire a cut. |
 | Partial progress | `TestFmPartialCutAndOtherPane` checks the clipboard snapshot and retirement of completed cuts while another pane edits it. `TestFmCopyTree` checks explicit directory merging. |
-| Trash on Linux | `TestFmTrashElsewhere` and `TestFmTopTrash` check that each file system has its own trash. |
+| Trash | `TestFmTrashElsewhere` and `TestFmTopTrash` check that each file system on Linux has its own trash, `TestFmTrashReplaced` that a replaced file can be restored, and `TestFmNoTrash` that a batch goes on without one. |
 | Terminal | `TestFmFrameReceipt` checks coalescing and failed writes. `TestFmLeftoverReceipt` checks that a warning with two paths reaches the screen. |
 
 An interrupted batch can leave completed entries in place, and a merge publishes its children one by one.

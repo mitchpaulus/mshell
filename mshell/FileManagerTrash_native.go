@@ -19,3 +19,8 @@ func fmTrash(ctx context.Context, path string, expected os.FileInfo) error {
 	}
 	return TrashFile(path)
 }
+
+// The old entry of an overwrite. Its name in the trash is the random one.
+func fmTrashOld(ctx context.Context, path, _ string, expected os.FileInfo) error {
+	return fmTrash(ctx, path, expected)
+}

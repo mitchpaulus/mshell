@@ -3,22 +3,28 @@ EXTENDS Commit
 \* Look and then use a rename that replaces.
 CheckThenRename ==
     /\ pc = "moveLink" /\ Go("dstF") /\ dst' = src /\ src' = None
-    /\ lost' = (lost \/ Destroys(dst, {src, held, spare})) /\ UNCHANGED <<held, spare, away>>
+    /\ lost' = (lost \/ Destroys(dst, {src, held, spare})) /\ UNCHANGED <<held, spare, trash, theirs>>
 \* Remove the source by its public name after looking at it.
 DeleteInPlace == "unlinkS"
-\* Set the source aside but remove it without a look.
+\* Remove the old file after a look, in place of moving it to the trash.
+UnlinkOld == Unlink("trashSpare", spare, {src, dst, held}, "ok") /\ UNCHANGED <<src, dst, held>>
+\* Set the source aside but take it away without a look.
 BlindRetire ==
-    /\ pc = "retire" /\ UNCHANGED <<dst, held, away, lost>>
-    /\ spare' = src /\ src' = None /\ Go(IF src = None THEN Finish ELSE "dropSpare")
+    /\ pc = "retired" /\ UNCHANGED <<disk, theirs, lost>> /\ Go(IF Swapped THEN "trashSpare" ELSE "dropSpare")
+\* Remove the second name of the chosen file without a look at the first.
+DropUnseen ==
+    /\ pc = "retired" /\ UNCHANGED <<disk, theirs, lost>>
+    /\ Go(IF Swapped THEN IF spare \in Old THEN "trashSpare" ELSE "backS"
+          ELSE IF spare = "chosen" THEN "dropSpare" ELSE "putS")
 \* Keep going without a word when the newcomer cannot be put back.
 SilentSpare ==
-    /\ pc = "putS" /\ UNCHANGED <<disk>> /\ Go(Finish)
+    /\ pc = "putS" /\ UNCHANGED <<disk, theirs, lost>> /\ Go(Finish)
 \* Say that nothing was moved once the swap is undone.
 TrustUndo ==
-    /\ pc = "unswap" /\ Go("retry") /\ UNCHANGED <<held, spare, away, lost>>
-    /\ IF None \in {src, dst} THEN UNCHANGED <<src, dst>> ELSE src' = dst /\ dst' = src
+    /\ pc = "unswap"
+    /\ IF None \in {src, dst} THEN Go("retry") /\ UNCHANGED <<disk, theirs, lost>> ELSE Exchange("retry")
 \* Take the source first, as with a private directory.
 HideSource ==
     /\ pc = "move" /\ spare' = src /\ src' = None /\ Go("dstF")
-    /\ UNCHANGED <<dst, held, away, lost>>
+    /\ UNCHANGED <<dst, held, trash, theirs, lost>>
 =============================================================================

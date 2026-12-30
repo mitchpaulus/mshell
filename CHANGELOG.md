@@ -160,7 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `['cp' from to]`, `[...rest '--help']`, `[["num" a] ["op" "+"] ["num" b]]`, `{ 'cmd': 'move', 'to': [x y] }`.
 - The file manager follows changes to the directory shown, and to the folder previewed, as they happen. Listings, sizes and previews load in the background.
   Press Escape to cancel a batch. A move already in progress settles before the next command, and a completed move leaves any newer cut of the same path alone.
-  Rename, paste and overwrite never destroy a file that another program saves at the same moment, and name every path to check if one did.
+  Overwriting a file puts the old one in the trash. Without a trash it stays beside the new one, and a message names it.
+  Rename, paste and overwrite do not remove a file that another program saves at the same moment, and name every path to check if one did.
   On Linux, an entry on another filesystem goes to the trash of that filesystem instead of being copied.
   On Windows, the system asks before trash deletes something for good, such as on a drive without a recycle bin.
   Close older file managers before upgrading because they cannot read newly saved cuts.
