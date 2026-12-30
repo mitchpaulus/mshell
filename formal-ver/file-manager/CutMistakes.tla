@@ -5,6 +5,8 @@ LoseResult == when.call \in {"moved", "unsure"} /\ clip = "first" /\ ~Escaped
 \* Take any failure for an entry that stayed.
 KeepUnsure == when.call = "moved" /\ clip = "first"
 ByPath == committed
-IgnoreEscape == when.call = "moved"
-Hush == IF when.call = "moved" THEN "nothing" ELSE "failure"
+IgnoreEscape == when.end \in Fine
+\* Go on after a failure that came once the entry had moved.
+IgnoreFailure == when.call = "moved" /\ ~Escaped
+Hush == IF when.end \in Fine THEN "nothing" ELSE "failure"
 ===========================================================================

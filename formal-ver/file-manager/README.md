@@ -6,6 +6,7 @@
 - [Replay.tla](Replay.tla) checks observed Go transitions against `FileOps`.
 - [Commit.tla](Commit.tla): putting one entry under its final name while other programs change the same names.
 - [CommitGraph.tla](CommitGraph.tla) checks that the Go code and `Commit` have the same states and steps.
+- [Outcomes.tla](Outcomes.tla): the ways in which putting an entry under its name can end. `Commit` ends in exactly these, and `Cut` starts from them.
 - [Commit.v](Commit.v) checks the compiled decision and batch step for all inputs, and proves a prefix property for batches of any length, given what the filesystem calls say of each entry.
 - [Cut.tla](Cut.tla) checks identity lifetime, cancellation, retirement of a particular cut, and what the user is told.
 - [CutReplay.tla](CutReplay.tla) checks that the Go code and `Cut` end in the same ways for every order of events.
@@ -26,7 +27,7 @@ No generated inputs are kept in the repository.
 Then it swaps in each wrong step from the corresponding `*Mistakes.tla` module and requires the specified property to fail.
 Run `./check-proof.sh` with Go and Coq (`coqc`) or Rocq (set `ROCQBIN` to its bin directory).
 It regenerates the table and compiles the proof.
-Run [check-mutations.sh](check-mutations.sh) to temporarily substitute fifteen faulty Go implementations through overlays.
+Run [check-mutations.sh](check-mutations.sh) to temporarily substitute nineteen faulty Go implementations through overlays.
 The script requires the named regression test and the expected assertion to fail for each change.
 With `--proof`, as run in CI, the script also requires Rocq to reject the changed batch step.
 The Tests workflow runs all three scripts and the Linux race tests.
@@ -176,18 +177,25 @@ Without a trash, the old file stays under its random name, the batch goes on, an
 `Commit` has one step for each of those calls, of the same name as in Go, and no bound on what the other program does.
 The other program can remove, rename and replace files without keeping a copy, write to the old file through its name,
 write to it through a handle while it only has a random name, and do that without a change of size or time.
+It can give the chosen or the old file a second name with a hard link, and it can move the chosen file away and back later.
 Every call can also fail, before it did its work or after, as when a network drive loses the reply.
 
 An error therefore never tells what became of the entry.
 Whoever moves one returns that separately, as `fmOutcome`: it stayed, it moved, or this is unsure.
-Only a look at the disk makes it one of the first two, and unsure is what a path that forgets to say gets.
+It is what a look at both names saw: at the old one only, at the new one only, or anything else.
+`settle` does this after every call that can move the entry, and nothing else sets the outcome.
+It does not say who moved the entry, since no look can tell that.
+With both names nobody knows whose the second one is, so it is unsure, both names stay and the user is told.
+Only after a hard link that had a reply do we take away the first name.
 Two callers depend on it. A paste keeps a cut on the clipboard only if the entry stayed, and the Linux trash removes its `.trashinfo` only then.
 
 - `NoLoss`: we destroy no file that someone still wants. That leaves the old file of a `writeFile`, our own copy, and a second name right after a look at the first.
 - `Quiet`: unless the message says so, no file was left under another name, and nothing but the old file went to the trash. `retry` stands for a message that nothing was moved.
 - `Kept`, and `Named` with nobody else around: the chosen file exists until another program destroys it, under one of its two names.
   Invariants hold in every state, so also in the one that a kill leaves.
-- `Honest`: when we say that the chosen file stayed, no name has a file that our calls put there. No message means that it moved.
+- `Honest`: when we say that the chosen file stayed, no name has a file that our calls put there.
+  When we say that it moved, we gave it the new name or another program took the old one. No message means that it moved.
+  The outcome and the message together are one of `Outcomes`.
 - `Exact`: with no other program around, what we say is so, whichever calls fail.
 - `NoGap`: with an exchange, the destination always holds the old or the new file.
 - `Works`, `Ending`: undisturbed it succeeds and the old file is in the trash, and it always ends.
@@ -203,22 +211,31 @@ Two callers depend on it. A paste keeps a cut on the clipboard only if the entry
 | TrustUndo | Files saved around an undone exchange are exchanged too, and the message says that nothing was moved. |
 | BlindLook | The file moved but the look after that fails, and we say that it stayed. The next paste of the cut moves the old file, and the trash forgets where a file came from. |
 | TrustError | The same, after a call that did its work and returned an error. |
+| SeenIsMoved | Another program links the chosen file to the new name. Our rename fails, we see the file there and say that it moved. |
+| AnyLink | The same where a hard link stands in for a rename, and then the first name is removed too. |
 | HideSource | A kill leaves the chosen file only under a random name, as with the private directory used before. |
 
 An earlier version of this model moved whatever the other program replaced to a safe place, and had no writes through a handle.
 `UnlinkOld` and `DropUnseen` were then in the Go code, and every check passed.
 A later version had looks that fail, but no property of what we then say, and `Cut` assumed that a failed call moved nothing.
 `BlindLook` was then in the Go code, and every check passed.
+The next one had no hard links by another program, and `Cut` had no failure after a move.
+`SeenIsMoved` and `AnyLink` were then in the Go code, `IgnoreFailure` was in `Cut` though not in Go, and every check passed.
+
+Each time the Go code concluded something that it had not seen, and the model left out what would have shown it.
+So the outcome now is only what was seen, and the parts share `Outcomes` in place of each having its own idea of the other.
 
 ### Go and the model are the same graph
 
 [TestFmCommitGraph](../../mshell/FileManagerCommitGraph_test.go) runs the Go code on real files and acts as the other program.
 Before every call it stops, reads the disk, and tries each thing that the other program can do, and a failure of the call, again from every state that this leads to.
+Without `FM_MODEL_DIR`, as in an ordinary `go test`, nobody moves the chosen file away and back, which saves half of the states.
 It keeps its own account of the files, by identity, to see whether any was destroyed. The code under test only gives the name of the next call, and what it says became of the entry, which is what `Honest` checks.
 The result is every state the code can get to, and every step between them, for each combination of operation and system.
 
 `CommitGraph` then compares in both directions.
 `GoIsAllowed` requires each step that Go took to be one of the model, and `GoDoesAll` requires each step of the model to be one that Go took.
+It also requires the ends of all these states to be exactly those of `Outcomes`.
 With the same starting states, the two graphs are equal, so what holds in all states of the model holds in all states of the Go code.
 The Go test checks the main invariants by itself too, on macOS and Windows, and that a message has the path of everything left under another name.
 
@@ -226,6 +243,17 @@ The Go test checks the main invariants by itself too, on macOS and Windows, and 
 That covers the calls that move a file to the trash, and copies of whole directories.
 Then it deletes `.fm-copy-*` and `.fm-stage-*`, as the user documentation says one can, and requires that everything anyone saved is still on the disk.
 For that, a finished copy gets a `name.fm-old-*` name before an exchange can put the old file there.
+
+### What is promised when
+
+| What happens | What still holds |
+| --- | --- |
+| Another program changes the names or the contents meanwhile | Everything above. |
+| A call fails, or did its work and says that it failed | Everything above. |
+| The file manager is killed | No file is lost. One can be under a random name, and nobody is told. The cut can still be on the clipboard, also when the entry moved or the old one is now at its name. |
+| A network drive goes away | No file is lost by us. The outcome is unsure, the cut leaves the clipboard, and the message has the names. |
+| Another computer changes the same names on a network drive | Nothing, if either computer keeps old answers. |
+| Power cut | Nothing. Nothing is synced. |
 
 ### What a file system has to do
 
@@ -239,6 +267,10 @@ For that, a finished copy gets a `name.fm-old-*` name before an exchange can put
 
 - Handles stay open meanwhile, so an ID cannot be reused.
 - Nobody else uses our random names, but a program can still have the file open.
+- The directories of both names are held open, and checked against those that the user saw. On Linux and macOS the calls are relative to them, so another directory at the same path does not matter. On Windows they take paths, but there a directory with an open entry in it cannot be renamed.
+- Another program can also put a link or a directory at a name. The graph has only files there. All that the code compares is identity, and no call follows a link.
+- A write to the chosen file through a handle makes no difference to a move, which never reads it.
+- Another program moves only the chosen file away and back, and only from the source.
 - The files in the graph are regular files. `TestFmEntryKinds` covers links, directories and permissions without a second program.
   Without exclusive rename a directory can replace an empty directory that appears at that moment.
 - `changeCase`, for `Foo` to `foo` where these are one name, is outside the graph. `TestFmRenameCase` covers it.
@@ -254,7 +286,7 @@ and that the cuts that leave the clipboard are the same ones, and at most one mo
 They take what the calls say of an entry as given. That this is true is `Honest` and `Exact`.
 
 [Cut](Cut.tla) separates the identity held during a prompt, a worker that has yet to start, a call under way, and the result that the UI must account for.
-[TestFmCutGraph](../../mshell/FileManagerEffects_test.go) runs a paste of two cut entries for every order of a replaced destination, a newer cut, Escape and a call that fails or gets no answer.
+[TestFmCutGraph](../../mshell/FileManagerEffects_test.go) runs a paste of two cut entries for every order of a replaced destination, a newer cut and Escape, with calls that end in each way of `Outcomes`.
 Each row has when these happened, and what was then on the disk, on the clipboard and in the message.
 [CutReplay](CutReplay.tla) requires every row to be an end of `Cut`, and every end of `Cut` to be a row.
 
@@ -268,6 +300,7 @@ Each row has when these happened, and what was then on the disk, on the clipboar
 | LoseResult | Escape during a finished call leaves the entry on the clipboard. |
 | KeepUnsure | A cut stays although its entry may have moved, and the next paste moves whatever has its name. |
 | ByPath | A newer cut of the same path is retired. |
+| IgnoreFailure | The entry moved, but what it left behind could not be taken away. The next entry moves all the same. |
 | IgnoreEscape | The next entry moves after Escape. In Go two checks prevent this: the batch step, and `fmRunJob`, which starts nothing after a cancellation. |
 | Hush | Escape comes too late for the first entry, and nothing says so. |
 
@@ -280,9 +313,13 @@ Each row has when these happened, and what was then on the disk, on the clipboar
 | Do not look at the source once it is set aside | TestFmCommitGraph |
 | Ignore that the old file was written to | TestFmCommitGraph |
 | Use a replacing rename in place of a hard link | TestFmCommitGraph |
-| Do not report that the destination has another file | TestFmCommitGraph |
 | Say that the entry stayed after a look that failed | TestFmCommitGraph |
 | Say that the entry stayed after any error | TestFmCommitGraph |
+| Say that the entry moved when it has both names | TestFmCommitGraph |
+| Take any second name for a link of our own | TestFmCommitGraph |
+| Say that nothing was moved without a look at the destination | TestFmCommitGraph |
+| Go on with a batch after a failure that came once the entry had moved | TestFmCutGraph |
+| Say that a cut is already in place without a look | TestFmCutInPlace |
 | Keep a cut on the clipboard when it is unsure whether it moved | TestFmFaults |
 | Remove the `.trashinfo` when it is unsure whether the entry is in the trash | TestFmFaults |
 | Exchange the old file into a `.fm-copy-*` name | TestFmKill |
@@ -291,7 +328,10 @@ Each row has when these happened, and what was then on the disk, on the clipboar
 
 ### The parts together
 
-`Commit` ends with what we say of the entry, and `Cut` and `Commit.v` start from that. Each is checked by itself.
+`Commit` ends with what we say of the entry and the message, and `Cut` starts from that. Both use `Outcomes`:
+`Honest` allows `Commit` no other end, `CommitGraph` requires that the Go code gets to each one, and `CutReplay` that a real paste does.
+`Commit.v` has any combination of an outcome, a failure and a cancellation, so it does not depend on which ones occur.
+That the trash keeps what it needs is only tested.
 [TestFmFaults](../../mshell/FileManagerFaults_test.go) checks the whole: it pastes, trashes and renames as a user does, on real files, with the real trash on Linux.
 It lets each call fail in turn, also those that move a replaced file to the trash. The call fails before or after its work, and then the drive works again or stays gone.
 At the end the disk, the trash, the clipboard and the message have to fit together:
@@ -306,8 +346,8 @@ It has one failure per run and no other program. `TestFmCommitGraph` has all ord
 | --- | --- | --- | --- | --- |
 | No file is destroyed that someone wants | `NoLoss`, `Kept` | `fmPublication` | `CommitGraph`, both ways | UnlinkOld, DropUnseen, ReplaceOnMove |
 | The user hears of every file left elsewhere | `Quiet` | `strange`, `leftover`, `putBack` | `CommitGraph`, TestFmFaults | SilentMismatch, IgnoreWrites |
-| What we say of an entry is so | `Honest`, `Exact` | `carry`, `arrived` | `CommitGraph`, both ways | BlindLook, TrustError |
-| While the file manager runs, the next paste of a cut never moves a file that we put there | `Settled` | `fmBatchStep`, `clipboardPaste` | `CutReplay`, `batch_step`, TestFmFaults | KeepUnsure, DropCompletion |
+| What we say of an entry is so | `Honest`, `Exact` | `settle` | `CommitGraph`, both ways | BlindLook, TrustError, SeenIsMoved, AnyLink |
+| While the file manager runs, the next paste of a cut never moves a file that we put there | `Settled` | `fmBatchStep`, `clipboardPaste` | `CutReplay`, `batch_step`, TestFmFaults | KeepUnsure, DropCompletion, IgnoreFailure |
 | A file in the trash can be restored | None. Only tested. | `trashInto` | TestFmFaults, TestFmTrashReplaced | DropMetadata |
 | A kill loses nothing | `Kept` in every state | `stage`, `fmPublication` | TestFmKill | KeepCopyName |
 

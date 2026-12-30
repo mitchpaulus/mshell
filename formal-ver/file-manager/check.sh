@@ -9,14 +9,16 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
-(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitGraph|CutGraph|Faults|Kill|EntryKinds|RenameCase|FileOpsTraces|EscapeBeforeMutation|ReusedID|RetireCut|NoTrash|TrashReplaced|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitGraph|CutGraph|CutInPlace|Faults|Kill|EntryKinds|RenameCase|FileOpsTraces|EscapeBeforeMutation|ReusedID|RetireCut|NoTrash|TrashReplaced|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log. TLC unpacks its own modules into the
 # temporary directory, so runs at the same time need one each.
 tlc() {
     mkdir "$1.tmp"
-    java -Djava.io.tmpdir="$PWD/$1.tmp" -XX:+UseSerialGC -Xmx500m -jar "$jar" -workers 1 -metadir "$1.states" \
+    heap=500m
+    if [ "$2" = CommitGraph ]; then heap=1500m; fi # it has every state in a table
+    java -Djava.io.tmpdir="$PWD/$1.tmp" -XX:+UseSerialGC -Xmx$heap -jar "$jar" -workers 1 -metadir "$1.states" \
         -config "$1.cfg" "$2" > "$1.log" 2>&1
 }
 
@@ -79,11 +81,13 @@ model GoDoesAll CommitGraph & pids="$pids $!"
 mistake CommitMistakes MoveLink CheckThenRename INVARIANT NoLoss & pids="$pids $!"
 mistake CommitMistakes Retire DeleteInPlace INVARIANT NoLoss & pids="$pids $!"
 mistake CommitMistakes TrashSpare UnlinkOld INVARIANT NoLoss & pids="$pids $!"
-mistake CommitMistakes Retired DropUnseen INVARIANT NoLoss & pids="$pids $!"
-mistake CommitMistakes Retired BlindRetire INVARIANT Quiet & pids="$pids $!"
+mistake CommitMistakes LookSpare DropUnseen INVARIANT NoLoss & pids="$pids $!"
+mistake CommitMistakes LookSpare BlindRetire INVARIANT Quiet & pids="$pids $!"
 mistake CommitMistakes PutS SilentSpare INVARIANT Quiet & pids="$pids $!"
 mistake CommitMistakes Unswap TrustUndo INVARIANT Quiet & pids="$pids $!"
 mistake CommitMistakes Move HideSource INVARIANT Named FALSE FALSE & pids="$pids $!"
+mistake CommitMistakes Twice SeenIsMoved INVARIANT Honest TRUE FALSE & pids="$pids $!"
+mistake CommitMistakes Ours AnyLink INVARIANT Honest TRUE FALSE & pids="$pids $!"
 mistake CommitMistakes Unseen BlindLook INVARIANT Honest FALSE & pids="$pids $!"
 mistake CommitMistakes Unanswered TrustError INVARIANT Honest FALSE & pids="$pids $!"
 finish
@@ -96,6 +100,7 @@ mistake CutMistakes Retire LoseResult INVARIANT Settled & pids="$pids $!"
 mistake CutMistakes Retire KeepUnsure INVARIANT Settled & pids="$pids $!"
 mistake CutMistakes Retire ByPath PROPERTY NewerSurvives & pids="$pids $!"
 mistake CutMistakes More IgnoreEscape INVARIANT Stops & pids="$pids $!"
+mistake CutMistakes More IgnoreFailure INVARIANT Stops & pids="$pids $!"
 mistake CutMistakes Tell Hush INVARIANT Stops & pids="$pids $!"
 finish
 

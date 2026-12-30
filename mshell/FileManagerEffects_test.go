@@ -50,17 +50,18 @@ func TestFmRetireCut(t *testing.T) {
 }
 
 // TestFmCutGraph pastes a cut of two entries, the first over an existing one.
-// Another program replaces that one, the entry is cut again, Escape comes, the
-// call fails or nobody can tell whether it did, in every order there is. A row has what happened in which
-// phase of formal-ver/file-manager/Cut.tla, and the disk, the clipboard and
-// the message at the end. check.sh compares the rows with the model.
+// Another program replaces that one, the entry is cut again, Escape comes, and
+// the calls end in each way of Outcomes.tla, in every order there is. A row has
+// what happened in which phase of formal-ver/file-manager/Cut.tla, and the
+// disk, the clipboard and the message at the end. check.sh compares the rows
+// with the model.
 func TestFmCutGraph(t *testing.T) {
 	phases := []string{"no", "prompt", "ready", "call", "result"}
 	rows := map[string]bool{}
 	for i := range 2 * 2 * len(phases) * len(phases) {
 		replaced, escapeFirst := i&1 != 0, i&2 != 0
 		recut, escape := phases[i/4%len(phases)], phases[i/4/len(phases)]
-		for _, fails := range []string{"", "swap", "swap and drive", "drive"} {
+		for _, fails := range []string{"", "swap", "swap and drive", "drive", "wrong", "retire", "trash"} {
 			if row := cutRow(t, replaced, escapeFirst, fails, recut, escape); row != "" {
 				rows[row] = true
 			}
@@ -78,17 +79,18 @@ func TestFmCutGraph(t *testing.T) {
 
 // cutRow is one such paste, or "" if it ended before all of that happened.
 // fails is the call that does. The drive is gone before the entry moves, or
-// after that but before anyone has seen it.
+// after that but before anyone has seen it. With wrong, another program
+// replaces the old entry when nothing but the swap itself can tell.
 func cutRow(t *testing.T, replaced, escapeFirst bool, fails, recut, escape string) string {
 	fm := fmTestManager(t, "", "report")
 	dir := t.TempDir()
 	src, later := fmTestFile(t, dir, "report", "chosen"), fmTestFile(t, dir, "later", "queued")
 	chosen, dst := fmTestInfo(t, src), filepath.Join(fm.currentDir, "report")
 	fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src, later}})
-	first := fm.share.contents.cutIDs[src]
+	id := fm.share.contents.cutIDs[src]
 	fmTestInputChunks(t, fm)
 
-	happened := map[string]string{"recut": "no", "escape": "no", "call": "no"}
+	happened := map[string]string{"recut": "no", "escape": "no"}
 	// events are those of a phase, each on the UI goroutine. One that types
 	// something returns that.
 	events := func(phase string) (list []func() string) {
@@ -147,30 +149,36 @@ func cutRow(t *testing.T, replaced, escapeFirst bool, fails, recut, escape strin
 			}
 		}
 	}
+	var first *fmPublication
+	settled, failed := false, fails == ""
 	fm.publishing = func(p *fmPublication) {
 		if p.src != src {
 			return
 		}
+		first = p
 		hold("ready")
 		gone := false
 		p.before = func(step string) error {
-			switch {
-			case gone:
-				return os.ErrPermission
-			case step == "src1":
+			if step == "src1" {
 				hold("call")
-			case step == "swap" && fails == "swap":
-				happened["call"] = "stayed"
+			}
+			if fails == "wrong" && step == "swap" {
+				if err := os.Rename(dst, dst+".away"); err != nil {
+					t.Fatal(err)
+				}
+				fmTestFile(t, fm.currentDir, "report", "newcomer")
+			}
+			looks := step == "swapSrc" || step == "moveSrc" || step == "linkedSrc"
+			fail := gone || fails == "drive" && looks || strings.HasPrefix(fails, "swap") && step == "swap" ||
+				fails == "retire" && step == "retire" || fails == "trash" && strings.HasPrefix(step, "trash")
+			failed = failed || fail || step == "unswap"
+			if !settled && (looks || fail) { // the call has done what it does
+				settled = true
 				hold("result")
+			}
+			if fail {
+				gone = strings.HasSuffix(fails, "drive")
 				return os.ErrPermission
-			case step == "swap" && fails == "swap and drive", slices.Contains([]string{"dst2", "dstF", "linked"}, step) && fails == "drive":
-				happened["call"] = "unsure"
-				hold("result")
-				gone = true
-				return os.ErrPermission
-			case step == "dst2" || step == "dstF" || step == "linked": // it is in place
-				happened["call"] = "moved"
-				hold("result")
 			}
 			return nil
 		}
@@ -181,8 +189,18 @@ func cutRow(t *testing.T, replaced, escapeFirst bool, fails, recut, escape strin
 		time.Sleep(100 * time.Microsecond) // a worker that was left behind
 	}
 	finishTestListing(fm)
-	if happened["recut"] != recut || happened["escape"] != escape || fails != "" && happened["call"] == "no" {
+	if happened["recut"] != recut || happened["escape"] != escape || !failed {
 		return ""
+	}
+	call, end := "no", "no"
+	if settled {
+		// Take both from the code under test. The model says which go together.
+		call, end = fmFates[first.outcome], "ok"
+		if strings.Contains(fm.statusMsg, "No trash could take") {
+			end = "kept"
+		} else if fm.failure != nil && !strings.Contains(fm.statusMsg, "finished before cancellation") {
+			end = commitEnd(fm.statusMsg)
+		}
 	}
 
 	committed := sameEntry(dst, chosen)
@@ -193,7 +211,7 @@ func cutRow(t *testing.T, replaced, escapeFirst bool, fails, recut, escape strin
 	clip, rest, told := "empty", "left", "nothing"
 	if contents.clipboard.cut.has(src) {
 		clip = "first"
-		if contents.cutIDs[src] != first {
+		if contents.cutIDs[src] != id {
 			clip = "new"
 		}
 	}
@@ -206,14 +224,14 @@ func cutRow(t *testing.T, replaced, escapeFirst bool, fails, recut, escape strin
 	if fm.failure != nil {
 		told = "failure"
 	}
-	row := fmt.Sprintf("<<%s, %q, %q, %q, %s, %q, %q, %q>>", tlaBool(replaced),
-		recut, escape, happened["call"], tlaBool(committed), clip, rest, told)
+	row := fmt.Sprintf("<<%s, %q, %q, %q, %q, %s, %q, %q, %q>>", tlaBool(replaced),
+		recut, escape, call, end, tlaBool(committed), clip, rest, told)
 	// The main promises, for systems and test runs without the model.
-	if clip == "empty" && !committed && happened["call"] != "unsure" || clip == "first" && (committed || happened["call"] == "unsure") {
+	if clip == "empty" && !committed && call != "unsure" || clip == "first" && (committed || call == "unsure") {
 		t.Fatal("wrong cut list", row)
 	} else if (clip == "new") != (recut != "no") {
 		t.Fatal("retired a newer cut", row)
-	} else if (rest == "moved" || told == "nothing") && (!committed || escape != "no") {
+	} else if (rest == "moved" || told == "nothing") && (!committed || escape != "no" || end == "report") {
 		t.Fatal("did not stop, or did not say so", row)
 	}
 	return row

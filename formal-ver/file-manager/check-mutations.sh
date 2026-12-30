@@ -6,7 +6,7 @@ cd "$(dirname "$0")/../../mshell"
 proof=${1:-}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-go test -count=1 -run '^TestFm(CommitGraph|CutGraph|Faults|Kill)$'
+go test -count=1 -run '^TestFm(CommitGraph|CutGraph|CutInPlace|Faults|Kill)$'
 
 # mutate NAME TEST FILE SED MESSAGE: with FILE changed by SED, TEST fails with
 # MESSAGE.
@@ -19,7 +19,7 @@ mutate() {
         return 1
     fi
     printf '{"Replace":{"%s":"%s/%s.go"}}\n' "$3" "$tmp" "$name" > "$tmp/$name.json"
-    if go test -overlay="$tmp/$name.json" -vet=off -timeout=60s -count=1 -run "^$test$" > "$tmp/$name.log" 2>&1 ||
+    if go test -overlay="$tmp/$name.json" -vet=off -timeout=180s -count=1 -run "^$test$" > "$tmp/$name.log" 2>&1 ||
         ! grep -q "^--- FAIL: $test " "$tmp/$name.log" ||
         ! grep -q "$5" "$tmp/$name.log"; then
         cat "$tmp/$name.log"
@@ -51,7 +51,7 @@ claim='wrong about what became of the entry'
 mutate UnlinkOld TestFmCommitGraph FileManagerCommit.go \
     '/^func (p \*fmPublication) toTrash/,/^}/s/old, err = p\.trash(ctx, path, p\.dst, p\.old)/_ = ctx; old, err = fmMoved, os.Remove(path)/' "$lost" & pids="$pids $!"
 mutate DropUnseen TestFmCommitGraph FileManagerCommit.go \
-    's/if err := p\.arrived("still"); err != nil {/if err := error(nil); err != nil {/' "$lost" & pids="$pids $!"
+    's/if err := p\.look("still", p\.dir, p\.dst, p\.chosen); err != nil {/if err := error(nil); err != nil {/' "$lost" & pids="$pids $!"
 mutate KeepCopyName TestFmKill FileManagerCommit.go \
     's/if err == nil && d\.replace != nil {/if false {/' "$gone" & pids="$pids $!"
 finish
@@ -67,7 +67,7 @@ mutate IgnoreWrites TestFmCommitGraph FileManagerCommit.go \
 mutate ReplaceOnMove TestFmCommitGraph FileManagerCommit_unix.go \
     's/unix\.Linkat(\(.*\), 0)/unix.Renameat(\1)/' "$lost" & pids="$pids $!"
 mutate SilentMismatch TestFmCommitGraph FileManagerCommit.go \
-    '/"dstF"/,/}/s/return p\.strange(err)/return p.finish()/' "$moved" & pids="$pids $!"
+    's/p\.outcome == fmStayed && (p\.staged || asLeft)/p.outcome == fmStayed/' "$moved" & pids="$pids $!"
 finish
 mutate DropCompletion TestFmCutGraph FileManagerProtocol.go \
     's/return outcome != fmStayed,/return outcome != fmStayed \&\& !cancelled,/' \
@@ -76,13 +76,22 @@ mutate RetireByPath TestFmCutGraph FileManagerProtocol.go \
     's/return current == completed/return true/' \
     'retired a newer cut' & pids="$pids $!"
 mutate BlindLook TestFmCommitGraph FileManagerCommit.go \
-    '/^func (p \*fmPublication) arrived/,/^}/s/fmUnsure/fmStayed/' "$claim" & pids="$pids $!"
+    '/^func (p \*fmPublication) settle/,/^}/s/fmUnsure/fmStayed/' "$claim" & pids="$pids $!"
 finish
 mutate TrustError TestFmCommitGraph FileManagerCommit.go \
-    's/^\tinfo, seen := p\.see(step+"Dst".*/\tif p.outcome = fmStayed; true {\n\t\treturn err\n\t}\n&/' "$claim" & pids="$pids $!"
+    's/^\tif seen := p\.settle(step);.*/\tif err != nil {\n\t\tp.outcome = fmStayed\n\t\treturn true, err\n\t}\n&/' "$claim" & pids="$pids $!"
 mutate KeepUnsure TestFmFaults FileManagerProtocol.go \
     's/return outcome != fmStayed,/return outcome == fmMoved,/' 'the next paste moves' & pids="$pids $!"
 mutate DropMetadata TestFmFaults Trash_linux.go \
     's/outcome == fmStayed {/outcome != fmMoved {/' 'cannot be restored from the trash' & pids="$pids $!"
+finish
+mutate SeenIsMoved TestFmCommitGraph FileManagerCommit.go \
+    's/case there && !still:/case there:/' "$claim" & pids="$pids $!"
+mutate AnyLink TestFmCommitGraph FileManagerCommit.go \
+    's/if p\.settle("moveLink") == nil {/if p.settle("moveLink") == nil || p.twice() \&\& p.retire(p.chosen) == nil \&\& p.settle("unlinked") == nil {/' "$claim" & pids="$pids $!"
+mutate IgnoreFailure TestFmCutGraph FileManagerProtocol.go \
+    's/count \&\& !failed/count/' 'did not stop' & pids="$pids $!"
+mutate UnseenInPlace TestFmCutInPlace FileManager.go \
+    's/^\tversion := src == dest\.path$/&\n\tif version \&\& move {\n\t\treturn fmMoved\n\t}/' 'status "", still cut false' & pids="$pids $!"
 finish
 exit "$status"

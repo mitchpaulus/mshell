@@ -2,7 +2,7 @@
 EXTENDS Commit
 \* Look and then use a rename that replaces.
 CheckThenRename ==
-    /\ pc = "moveLink" /\ src # None /\ Go("dstF") /\ dst' = src /\ src' = None
+    /\ pc = "moveLink" /\ src # None /\ Go("linkedSrc") /\ dst' = src /\ src' = None
     /\ lost' = (lost \/ Destroys(dst, {src, held, spare})) /\ UNCHANGED <<held, spare, trash, theirs>>
 \* Remove the source by its public name after looking at it.
 DeleteInPlace == "unlinkS"
@@ -18,22 +18,26 @@ DropUnseen ==
           ELSE IF spare = "chosen" THEN "dropSpare" ELSE "putS")
 \* Keep going without a word when the newcomer cannot be put back.
 SilentSpare ==
-    /\ pc = "putS" /\ UNCHANGED <<disk, theirs, lost>> /\ Go(Finish)
+    /\ pc = "putS" /\ UNCHANGED <<disk, theirs, lost>> /\ Go(Retired)
 \* Say that nothing was moved once the swap is undone.
 TrustUndo ==
     /\ pc = "unswap"
     /\ IF ~swap \/ None \in {src, dst} THEN Go("retry") /\ UNCHANGED <<disk, theirs, lost>> ELSE Exchange("retry")
+\* Take the chosen file at the destination for one that we moved there, though
+\* another program can have linked it.
+SeenIsMoved == "moved"
+\* The same where a link stands in for a rename, and then remove the first name.
+AnyLink == {"linked", "moveLink"}
 \* Take a look that failed for one that saw that the file did not arrive.
 BlindLook == "stayed"
 \* Take an error for a call that did nothing.
 TrustError ==
-    CASE pc \in {"swap", "move", "moveLink"} -> Refused("stayed")
+    CASE pc \in Shifts -> Refused("stayed")
       [] pc = "aside" -> "retry"
-      [] pc = "unswap" -> "src3"
       [] pc = "retire" -> "retireErr"
       [] OTHER -> "report"
 \* Take the source first, as with a private directory.
 HideSource ==
-    /\ pc = "move" /\ spare' = src /\ src' = None /\ Go("dstF")
+    /\ pc = "move" /\ spare' = src /\ src' = None /\ Go("moveSrc")
     /\ UNCHANGED <<dst, held, trash, theirs, lost>>
 =============================================================================

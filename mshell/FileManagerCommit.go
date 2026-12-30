@@ -192,12 +192,15 @@ func fmStartMutation(ctx interface{ Err() error }) error {
 // does not: one can come before the entry moved, after it, or from the look
 // that was to find out. So whoever moves an entry returns both, and only
 // fmStayed allows to act as if nothing happened.
+//
+// It is what a look at both names saw, and no conclusion about who did it:
+// another program can move the entry too, or give it a second name.
 type fmOutcome uint8
 
 const (
-	fmUnsure fmOutcome = iota // also what a path that forgets to say gets
-	fmStayed                  // we did not move it, or it was seen back at its old name
-	fmMoved                   // it was seen at its new name
+	fmUnsure fmOutcome = iota // anything else, also what a path that forgets to say gets
+	fmStayed                  // at its old name, and not at its new one
+	fmMoved                   // at its new name, and not at its old one
 )
 
 // A fmTrashFunc moves the entry at path to the trash, to be restored to
@@ -219,7 +222,9 @@ var fmTestTrash fmTrashFunc // what tests overwrite must not fill the user's tra
 // then replaces the entry in its new place, as it can after any rename.
 //
 // Any call can fail, also after it did its work, as when a network drive
-// loses the reply. outcome only changes with what a look saw.
+// loses the reply. So after each call that can move the chosen entry, settle
+// looks where it is, and what happens next follows from that. An error only
+// serves to tell the user why.
 //
 // formal-ver/file-manager/Commit.tla has a step for each call, of the name
 // given to do. TestFmCommitGraph checks that both do the same.
@@ -233,7 +238,11 @@ type fmPublication struct {
 	trash       fmTrashFunc
 
 	held, spare string // what was taken from dst and src, while it is there
-	outcome     fmOutcome
+
+	// Only settle sets these. changeCase sets outcome too, since its two
+	// names are one.
+	outcome      fmOutcome
+	atSrc, atDst os.FileInfo // nil without an entry
 
 	before         func(step string) error // tests act as another program here, or let the call fail
 	after          func(step string) error // tests lose the reply of a call that was made
@@ -280,42 +289,48 @@ func (p *fmPublication) look(step string, dir *os.File, path string, want os.Fil
 	return err
 }
 
-// arrived looks whether the chosen entry has its new name.
-func (p *fmPublication) arrived(step string) error {
-	err := p.look(step, p.dir, p.dst, p.chosen)
-	p.outcome = fmMoved
-	if err != nil {
-		p.outcome = fmUnsure
-	}
-	return err
-}
-
-// carry makes a call that gives the chosen entry its new name. If it fails,
-// look at the new name to see whether it did so anyway. It did not only if the
-// entry is still seen at the old name, and replaced, if there is one, at the
-// new name.
-func (p *fmPublication) carry(step string, replaced os.FileInfo, call func() error) error {
-	err := p.do(step, call)
-	if fmUnsupported(err) {
+// settle looks where the chosen entry is, and returns nil if it moved. The
+// names of the looks at dst say what the one at src saw, for the model.
+func (p *fmPublication) settle(step string) (err error) {
+	p.outcome, p.atSrc, p.atDst = fmUnsure, nil, nil
+	if p.atSrc, err = p.see(step+"Src", p.from, p.src); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	p.outcome = fmUnsure
-	if err == nil {
-		return nil
+	still := os.SameFile(p.atSrc, p.chosen)
+	next := "Other"
+	if still {
+		next = "Still"
+	} else if p.atSrc == nil || p.is(p.atSrc, p.old) {
+		next = "Gone"
 	}
-	info, seen := p.see(step+"Dst", p.dir, p.dst)
-	if seen == nil && p.is(info, p.chosen) {
+	if p.atDst, err = p.see(step+next, p.dir, p.dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	switch there := os.SameFile(p.atDst, p.chosen); {
+	case there && !still:
 		p.outcome = fmMoved
 		return nil
-	}
-	same := seen == nil || errors.Is(seen, os.ErrNotExist)
-	if replaced != nil {
-		same = seen == nil && p.is(info, replaced)
-	}
-	if same && p.look(step+"Src", p.from, p.src, p.chosen) == nil {
+	case still && !there:
 		p.outcome = fmStayed
 	}
-	return err
+	return errFmChanged
+}
+
+// twice tells whether settle saw the chosen entry at both names.
+func (p *fmPublication) twice() bool {
+	return os.SameFile(p.atSrc, p.chosen) && os.SameFile(p.atDst, p.chosen)
+}
+
+// shift makes a call that can move the chosen entry, unless the system lacks
+// it, and settles. Without an error the entry moved. With one, see outcome.
+func (p *fmPublication) shift(step string, call func() error) (has bool, err error) {
+	if err = p.do(step, call); fmUnsupported(err) {
+		return false, err
+	}
+	if seen := p.settle(step); p.outcome == fmMoved || err == nil {
+		err = seen
+	}
+	return true, err
 }
 
 func (p *fmPublication) unlink(step string, dir *os.File, path string) error {
@@ -332,27 +347,31 @@ func (p *fmPublication) run() error {
 	if err := p.look("dst1", p.dir, p.dst, p.old); err != nil {
 		return err
 	}
-	if err := p.carry("swap", p.old, p.exchange); fmUnsupported(err) {
+	has, err := p.shift("swap", p.exchange)
+	switch {
+	case !has:
 		return p.setAside()
-	} else if err != nil {
-		return p.putBack(&os.LinkError{Op: "overwrite", Old: p.src, New: p.dst, Err: err})
+	case p.outcome == fmMoved && p.atSrc != nil && !p.is(p.atSrc, p.old):
+		// Not what we may replace. Even now either name can have changed
+		// again, so this only takes back what we saw.
+		p.shift("unswap", p.exchange)
+		return p.strange(errFmChanged)
+	case p.outcome == fmMoved:
+		return p.retire(p.old)
 	}
-	if err := p.look("src2", p.from, p.src, p.old); err != nil {
-		// Take back only what is ours. After more changes, leave it all.
-		// Even then either name can have changed again just before.
-		if p.arrived("dst3") == nil {
-			p.do("unswap", p.exchange)
-			p.outcome = fmUnsure
-			if p.look("src3", p.from, p.src, p.chosen) == nil {
-				p.outcome = fmStayed
-			}
-		}
-		return p.strange(err)
+	err = &os.LinkError{Op: "overwrite", Old: p.src, New: p.dst, Err: err}
+	if p.unmoved(p.is(p.atDst, p.old)) {
+		return err
 	}
-	if err := p.arrived("dst2"); err != nil {
-		return p.strange(err)
-	}
-	return p.retire(p.old)
+	return p.strange(err)
+}
+
+// unmoved tells whether it is certain that no entry moved. That the chosen
+// one stayed is not enough: another program can have had a different one at
+// its name for a moment. So the destination has to be as we left it too,
+// unless nobody else uses the name of the source.
+func (p *fmPublication) unmoved(asLeft bool) bool {
+	return p.outcome == fmStayed && (p.staged || asLeft)
 }
 
 // setAside makes room for an overwrite where two entries cannot be swapped.
@@ -374,33 +393,33 @@ func (p *fmPublication) setAside() error {
 }
 
 func (p *fmPublication) move() error {
-	err := p.carry("move", nil, func() error { return p.exclusive(p.from, p.src, p.dir, p.dst) })
-	linked := false
-	if fmUnsupported(err) {
+	has, err := p.shift("move", func() error { return p.exclusive(p.from, p.src, p.dir, p.dst) })
+	if !has {
 		// Where no rename can promise that the new name is free, a hard link
-		// can. Without a reply, the entry can still have its old name too.
-		linked = true
-		err = p.carry("moveLink", nil, func() error {
-			link, err := fmLinkExclusive(p.from, p.src, p.dir, p.dst)
-			if err == nil {
-				linked = link
-			}
+		// can. Then the old name has to go, but only if the link is ours for
+		// sure: another program can have made one too.
+		if err = p.do("moveLink", func() error {
+			_, err := fmLinkExclusive(p.from, p.src, p.dir, p.dst)
 			return err
-		})
-	}
-	if err != nil {
-		return p.putBack(&os.LinkError{Op: "rename", Old: p.src, New: p.dst, Err: err})
-	}
-	if linked {
-		if err := p.arrived("linked"); err != nil {
-			return p.strange(err)
+		}); err != nil {
+			if p.settle("moveLink") == nil {
+				err = nil
+			}
+		} else if err = p.settle("linked"); p.twice() {
+			if err := p.retire(p.chosen); err != nil {
+				return err
+			}
+			err = p.settle("unlinked")
 		}
-		return p.retire(p.chosen)
 	}
-	if err := p.arrived("dstF"); err != nil {
+	if p.outcome == fmMoved {
+		return p.finish()
+	}
+	err = &os.LinkError{Op: "rename", Old: p.src, New: p.dst, Err: err}
+	if p.outcome == fmStayed && !p.unmoved(p.atDst == nil) {
 		return p.strange(err)
 	}
-	return p.finish()
+	return p.putBack(err)
 }
 
 // retire takes away what is left at the source once the chosen entry is in
@@ -413,7 +432,7 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 		if err := p.unlink("unlinkS", p.from, p.src); err != nil {
 			return p.leftover(p.src, err)
 		}
-		return p.finish()
+		return nil
 	}
 	// Anyone can put a file at a public name just before it is taken away.
 	spare, step := fmAsideName(p.src), "retired"
@@ -425,7 +444,7 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 	info, seen := p.see(step, p.from, spare)
 	if err != nil && errors.Is(seen, os.ErrNotExist) {
 		if gone {
-			return p.finish()
+			return nil
 		}
 		return p.leftover(p.src, err)
 	}
@@ -438,7 +457,7 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 			return p.leftover(spare, err)
 		}
 		p.spare = ""
-		return p.finish()
+		return nil
 	case !p.is(info, want):
 		seen = errors.New("another program wrote to it")
 	case want == p.old:
@@ -455,7 +474,7 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 // dropSpare removes the second name of the chosen entry. If another program
 // replaced the first, this is the only one.
 func (p *fmPublication) dropSpare() error {
-	if err := p.arrived("still"); err != nil {
+	if err := p.look("still", p.dir, p.dst, p.chosen); err != nil {
 		if p.restore("backS", p.from, p.spare, p.src) == nil {
 			p.spare = ""
 		}
@@ -465,11 +484,7 @@ func (p *fmPublication) dropSpare() error {
 		return p.leftover(p.spare, err)
 	}
 	p.spare = ""
-	// As after a rename, say so if it is not there anymore.
-	if err := p.arrived("dropped"); err != nil {
-		return p.strange(err)
-	}
-	return p.finish()
+	return nil
 }
 
 // finish takes away the old entry that was set aside, if there is one.

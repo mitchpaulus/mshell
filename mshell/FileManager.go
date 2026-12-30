@@ -2469,9 +2469,6 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept 
 	base := filepath.Base(src)
 	dest := fmDestination{path: filepath.Join(fm.currentDir, base), parent: parent, kept: kept}
 	version := src == dest.path
-	if version && move {
-		return fmMoved // it is there already
-	}
 	var source, existing os.FileInfo
 	var pins fmPins
 	if !fm.doFileOp("Paste", func(ctx context.Context) error {
@@ -2492,6 +2489,9 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept 
 		return fmStayed
 	}
 	defer pins.close()
+	if version && move {
+		return fmMoved // it was seen there just now
+	}
 	if existing != nil && !version {
 		switch fm.promptConflict(base) {
 		case 0:

@@ -205,6 +205,36 @@ func TestFmCutHardLink(t *testing.T) {
 	}
 }
 
+// Pasting a cut where it already is has nothing to move. But that it is there
+// has to be seen, or the cut is lost without a word.
+func TestFmCutInPlace(t *testing.T) {
+	for _, change := range []string{"none", "entry", "directory"} {
+		fm := fmTestManager(t, "", "a")
+		dir := fm.currentDir
+		src := filepath.Join(dir, "a")
+		fm.share.edit(shareEdit{kind: shareEditCut, paths: []string{src}})
+		if change == "entry" {
+			if err := os.Remove(src); err != nil {
+				t.Fatal(err)
+			}
+		} else if change == "directory" {
+			if err := os.Rename(dir, dir+".old"); err != nil {
+				t.Skip(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(dir + ".old") })
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			fmTestFile(t, dir, "a", "another")
+		}
+		fm.clipboardPaste()
+		finishTestListing(fm)
+		if done := change == "none"; done != (fm.failure == nil) || done == fm.share.contents.clipboard.cut.has(src) {
+			t.Errorf("changed %s: status %q, still cut %t", change, fm.statusMsg, fm.share.contents.clipboard.cut.has(src))
+		}
+	}
+}
+
 func TestFmReloadBeforeCut(t *testing.T) {
 	for _, present := range []bool{false, true} {
 		fm := fmTestManager(t, "{keys: [r'Z'], action: [fmReload 'b' fmCursorTo fmCut] fmOps} fmBindingAdd", "a")

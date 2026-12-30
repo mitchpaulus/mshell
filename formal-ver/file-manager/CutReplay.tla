@@ -5,7 +5,7 @@
 EXTENDS Cut, CutRows
 VARIABLE row
 all == <<vars, row>>
-Row == <<replaced, when.recut, when.escape, when.call, committed, clip, rest, told>>
+Row == <<replaced, when.recut, when.escape, when.call, when.end, committed, clip, rest, told>>
 
 GoDoesAll == phase = "done" => Row \in Rows
 
@@ -15,7 +15,7 @@ Follow ==
     /\ Next /\ UNCHANGED row
     /\ (when'.recut # when.recut => Due(2, when.recut))
     /\ (when'.escape # when.escape => Due(3, when.escape) /\ ~Due(2, when.recut))
-    /\ (when'.call # when.call => when'.call = row[4] /\ committed' = row[5])
+    /\ (when'.call # when.call => when'.call = row[4] /\ when'.end = row[5] /\ committed' = row[6])
     /\ (phase' # phase /\ when'.escape = when.escape =>
             ~Due(2, when.recut) /\ ~Due(3, when.escape) /\ replaced = row[1])
     /\ (when'.escape # when.escape => replaced = row[1])
