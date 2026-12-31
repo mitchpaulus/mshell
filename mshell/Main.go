@@ -2340,63 +2340,42 @@ func (state *TermState) historySearch(direction int) {
 	fmt.Fprintf(os.Stdout, "\a")
 }
 
-func (s *TermState) commandLiteralTokenIndex(tokens []Token) int {
-	for i, t := range tokens {
-		if t.Type == WHITESPACE || t.Type == LINECOMMENT {
-			continue
-		}
-
-		if t.Type != LITERAL {
-			return -1
-		}
-
-		literalStr := t.Lexeme
-		firstTokenIsCmd := false
-		_, isInPath := s.context.Pbm.Lookup(literalStr)
-		if isInPath {
-			firstTokenIsCmd = true
-		} else {
-			_, firstTokenIsCmd = knownCommands[literalStr]
-		}
-
-		isExecutablePath := strings.Contains(literalStr, string(os.PathSeparator)) && s.context.Pbm.IsExecutableFile(literalStr)
-		if (isExecutablePath || firstTokenIsCmd) && !IsDefinitionDefined(literalStr, s.stdLibDefs) {
-			return i
-		}
-
-		return -1
+func commandTokenName(typ TokenType, lexeme string) string {
+	if typ == PATH {
+		return lexeme[1 : len(lexeme)-1]
 	}
-
-	return -1
+	return lexeme
 }
 
-func (s *TermState) isFirstTokenBinary(tokens []Token) (Token, bool) {
-	for _, token := range tokens {
-		if token.Type == WHITESPACE || token.Type == LINECOMMENT {
-			continue
-		}
-		if token.Type != LITERAL {
-			return Token{}, false
-		}
-
-		literalStr := token.Lexeme
-		firstTokenIsCmd := false
-		_, isInPath := s.context.Pbm.Lookup(literalStr)
-		if isInPath {
-			firstTokenIsCmd = true
-		} else {
-			// This is a secondary check to capture things like 'cd'.
-			_, firstTokenIsCmd = knownCommands[literalStr]
-		}
-
-		if ((strings.Contains(literalStr, string(os.PathSeparator)) && s.context.Pbm.IsExecutableFile(literalStr)) || firstTokenIsCmd) && !IsDefinitionDefined(literalStr, s.stdLibDefs) {
-			return token, true
-		}
-
-		return Token{}, false
+// isSimpleCliCommand classifies the first significant token at the prompt.
+// A backtick path always names a file directly, never a command on PATH.
+func (s *TermState) isSimpleCliCommand(typ TokenType, lexeme string) bool {
+	pbm := s.context.Pbm
+	if pbm == nil {
+		return false
 	}
-
-	return Token{}, false
+	switch typ {
+	case LITERAL:
+		if IsDefinitionDefined(lexeme, s.stdLibDefs) {
+			return false
+		}
+		if _, ok := pbm.Lookup(lexeme); ok {
+			return true
+		}
+		if _, ok := knownCommands[lexeme]; ok {
+			return true
+		}
+	case PATH:
+		lexeme = commandTokenName(typ, lexeme)
+	default:
+		return false
+	}
+	for i := 0; i < len(lexeme); i++ {
+		if IsPathSeparator(lexeme[i]) {
+			return pbm.IsExecutableFile(lexeme)
+		}
+	}
+	return false
 }
 
 type HistoryItem struct {
@@ -3972,43 +3951,30 @@ func (state *TermState) ExecuteCurrentCommand() (bool, int) {
 		goto ParseError
 	}
 
-	if p.curr.Type == LITERAL {
-		// Check for known commands. If so, we'll essentially wrap the entire command in a list to execute
-		literalStr := p.curr.Lexeme
-
-		firstToken, firstTokenIsCmd := state.isFirstTokenBinary([]Token{p.curr})
-		if firstTokenIsCmd {
-			literalStr = firstToken.Lexeme
-		}
-		if ((strings.Contains(literalStr, string(os.PathSeparator)) && state.context.Pbm.IsExecutableFile(literalStr)) || firstTokenIsCmd) && !IsDefinitionDefined(literalStr, state.stdLibDefs) {
-			// Use the simple CLI parser to handle pipes and redirects
-			l.resetInput(currentCommandStr)
-			simpleCliParser := NewMShellSimpleCliParser(l)
-			pipeline, parseErr := simpleCliParser.Parse()
-			if parseErr != nil {
-				fmt.Fprintf(os.Stderr, "%s\n", parseErr)
-				// Goto PromptPrint
+	if state.isSimpleCliCommand(p.curr.Type, p.curr.Lexeme) {
+		// Use the simple CLI parser to handle pipes and redirects
+		l.resetInput(currentCommandStr)
+		simpleCliParser := NewMShellSimpleCliParser(l)
+		pipeline, parseErr := simpleCliParser.Parse()
+		if parseErr != nil {
+			fmt.Fprintf(os.Stderr, "%s\n", parseErr)
+			// Goto PromptPrint
+			goto PromptPrint
+		} else if pipeline != nil {
+			// Directly create the AST without re-parsing
+			var toMShellErr error
+			parsed, toMShellErr = pipeline.ToMShellFile(state.isWord)
+			if toMShellErr != nil {
+				fmt.Fprintf(os.Stderr, "\r\nError transforming simple CLI: %s\r\n", toMShellErr)
+				fmt.Fprintf(os.Stdout, "\033[1G")
 				goto PromptPrint
-
-				// // Reset lexer to original input for normal parsing to attempt
-				// l.resetInput(currentCommandStr)
-				// p.NextToken()
-			} else if pipeline != nil {
-				// Directly create the AST without re-parsing
-				var toMShellErr error
-				parsed, toMShellErr = pipeline.ToMShellFile(state.isWord)
-				if toMShellErr != nil {
-					fmt.Fprintf(os.Stderr, "\r\nError transforming simple CLI: %s\r\n", toMShellErr)
-					fmt.Fprintf(os.Stdout, "\033[1G")
-					goto PromptPrint
-				}
-				state.Logf("Command: %s\n", pipeline.ToMShellString(state.isWord))
-			} else {
-				// Empty pipeline, reset to original
-				l.resetInput(currentCommandStr)
-				if err = p.PeekFirstToken(); err != nil {
-					goto ParseError
-				}
+			}
+			state.Logf("Command: %s\n", pipeline.ToMShellString(state.isWord))
+		} else {
+			// Empty pipeline, reset to original
+			l.resetInput(currentCommandStr)
+			if err = p.PeekFirstToken(); err != nil {
+				goto ParseError
 			}
 		}
 	}
@@ -4553,7 +4519,8 @@ func (state *TermState) completeAtCursor() {
 	prefix, replaceStart := completionTokenPrefix(state.currentCommand, state.index, lastToken)
 
 	// Check if we are in binary completion
-	binaryToken, binaryCompletion := state.isFirstTokenBinary(tokens)
+	binaryToken := &tokens[0] // The completion lexer skips whitespace and comments.
+	binaryCompletion := state.isSimpleCliCommand(binaryToken.Type, binaryToken.Lexeme)
 	// Only a command line's own words are strings without quotes.
 	state.tabQuoteAllWords = !binaryCompletion || inOpenBracket(tokens)
 
@@ -4568,7 +4535,7 @@ func (state *TermState) completeAtCursor() {
 	if binaryCompletion {
 		isCompletingBinary := prefix != "" && lastToken.Start == binaryToken.Start && lastToken.Line == binaryToken.Line
 		if !isCompletingBinary {
-			defs := state.evalState.CompletionDefinitions[binaryToken.Lexeme]
+			defs := state.evalState.CompletionDefinitions[commandTokenName(binaryToken.Type, binaryToken.Lexeme)]
 			if len(defs) > 0 {
 				args := state.completionArgsFromTokens(string(state.currentCommand[0:state.index]), tokens, prefix)
 				if defSpec, ok := state.runCompletionDefinitions(defs, args); ok {

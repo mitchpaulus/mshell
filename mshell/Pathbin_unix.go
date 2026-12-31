@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"golang.org/x/sys/unix"
 )
 
 // PathBinManager finds the executables on PATH.
@@ -194,8 +196,5 @@ func (pbm *PathBinManager) ExecuteArgs(execPath string) ([]string, error) {
 
 func (pbm *PathBinManager) IsExecutableFile(path string) bool {
 	fileInfo, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
-	return (fileInfo.Mode() & 0111) != 0
+	return err == nil && fileInfo.Mode().IsRegular() && unix.Access(path, unix.X_OK) == nil
 }

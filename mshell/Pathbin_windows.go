@@ -90,7 +90,7 @@ func (pbm *PathBinManager) Lookup(binName string) (string, bool) {
 func (pbm *PathBinManager) IsExecutableFile(path string) bool {
 	fileInfo, err := os.Stat(path)
 
-	if err != nil {
+	if err != nil || !fileInfo.Mode().IsRegular() {
 		return false
 	}
 

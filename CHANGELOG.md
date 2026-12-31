@@ -291,6 +291,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Pressing Enter after completing an executable path such as `` `./my-binary` `` now runs the command.
+  A backtick path without a directory separator still pushes a path onto the stack.
 - Type checker: whether the elements of a list or the branches of an `if` or `match` have a common type no longer depends on their order.
   `["a" true @x]` with `x` a `str | null` was rejected with "the elements of this list have no common type",
   while `[@x "a" true]` was accepted. All the elements or branches are now joined at once, not two at a time.

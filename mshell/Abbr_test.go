@@ -8,7 +8,8 @@ import (
 	"unicode/utf8"
 )
 
-func testIsProgram(word string) bool {
+func testIsProgram(typ TokenType, word string) bool {
+	if typ != LITERAL { return false }
 	switch word {
 	case "git", "grep", "echo", "sudo":
 		return true
@@ -168,7 +169,7 @@ func findAbbrSiteByPrefix(line SourceText, cursor ByteOffset, toWordEnd bool) (a
 		site.CommandPosition = true
 		return site, true
 	}
-	commandLine := before[0].Type == LITERAL && testIsProgram(before[0].Lexeme)
+	commandLine := testIsProgram(before[0].Type, before[0].Lexeme)
 	prev := before[len(before)-1].Type
 	if prev == LEFT_SQUARE_BRACKET || (prev == PIPE && commandLine) {
 		site.CommandPosition = true
