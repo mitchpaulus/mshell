@@ -318,6 +318,7 @@ Otherwise the message says that the directory may have been moved. The old file 
 | Checked by | TestFmCommitGraph and TestFmKill, with real calls. The missing ones are simulated. | the same tests in CI, with a stand-in for the trash | the same | the simulated systems only |
 
 - Handles stay open meanwhile, so an ID cannot be reused.
+- If another program made a hard link from the source to the new name just before an exclusive rename, Linux refuses the rename and both names stay. NTFS does it: the old name goes, and the file has its new name only. That is the move that was asked for, so it counts as one. `Commit` has the Linux behavior. The Go test checks the other on Windows.
 - Nobody else uses our random names, but a program can still have the file open.
 - The directories of both names are held open, and checked against those that the user saw. On Linux and macOS the calls are relative to them, so another directory at the same path does not matter. On Windows they take paths, but there a directory with an open entry in it cannot be renamed.
 - Another program can also put a link or a directory at a name. The graph has only files there. All that the code compares is identity, and no call follows a link.

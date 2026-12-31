@@ -25,6 +25,9 @@ type commitWorld struct {
 	src, dst                           string
 	over, staged, discard, swap, flag  bool
 	step                               string // the call that is next
+	// ontoLink is set where an exclusive rename to a name that is a hard link
+	// to the same entry succeeds, and only the old name goes, as on NTFS.
+	ontoLink                           bool
 	states                             []string
 	next                               []map[int]bool // by state, those one step later
 }
@@ -289,6 +292,11 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 				g.atDst = now[1].text == "chosen" && before[2].text != "chosen" // else it is put back
 				g.did = g.did || g.atDst
 			}
+			// The system can count this as a move, see ontoLink. It is not one if
+			// we take the old name away in a call of its own.
+			if w.ontoLink && strings.HasSuffix(last, `"move">>`) && before[0].text == "chosen" && now[0].text != "chosen" && now[1].text == "chosen" {
+				g.did = true
+			}
 		}
 		// Everything that had a name has to have one still.
 		for _, f := range before {
@@ -413,7 +421,7 @@ func (w *commitWorld) explore() {
 	for i := range workers {
 		dir := filepath.Join(w.dir, fmt.Sprint(i))
 		workers[i] = &commitWorld{t: w.t, over: w.over, staged: w.staged, discard: w.discard, swap: w.swap, flag: w.flag,
-			src: filepath.Join(dir, "from", "src"), dst: filepath.Join(dir, "to", "dst"), bin: filepath.Join(dir, "bin"), away: filepath.Join(dir, "away")}
+			ontoLink: w.ontoLink, src: filepath.Join(dir, "from", "src"), dst: filepath.Join(dir, "to", "dst"), bin: filepath.Join(dir, "bin"), away: filepath.Join(dir, "away")}
 		for _, path := range []string{dir, filepath.Join(dir, "from"), filepath.Join(dir, "to"), workers[i].bin, workers[i].away} {
 			w.must(os.Mkdir(path, 0700))
 		}
@@ -498,6 +506,8 @@ func TestFmCommitGraph(t *testing.T) {
 		t.Fatal(err)
 	}
 	canSwap := !fmUnsupported(fmExchange(d, a, d, b))
+	link := filepath.Join(probe, "link")
+	ontoLink := os.Link(a, link) == nil && fmMoveExclusive(d, a, d, link) == nil
 	d.Close()
 
 	// The states of different file systems and operations never meet.
@@ -505,7 +515,7 @@ func TestFmCommitGraph(t *testing.T) {
 	t.Run("worlds", func(t *testing.T) {
 		for i := range worlds {
 			kind := i / 4 // create, overwrite, both with our own copy, writeFile
-			w := &commitWorld{over: kind%2 == 1 || kind == 4, staged: kind >= 2, discard: kind == 4, swap: i&2 != 0, flag: i&1 != 0}
+			w := &commitWorld{ontoLink: ontoLink, over: kind%2 == 1 || kind == 4, staged: kind >= 2, discard: kind == 4, swap: i&2 != 0, flag: i&1 != 0}
 			t.Run(fmt.Sprintf("over=%t,staged=%t,discard=%t,swap=%t,flag=%t", w.over, w.staged, w.discard, w.swap, w.flag), func(t *testing.T) {
 				t.Parallel()
 				w.t = t
@@ -537,7 +547,7 @@ func TestFmCommitGraph(t *testing.T) {
 			steps = append(steps, "{"+strings.Join(list, ",")+"}")
 		}
 	}
-	t.Logf("%d states", len(states))
+	t.Logf("%d states, rename onto a link %t", len(states), ontoLink)
 	if dir := os.Getenv("FM_MODEL_DIR"); dir != "" {
 		if !canSwap {
 			t.Fatal("the model needs a file system that can swap two files")
