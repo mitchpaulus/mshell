@@ -433,7 +433,7 @@ func abbrWordAt(line SourceText, cursor ByteOffset, toWordEnd bool) (start, end 
 // runs a line. It returns false when the word may not expand: it is not at
 // the start of a token, or is in a string, path or comment, or the line
 // does not lex up to the word's end.
-func findAbbrSite(lt *lineTokens, line SourceText, start, end ByteOffset, isProgram func(string) bool) (abbrSite, bool) {
+func findAbbrSite(lt *lineTokens, line SourceText, start, end ByteOffset, isProgram func(TokenType, string) bool) (abbrSite, bool) {
 	tokens := lt.get(line)
 	if lt.errAt >= 0 && lt.errAt < end {
 		return abbrSite{}, false
@@ -493,7 +493,7 @@ func findAbbrSite(lt *lineTokens, line SourceText, start, end ByteOffset, isProg
 		site.CommandPosition = true
 		return site, true
 	}
-	commandLine := tokens[first].Type == LITERAL && isProgram(tokens[first].Lexeme)
+	commandLine := isProgram(tokens[first].Type, tokens[first].Lexeme)
 	prev := tokens[last].Type
 	if prev == LEFT_SQUARE_BRACKET || (prev == PIPE && commandLine) {
 		site.CommandPosition = true
@@ -516,8 +516,8 @@ func findAbbrSite(lt *lineTokens, line SourceText, start, end ByteOffset, isProg
 			head = nextAbbrToken(tokens, lastPipe, last)
 		}
 	}
-	if head >= 0 && tokens[head].Type == LITERAL {
-		site.Command, site.HasCommand = tokens[head].Lexeme, true
+	if head >= 0 && (tokens[head].Type == LITERAL || (commandLine && head == first && tokens[head].Type == PATH)) {
+		site.Command, site.HasCommand = commandTokenName(tokens[head].Type, tokens[head].Lexeme), true
 	}
 	return site, true
 }
@@ -531,21 +531,6 @@ func nextAbbrToken(tokens []Token, i int, last int) int {
 		}
 	}
 	return -1
-}
-
-// isProgramWord reports whether word names a program, by the rule the
-// shell uses to decide that a line is a command line.
-func (state *TermState) isProgramWord(word string) bool {
-	if state.context.Pbm == nil || IsDefinitionDefined(word, state.stdLibDefs) {
-		return false
-	}
-	if _, ok := state.context.Pbm.Lookup(word); ok {
-		return true
-	}
-	if _, ok := knownCommands[word]; ok {
-		return true
-	}
-	return strings.ContainsRune(word, os.PathSeparator) && state.context.Pbm.IsExecutableFile(word)
 }
 
 // abbrExpansion is where an expansion left the line.
@@ -576,7 +561,7 @@ func (state *TermState) expandAbbr(toWordEnd bool) (abbrExpansion, bool) {
 	if !state.evalState.abbrMayMatch(word) {
 		return abbrExpansion{}, false
 	}
-	site, ok := findAbbrSite(&state.lineTokens, line, start, end, state.isProgramWord)
+	site, ok := findAbbrSite(&state.lineTokens, line, start, end, state.isSimpleCliCommand)
 	if !ok {
 		return abbrExpansion{}, false
 	}
