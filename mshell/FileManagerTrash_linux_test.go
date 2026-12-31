@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -69,6 +72,136 @@ func TestFmTrashReplaced(t *testing.T) {
 		!strings.Contains(info, "Path="+encodeTrashPath(dst)+"\n") {
 		t.Fatal(info)
 	}
+}
+
+// TestFmRecoveryGraph moves the directory of an old entry before any of the
+// steps that take the entry to the trash, puts another directory in its place,
+// and lets the trash refuse. A path in the message or in the trash then has to
+// be where the entry is or belongs, or the message has to say that this is not
+// certain. check.sh compares the rows with formal-ver/file-manager/Recovery.tla.
+func TestFmRecoveryGraph(t *testing.T) {
+	steps := []string{"find", "open", "move", "check"}
+	rows := map[string]bool{}
+	for i := range 4 << len(steps) {
+		can, fails := i&1 != 0, i&2 != 0
+		var during []string
+		for j, step := range steps {
+			if i>>(2+j)&1 != 0 {
+				during = append(during, step)
+			}
+		}
+		if row := recoveryRow(t, can, fails, during); row != "" {
+			rows[row] = true
+		}
+	}
+	t.Logf("%d rows", len(rows))
+	if dir := os.Getenv("FM_MODEL_DIR"); dir != "" {
+		data := "---- MODULE RecoveryRows ----\nRows == {\n" + strings.Join(slices.Sorted(maps.Keys(rows)), ",\n") + "}\n====\n"
+		if err := os.WriteFile(filepath.Join(dir, "RecoveryRows.tla"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// recoveryRow is one such overwrite, or "" if it did not come to all steps.
+func recoveryRow(t *testing.T, can, fails bool, during []string) string {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", root)
+	places := map[string]string{"first": filepath.Join(root, "first"), "second": filepath.Join(root, "second")}
+	for _, dir := range places {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dst := fmTestFile(t, places["first"], "report", "old")
+	held := fmTestInfo(t, places["first"])
+	left := slices.Clone(during)
+	enter := func(step string) {
+		if i := slices.Index(left, step); i >= 0 {
+			left = slices.Delete(left, i, i+1)
+			d, err := os.Open(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			if err := fmExchange(d, places["first"], d, places["second"]); err != nil {
+				t.Skip(err)
+			}
+		}
+	}
+	var kept []string
+	d := fmDestination{path: dst, parent: held, replace: fmTestInfo(t, dst), kept: &kept}
+	ctx := &fmMutationContext{Context: context.Background()}
+	ctx.publishing = func(p *fmPublication) {
+		inTrash := strings.HasPrefix(p.dst, filepath.Join(root, "Trash"))
+		p.noPath = !can
+		p.trash = func(ctx context.Context, path, original string, expected os.FileInfo) (fmOutcome, error) {
+			enter("open")
+			return fmTrashOld(ctx, path, original, expected)
+		}
+		p.before = func(step string) error {
+			switch {
+			case !inTrash && step == "trashS":
+				enter("find")
+			case inTrash && step == "move":
+				enter("move")
+				if fails {
+					return errCommitTest
+				}
+			case inTrash && step == "moveSrc" && !fails:
+				enter("check")
+			}
+			return nil
+		}
+	}
+	err := d.stage(ctx, 0600, func(f *os.File) error {
+		_, err := f.WriteString("new")
+		return err
+	})
+	if len(left) > 0 {
+		return ""
+	}
+
+	entry, info, at := "dir", "none", "first"
+	if !sameEntry(places[at], held) {
+		at = "second"
+	}
+	if text, _ := os.ReadFile(filepath.Join(root, "Trash", "files", "report")); string(text) == "old" {
+		entry = "trash"
+	}
+	if data, e := os.ReadFile(filepath.Join(root, "Trash", "info", "report.trashinfo")); e == nil {
+		for name, dir := range places {
+			if strings.Contains(string(data), "Path="+encodeTrashPath(filepath.Join(dir, "report"))+"\n") {
+				info = name
+			}
+		}
+	}
+	message, told := strings.Join(kept, " "), "nothing"
+	if err != nil {
+		message = err.Error()
+	}
+	switch {
+	case strings.Contains(message, "if it was moved"):
+		told = "unsure"
+	case strings.Contains(message, "in the trash"):
+		told = "trash"
+	case message != "":
+		told = "second"
+		if strings.HasPrefix(message, places["first"]) {
+			told = "first"
+		}
+		if text, err := os.ReadFile(message); err != nil || string(text) != "old" {
+			t.Fatal("the old entry is not where the message says", message, err)
+		}
+	}
+	if fileText(t, places[at], "report") != "new" || entry == "trash" && info == "none" || message == "" && (entry != "trash" || info != at) {
+		t.Fatalf("not told: directory at %s, entry in %s, restored to %s, message %q", at, entry, info, message)
+	}
+	var set []string
+	for _, step := range during {
+		set = append(set, strconv.Quote(step))
+	}
+	return fmt.Sprintf("<<%s, %s, {%s}, %q, %q, %q>>", tlaBool(can), tlaBool(fails), strings.Join(set, ","), entry, info, told)
 }
 
 // A file system other than that of the home directory has its own trash.

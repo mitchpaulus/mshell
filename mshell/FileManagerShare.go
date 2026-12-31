@@ -11,8 +11,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -70,10 +68,8 @@ func (e shareEdit) valid() bool {
 			return false
 		}
 		for _, id := range e.ids {
-			if id != "" {
-				if _, err := hex.DecodeString(id); err != nil || len(id) != 32 {
-					return false
-				}
+			if id != "" && !validCutID(id) {
+				return false
 			}
 		}
 	}
@@ -538,13 +534,9 @@ func (e shareEdit) cost() int {
 
 func (s *fmShare) edit(e shareEdit) bool {
 	if e.kind == shareEditCut && len(e.ids) == 0 {
-		var nonce [16]byte
-		rand.Read(nonce[:])
-		id := hex.EncodeToString(nonce[:])
-		e.ids = make([]string, len(e.paths))
-		for i := range e.ids {
-			e.ids[i] = id
-		}
+		// Cutting in the file manager makes them in a job, since a look can
+		// hang. Without a look at its entry a cut cannot be pasted.
+		e.ids, _ = newCutIDs(context.Background(), e.paths)
 	}
 	if l := s.link; l != nil {
 		size := e.cost()

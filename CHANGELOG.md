@@ -169,6 +169,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Rename and paste protect newly occupied names, failed operations stay visible through queued quits, and a failed startup read discards pending commands.
   A binding can reload, move to a named entry and act on it in order. A missing name or failed `fmCd` stops the binding.
   A move onto another hard link to the same file keeps the cut pending.
+  A paste only moves the entry that was cut. If another program replaced it since, the paste says so, and you can cut it again.
   Time-limited file manager bindings prepare a replacement before `writeFile` changes an existing file.
   A cut after a rename uses the new name, and `yy` started while the parent loads follows the cursor to the directory you left.
 - The file manager's clipboard and bookmarks show at once in every file manager that is open. A small background process shares them while any is open.

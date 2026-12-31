@@ -19,10 +19,14 @@ DropUnseen ==
 \* Keep going without a word when the newcomer cannot be put back.
 SilentSpare ==
     /\ pc = "putS" /\ UNCHANGED <<disk, theirs, lost>> /\ Go(Retired)
-\* Say that nothing was moved once the swap is undone.
-TrustUndo ==
-    /\ pc = "unswap"
-    /\ IF ~swap \/ None \in {src, dst} THEN Go("retry") /\ UNCHANGED <<disk, theirs, lost>> ELSE Exchange("retry")
+\* Undo a swap that took another file than the old one, and then remove our copy
+\* as if nobody had seen it.
+Undo == pc = "swapOther" /\ dst = "chosen" /\ staged
+UndoSwap ==
+    \/ ~Undo /\ (\E step \in Settled : SettleSrc(step) \/ SettleDst(step)) /\ UNCHANGED <<disk, theirs, lost>>
+    \/ Undo /\ fate' = "stayed" /\ Exchange("clean")
+\* Take a copy of ours for private because the link that we made is gone.
+ForgetLink == {}
 \* Take the chosen file at the destination for one that we moved there, though
 \* another program can have linked it.
 SeenIsMoved == "moved"
@@ -33,8 +37,9 @@ BlindLook == "stayed"
 \* Take an error for a call that did nothing.
 TrustError ==
     CASE pc \in Shifts -> Refused("stayed")
-      [] pc = "aside" -> "retry"
+      [] pc = "aside" -> Back
       [] pc = "retire" -> "retireErr"
+      [] pc \in PutDs -> Stuck("putD")
       [] OTHER -> "report"
 \* Take the source first, as with a private directory.
 HideSource ==

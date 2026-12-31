@@ -796,7 +796,26 @@ func (fm *FileManager) clipboardAdd(op string) {
 		kind = shareEditCopy
 	}
 	if paths = fm.clipboardPaths(paths); len(paths) > 0 {
-		fm.editShare(shareEdit{kind: kind, paths: paths})
+		edit := shareEdit{kind: kind, paths: paths}
+		if kind == shareEditCut {
+			type result struct {
+				ids []string
+				err error
+			}
+			r, ok := fmWork(fm, func(ctx context.Context) result {
+				ids, err := newCutIDs(ctx, paths)
+				return result{ids, err}
+			})
+			if !ok {
+				return
+			}
+			if r.err != nil {
+				fm.fail("Cut: " + r.err.Error())
+				return
+			}
+			edit.ids = r.ids
+		}
+		fm.editShare(edit)
 	}
 	fm.noteMissing(missing)
 }

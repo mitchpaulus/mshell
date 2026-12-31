@@ -9,7 +9,7 @@ esac
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp ./*.tla ./*.cfg "$tmp/"
-(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitGraph|CutGraph|CutInPlace|Faults|Kill|EntryKinds|RenameCase|FileOpsTraces|EscapeBeforeMutation|ReusedID|RetireCut|NoTrash|TrashReplaced|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
+(cd ../../mshell && FM_MODEL_DIR="$tmp" go test -count=1 -run '^TestFm(CommitTable|CommitState|CommitGraph|CutGraph|RecoveryGraph|CutInPlace|Faults|Kill|EntryKinds|RenameCase|FileOpsTraces|EscapeBeforeMutation|ReusedID|RetireCut|NoTrash|TrashReplaced|CdParent|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste)$')
 cd "$tmp"
 
 # tlc CONFIG MODULE: writes CONFIG.log. TLC unpacks its own modules into the
@@ -84,7 +84,8 @@ mistake CommitMistakes TrashSpare UnlinkOld INVARIANT NoLoss & pids="$pids $!"
 mistake CommitMistakes LookSpare DropUnseen INVARIANT NoLoss & pids="$pids $!"
 mistake CommitMistakes LookSpare BlindRetire INVARIANT Quiet & pids="$pids $!"
 mistake CommitMistakes PutS SilentSpare INVARIANT Quiet & pids="$pids $!"
-mistake CommitMistakes Unswap TrustUndo INVARIANT Quiet & pids="$pids $!"
+mistake CommitMistakes Settle UndoSwap INVARIANT NoLoss TRUE FALSE & pids="$pids $!"
+mistake CommitMistakes Linked ForgetLink INVARIANT NoLoss TRUE FALSE & pids="$pids $!"
 mistake CommitMistakes Move HideSource INVARIANT Named FALSE FALSE & pids="$pids $!"
 mistake CommitMistakes Twice SeenIsMoved INVARIANT Honest TRUE FALSE & pids="$pids $!"
 mistake CommitMistakes Ours AnyLink INVARIANT Honest TRUE FALSE & pids="$pids $!"
@@ -96,12 +97,21 @@ model CutGoIsAllowed CutReplay & pids="$pids $!"
 model CutGoDoesAll CutReplay & pids="$pids $!"
 model Cut & pids="$pids $!"
 mistake CutMistakes Pin LatePin INVARIANT Target & pids="$pids $!"
+mistake CutMistakes Mine AnyEntry INVARIANT Same & pids="$pids $!"
+mistake CutMistakes Mine AnyUnknown INVARIANT Same & pids="$pids $!"
 mistake CutMistakes Retire LoseResult INVARIANT Settled & pids="$pids $!"
 mistake CutMistakes Retire KeepUnsure INVARIANT Settled & pids="$pids $!"
 mistake CutMistakes Retire ByPath PROPERTY NewerSurvives & pids="$pids $!"
 mistake CutMistakes More IgnoreEscape INVARIANT Stops & pids="$pids $!"
 mistake CutMistakes More IgnoreFailure INVARIANT Stops & pids="$pids $!"
 mistake CutMistakes Tell Hush INVARIANT Stops & pids="$pids $!"
+finish
+
+model RecoveryGoIsAllowed RecoveryReplay & pids="$pids $!"
+model RecoveryGoDoesAll RecoveryReplay & pids="$pids $!"
+model Recovery & pids="$pids $!"
+mistake RecoveryMistakes Place TrustPath PROPERTY Right & pids="$pids $!"
+mistake RecoveryMistakes Checked TrustInfo PROPERTY Right & pids="$pids $!"
 finish
 
 model Replay & pids="$pids $!"

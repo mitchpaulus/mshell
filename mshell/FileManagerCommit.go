@@ -97,30 +97,39 @@ func (d fmDestination) install(ctx interface{ Err() error }, src string, source 
 }
 
 func (d fmDestination) publish(ctx interface{ Err() error }, src string, source os.FileInfo, staged bool) (fmOutcome, error) {
-	dir, err := os.OpenFile(filepath.Dir(d.path), fmDirectoryFlags, 0)
-	if err != nil {
-		return fmStayed, err
+	p := &fmPublication{src: src, dst: d.path, chosen: source, old: d.replace, staged: staged, outcome: fmStayed,
+		discard: d.discard, kept: d.kept, trash: fmTrashOld}
+	// Closing nil does nothing.
+	defer func() { p.from.Close(); p.dir.Close() }()
+	err := d.commit(ctx, p)
+	if err != nil && staged && p.outcome == fmStayed {
+		err = p.clean(err)
 	}
-	defer dir.Close()
-	parent, err := dir.Stat()
+	return p.outcome, err
+}
+
+func (d fmDestination) commit(ctx interface{ Err() error }, p *fmPublication) (err error) {
+	src, source := p.src, p.chosen
+	if p.dir, err = os.OpenFile(filepath.Dir(d.path), fmDirectoryFlags, 0); err != nil {
+		return err
+	}
+	parent, err := p.dir.Stat()
 	if err != nil {
-		return fmStayed, err
+		return err
 	}
 	// Hold both identities until the end. An unlink cannot then free
 	// either ID for reuse between a look and the call after it.
-	from, err := os.OpenFile(filepath.Dir(src), fmDirectoryFlags, 0)
-	if err != nil {
-		return fmStayed, err
+	if p.from, err = os.OpenFile(filepath.Dir(src), fmDirectoryFlags, 0); err != nil {
+		return err
 	}
-	defer from.Close()
 	incoming, err := fmOpenEntry(src)
 	if err != nil {
-		return fmStayed, err
+		return err
 	}
 	defer incoming.Close()
 	actual, err := incoming.Stat()
 	if err != nil {
-		return fmStayed, err
+		return err
 	}
 	var dst os.FileInfo
 	if d.replace != nil {
@@ -134,12 +143,10 @@ func (d fmDestination) publish(ctx interface{ Err() error }, src string, source 
 		dst, err = fmLstat(d.path)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmStayed, err
+		return err
 	}
 	same := d.parent != nil && os.SameFile(parent, d.parent) && source != nil && os.SameFile(actual, source) &&
 		(d.replace == nil || dst != nil && os.SameFile(dst, d.replace))
-	p := &fmPublication{from: from, dir: dir, src: src, dst: d.path, chosen: source, old: d.replace, staged: staged, outcome: fmStayed,
-		discard: d.discard, kept: d.kept, trash: fmTrashOld}
 	if fmTestTrash != nil {
 		p.trash = fmTestTrash
 	}
@@ -151,32 +158,31 @@ func (d fmDestination) publish(ctx interface{ Err() error }, src string, source 
 	run := p.run
 	switch action {
 	case fmStopCommit:
-		return fmStayed, context.Canceled
+		return context.Canceled
 	case fmWrongTarget:
-		return fmStayed, errFmChanged
+		return errFmChanged
 	case fmConflict:
 		// On a file system that ignores case, Foo is in the way of foo.
 		if !os.SameFile(source, dst) || filepath.Dir(src) != filepath.Dir(d.path) ||
 			!strings.EqualFold(filepath.Base(src), filepath.Base(d.path)) {
-			return fmStayed, &os.PathError{Op: "install", Path: d.path, Err: os.ErrExist}
+			return &os.PathError{Op: "install", Path: d.path, Err: os.ErrExist}
 		}
 		run = p.changeCase
 	case fmCreate:
 	case fmReplace:
 		if os.SameFile(source, dst) {
-			return fmStayed, errors.New("source and destination are the same file. Choose a numbered name")
+			return errors.New("source and destination are the same file. Choose a numbered name")
 		}
 		if dst.IsDir() || source.IsDir() {
-			return fmStayed, errors.New("cannot replace a directory or replace a file with a directory. Choose a numbered name")
+			return errors.New("cannot replace a directory or replace a file with a directory. Choose a numbered name")
 		}
 	default:
 		panic("unknown commit decision")
 	}
 	if err := fmStartMutation(ctx); err != nil {
-		return fmStayed, err
+		return err
 	}
-	err = run()
-	return p.outcome, err
+	return run()
 }
 
 // fmStartMutation is the last look at a cancellation. The calls after it
@@ -199,7 +205,7 @@ type fmOutcome uint8
 
 const (
 	fmUnsure fmOutcome = iota // anything else, also what a path that forgets to say gets
-	fmStayed                  // at its old name, and not at its new one
+	fmStayed                  // at its old name, and not at its new one. A copy of ours: also never was
 	fmMoved                   // at its new name, and not at its old one
 )
 
@@ -229,10 +235,11 @@ var fmTestTrash fmTrashFunc // what tests overwrite must not fill the user's tra
 // formal-ver/file-manager/Commit.tla has a step for each call, of the name
 // given to do. TestFmCommitGraph checks that both do the same.
 type fmPublication struct {
-	from, dir   *os.File // the directories of src and dst
+	from, dir   *os.File // the directories of src and dst, nil until opened
 	src, dst    string
 	chosen, old os.FileInfo // old is nil unless it may be overwritten
 	staged      bool        // src is our own copy, under a random name
+	linked      bool        // the chosen entry can have got a second name from us
 	discard     bool        // see fmDestination
 	kept        *[]string
 	trash       fmTrashFunc
@@ -244,27 +251,36 @@ type fmPublication struct {
 	outcome      fmOutcome
 	atSrc, atDst os.FileInfo // nil without an entry
 
-	before         func(step string) error // tests act as another program here, or let the call fail
-	after          func(step string) error // tests lose the reply of a call that was made
-	publishing     func(*fmPublication)    // of the job, for tests
-	noSwap, noFlag bool                    // tests pretend that the system lacks these
+	answer         func(step string, look bool) (os.FileInfo, error) // tests answer in place of the system
+	before         func(step string) error                           // tests act as another program here, or let the call fail
+	after          func(step string, err error) error // tests see the reply of a call, and can lose it
+	publishing     func(*fmPublication)               // of the job, for tests
+	noSwap, noFlag bool                               // tests pretend that the system lacks these
+	noPath         bool                               // and that it cannot tell where a directory is now
 }
 
 // do makes one call.
 func (p *fmPublication) do(step string, call func() error) error {
+	if p.answer != nil {
+		_, err := p.answer(step, false)
+		return err
+	}
 	if p.before != nil {
 		if err := p.before(step); err != nil {
 			return err
 		}
 	}
 	err := call()
-	if err == nil && p.after != nil {
-		err = p.after(step)
+	if p.after != nil {
+		err = p.after(step, err)
 	}
 	return err
 }
 
 func (p *fmPublication) see(step string, dir *os.File, path string) (info os.FileInfo, err error) {
+	if p.answer != nil {
+		return p.answer(step, true)
+	}
 	err = p.do(step, func() (err error) {
 		info, err = fmLookAt(dir, path)
 		return err
@@ -310,7 +326,7 @@ func (p *fmPublication) settle(step string) (err error) {
 	case there && !still:
 		p.outcome = fmMoved
 		return nil
-	case still && !there:
+	case still && !there && !(p.staged && p.linked):
 		p.outcome = fmStayed
 	}
 	return errFmChanged
@@ -352,9 +368,8 @@ func (p *fmPublication) run() error {
 	case !has:
 		return p.setAside()
 	case p.outcome == fmMoved && p.atSrc != nil && !p.is(p.atSrc, p.old):
-		// Not what we may replace. Even now either name can have changed
-		// again, so this only takes back what we saw.
-		p.shift("unswap", p.exchange)
+		// Not what we may replace. There is no way back: the new entry has a
+		// public name now, and anyone can have written to it.
 		return p.strange(errFmChanged)
 	case p.outcome == fmMoved:
 		return p.retire(p.old)
@@ -378,7 +393,11 @@ func (p *fmPublication) unmoved(asLeft bool) bool {
 func (p *fmPublication) setAside() error {
 	held := fmAsideName(p.dst)
 	err := p.do("aside", func() error { return p.toRandomName(p.dir, p.dst, held) })
-	info, seen := p.see("aside1", p.dir, held)
+	step := "aside1"
+	if err != nil {
+		step = "asideErr"
+	}
+	info, seen := p.see(step, p.dir, held)
 	if err != nil && errors.Is(seen, os.ErrNotExist) {
 		return &os.LinkError{Op: "overwrite", Old: p.src, New: p.dst, Err: err}
 	}
@@ -398,8 +417,9 @@ func (p *fmPublication) move() error {
 		// Where no rename can promise that the new name is free, a hard link
 		// can. Then the old name has to go, but only if the link is ours for
 		// sure: another program can have made one too.
-		if err = p.do("moveLink", func() error {
-			_, err := fmLinkExclusive(p.from, p.src, p.dir, p.dst)
+		p.linked = true
+		if err = p.do("moveLink", func() (err error) {
+			p.linked, err = fmLinkExclusive(p.from, p.src, p.dir, p.dst)
 			return err
 		}); err != nil {
 			if p.settle("moveLink") == nil {
@@ -427,10 +447,10 @@ func (p *fmPublication) move() error {
 func (p *fmPublication) retire(want os.FileInfo) error {
 	if p.staged {
 		if want == p.old && !p.discard {
-			return p.toTrash("trashS", p.src)
+			return p.toTrash("trashS", p.from, p.src)
 		}
 		if err := p.unlink("unlinkS", p.from, p.src); err != nil {
-			return p.leftover(p.src, err)
+			return p.leftover(p.from, p.src, err)
 		}
 		return nil
 	}
@@ -438,7 +458,9 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 	spare, step := fmAsideName(p.src), "retired"
 	err := p.do("retire", func() error { return p.toRandomName(p.from, p.src, spare) })
 	gone := errors.Is(err, os.ErrNotExist)
-	if err != nil && !gone {
+	if gone {
+		step = "retireGone"
+	} else if err != nil {
 		step = "retireErr"
 	}
 	info, seen := p.see(step, p.from, spare)
@@ -446,7 +468,7 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 		if gone {
 			return nil
 		}
-		return p.leftover(p.src, err)
+		return p.leftover(p.from, p.src, err)
 	}
 	p.spare = spare
 	switch {
@@ -454,21 +476,21 @@ func (p *fmPublication) retire(want os.FileInfo) error {
 	case !os.SameFile(info, want):
 		// It never had to do with this.
 		if err := p.restore("putS", p.from, spare, p.src); err != nil {
-			return p.leftover(spare, err)
+			return p.leftover(p.from, spare, err)
 		}
 		p.spare = ""
 		return nil
 	case !p.is(info, want):
 		seen = errors.New("another program wrote to it")
 	case want == p.old:
-		return p.toTrash("trashSpare", spare)
+		return p.toTrash("trashSpare", p.from, spare)
 	default:
 		return p.dropSpare()
 	}
 	if back := p.restore("backS", p.from, spare, p.src); back != nil {
-		return p.leftover(spare, back)
+		return p.leftover(p.from, spare, back)
 	}
-	return p.leftover(p.src, seen)
+	return p.leftover(p.from, p.src, seen)
 }
 
 // dropSpare removes the second name of the chosen entry. If another program
@@ -481,7 +503,7 @@ func (p *fmPublication) dropSpare() error {
 		return p.strange(err)
 	}
 	if err := p.unlink("dropSpare", p.from, p.spare); err != nil {
-		return p.leftover(p.spare, err)
+		return p.leftover(p.from, p.spare, err)
 	}
 	p.spare = ""
 	return nil
@@ -493,30 +515,86 @@ func (p *fmPublication) finish() error {
 		return nil
 	}
 	if !p.discard {
-		return p.toTrash("trashHeld", p.held)
+		return p.toTrash("trashHeld", p.dir, p.held)
 	}
 	if err := p.unlink("drop", p.dir, p.held); err != nil {
-		return p.leftover(p.held, err)
+		return p.leftover(p.dir, p.held, err)
 	}
 	return nil
 }
 
 // toTrash moves the old entry from a random name to the trash. Where there
 // is no trash it stays, and that is not a failure: a batch goes on.
-func (p *fmPublication) toTrash(step, path string) error {
+func (p *fmPublication) toTrash(step string, dir *os.File, path string) error {
 	ctx := &fmMutationContext{Context: context.Background(), publishing: p.publishing}
 	old := fmStayed
 	err := p.do(step, func() (err error) {
-		old, err = p.trash(ctx, path, p.dst, p.old)
+		// A trash takes paths, and remembers one.
+		from, known := p.where(dir, path)
+		original, same := p.where(p.dir, p.dst)
+		if !known || !same {
+			return errFmChanged
+		}
+		old, err = p.trash(ctx, from, original, p.old)
 		return err
 	})
-	if err == nil {
+	switch {
+	case err == nil:
 		return nil
-	} else if p.kept == nil || old != fmStayed {
-		return p.leftover(path, err)
+	case old == fmMoved:
+		return fmt.Errorf("installed the new entry. Look for the previous one in the trash (%w)", err)
+	case p.kept == nil || old != fmStayed:
+		return p.leftover(dir, path, err)
 	}
-	*p.kept = append(*p.kept, path)
+	*p.kept = append(*p.kept, p.place(dir, path))
 	return nil
+}
+
+// clean removes our own copy, which did not get its new name. The outcome is
+// fmStayed, so nobody else can have used it.
+func (p *fmPublication) clean(cause error) error {
+	step := "clean"
+	if p.held != "" {
+		step = "cleanUp" // cause already says where to look
+	}
+	err := p.do(step, func() error {
+		path, _ := p.where(p.from, p.src)
+		return fmRemoveCopy(path, p.chosen)
+	})
+	if err != nil {
+		return fmt.Errorf("%w. An unfinished copy may be left at %s (%v)", cause, p.place(p.from, p.src), err)
+	}
+	return cause
+}
+
+// where gives the path of an entry in a directory that we hold open. The
+// directory can have been moved, and another one can have its path. It is
+// not known if the system cannot tell, or if nothing answers.
+func (p *fmPublication) where(dir *os.File, path string) (now string, known bool) {
+	held, err := dir.Stat()
+	if err != nil {
+		return path, false
+	}
+	if sameDirectory(filepath.Dir(path), held) {
+		return path, true
+	}
+	if parent := fmDirectoryPath(dir); !p.noPath && parent != "" && sameDirectory(parent, held) {
+		return filepath.Join(parent, filepath.Base(path)), true
+	}
+	return path, false
+}
+
+func sameDirectory(path string, expected os.FileInfo) bool {
+	info, err := fmStat(path)
+	return err == nil && os.SameFile(info, expected)
+}
+
+// place is where for a message.
+func (p *fmPublication) place(dir *os.File, path string) string {
+	if now, known := p.where(dir, path); known {
+		return now
+	}
+	return path + ", or that name in the directory that was there, if it was moved"
 }
 
 // putBack undoes setAside, if that happened, and says why the chosen entry
@@ -526,7 +604,7 @@ func (p *fmPublication) putBack(cause error) error {
 		if err := p.restore("putD", p.dir, p.held, p.dst); err == nil {
 			p.held = ""
 		} else if p.outcome == fmStayed {
-			return fmt.Errorf("%w. Look for the entry that was at %s at %s (%v)", cause, p.dst, p.held, err)
+			return fmt.Errorf("%w. Look for the entry that was at %s at %s (%v)", cause, p.dst, p.place(p.dir, p.held), err)
 		}
 	}
 	if p.outcome != fmStayed {
@@ -612,7 +690,7 @@ func (p *fmPublication) changeCase() error {
 		}
 	}
 	if err := p.restore("uncase", p.from, random, p.src); err != nil {
-		return fmt.Errorf("%w. Look for the entry that was at %s at %s and %s (%v)", failed, p.src, random, p.dst, err)
+		return fmt.Errorf("%w. Look for the entry that was at %s at %s and %s (%v)", failed, p.src, p.place(p.from, random), p.place(p.dir, p.dst), err)
 	}
 	p.outcome = fmStayed
 	return failed
@@ -622,12 +700,12 @@ func (p *fmPublication) changeCase() error {
 // did, or when a look failed. We remove nothing then, so the user can sort
 // it out.
 func (p *fmPublication) strange(cause error) error {
-	places := p.src + " and " + p.dst
+	places := p.place(p.from, p.src) + " and " + p.place(p.dir, p.dst)
 	if p.spare != "" {
-		places += " and " + p.spare
+		places += " and " + p.place(p.from, p.spare)
 	}
 	if p.held != "" {
-		places += ". The previous entry is at " + p.held
+		places += ". The previous entry is at " + p.place(p.dir, p.held)
 	}
 	if errors.Is(cause, errFmChanged) {
 		return errors.New("another program changed the same entries at the same moment, and may have replaced one. Check " + places)
@@ -635,10 +713,10 @@ func (p *fmPublication) strange(cause error) error {
 	return fmt.Errorf("it is not certain which entry has which name now (%w). Check %s", cause, places)
 }
 
-func (p *fmPublication) leftover(path string, err error) error {
-	message := fmt.Sprintf("installed the new entry, but an entry was left at %s (%v)", path, err)
+func (p *fmPublication) leftover(dir *os.File, path string, err error) error {
+	message := fmt.Sprintf("installed the new entry, but an entry may be left at %s (%v)", p.place(dir, path), err)
 	if p.held != "" && p.held != path {
-		message += ". The previous entry is at " + p.held
+		message += ". The previous entry is at " + p.place(p.dir, p.held)
 	}
 	return errors.New(message)
 }
@@ -655,12 +733,40 @@ func fmAsideName(path string) string {
 	return filepath.Join(filepath.Dir(path), fmt.Sprintf("%s.fm-old-%x", string(base), random))
 }
 
+// fmRemoveCopy removes a copy of ours that never had a public name, with all
+// that is in it. Nothing else may use this.
+func fmRemoveCopy(path string, copied os.FileInfo) error {
+	if !sameEntry(path, copied) {
+		return errFmChanged
+	}
+	if !copied.IsDir() {
+		return os.Remove(path)
+	}
+	// Directories in it can have the permissions of the original already.
+	filepath.WalkDir(path, func(path string, entry os.DirEntry, err error) error {
+		if entry != nil && entry.IsDir() {
+			os.Chmod(path, 0700)
+		}
+		return nil
+	})
+	return os.RemoveAll(path)
+}
+
+// fmUnfinished removes a copy that failed before publish, and returns why.
+func fmUnfinished(path string, copied os.FileInfo, cause error) error {
+	if err := fmRemoveCopy(path, copied); err != nil {
+		return fmt.Errorf("%w. An unfinished copy may be left at %s (%v)", cause, path, err)
+	}
+	return cause
+}
+
 // Never truncate the old file while preparing its replacement. Clean up
 // only our own temporary entry, even if the directory was replaced.
 //
 // A name with .fm-copy- only ever has our own unfinished copy, so anyone
-// who finds one after a kill can delete it. An overwrite can swap the old
-// entry into the name of the copy, so the copy gets one that says so first.
+// who finds one after a kill can delete it. publish can swap the old entry
+// into the name of the copy, or give the copy a second name that others use,
+// so a finished copy gets a name that says so first.
 func (d fmDestination) stage(ctx interface{ Err() error }, mode os.FileMode, write func(*os.File) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -676,11 +782,19 @@ func (d fmDestination) stage(ctx interface{ Err() error }, mode os.FileMode, wri
 	info, err := out.Stat()
 	if err != nil {
 		out.Close()
-		os.Remove(name)
-		return err
+		return fmt.Errorf("%w. An unfinished copy may be left at %s", err, name)
 	}
 	if err = write(out); err == nil {
 		err = out.Chmod(mode.Perm())
+	}
+	if err == nil && d.discard {
+		// Nothing else has the old contents once this is in place, so after a
+		// power cut the new ones must not be missing. A copy still has its
+		// source, and the old entry is in the trash: that is not worth a sync
+		// of every file. Where the system cannot sync, the write still counts.
+		if err = out.Sync(); fmUnsupported(err) {
+			err = nil
+		}
 	}
 	// Keep the staged ID live through the close (which can still report
 	// a write failure) and the subsequent exclusive capture.
@@ -696,17 +810,16 @@ func (d fmDestination) stage(ctx interface{ Err() error }, mode os.FileMode, wri
 	if closeErr := out.Close(); err == nil {
 		err = closeErr
 	}
-	if err == nil && d.replace != nil {
+	if err == nil {
 		aside := fmAsideName(d.path)
-		if err = os.Rename(name, aside); err == nil {
+		// An error can come after the rename was done.
+		if err = os.Rename(name, aside); err == nil || sameEntry(aside, info) {
 			name = aside
 		}
 	}
-	if err == nil {
-		_, err = d.publish(ctx, name, info, true)
+	if err != nil {
+		return fmUnfinished(name, info, err)
 	}
-	if err != nil && sameEntry(name, info) {
-		os.Remove(name)
-	}
+	_, err = d.publish(ctx, name, info, true)
 	return err
 }

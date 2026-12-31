@@ -245,9 +245,18 @@ type commitScript struct {
 	ghost  commitGhost
 }
 
-// run follows a script. From its last call it gives each state to visit,
-// with the one before it.
-func (w *commitWorld) run(script commitScript, visit func(call int, ghost commitGhost, from, to string)) {
+// commitKnown ends a run that comes to a state that another run already had.
+// See TestFmCommitState for why it cannot go on in another way.
+type commitKnown struct{}
+
+// run follows a script. From its last call it gives each state to visit, which
+// tells whether it is new.
+func (w *commitWorld) run(script commitScript, visit func(call int, ghost commitGhost, from, to string) (fresh bool)) {
+	defer func() {
+		if stop := recover(); stop != nil && stop != any(commitKnown{}) {
+			panic(stop)
+		}
+	}()
 	for _, dir := range []string{filepath.Dir(w.src), filepath.Dir(w.dst), w.bin, w.away} {
 		entries, err := os.ReadDir(dir)
 		w.must(err)
@@ -268,6 +277,7 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 	var before commitDisk
 	enter := func(pc string, fate fmOutcome) {
 		now := w.read()
+		did := g.did // before the call: a copy of ours that nobody else ever saw
 		if last != "" {
 			moved := func(i int) bool {
 				return (before[i].info == nil) != (now[i].info == nil) || now[i].info != nil && !os.SameFile(before[i].info, now[i].info)
@@ -282,7 +292,7 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 		}
 		// Everything that had a name has to have one still.
 		for _, f := range before {
-			if f.info == nil || now.has(f.info) || f.text == "chosen" && w.staged ||
+			if f.info == nil || now.has(f.info) || f.text == "chosen" && w.staged && !did ||
 				w.discard && slices.Contains([]string{"old", "hid", "eh"}, f.text) {
 				continue
 			}
@@ -295,6 +305,8 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 		switch pc {
 		case "dropSpare":
 			seen = now.same(1, 3)
+		case "unlinkS":
+			seen = now.same(0, 1)
 		case "putSUnlink", "backSUnlink":
 			seen = now.same(0, 3)
 		case "putDUnlink":
@@ -304,12 +316,14 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 		}
 		state := w.state(&now, seen, g, fate, pc)
 		at := g
-		visit(call, at, last, state)
+		if !visit(call, at, last, state) && call >= len(script.events) {
+			panic(commitKnown{})
+		}
 		last, before = state, now
 		if call >= len(script.events) {
 			return
 		}
-		for _, event := range script.events[call] {
+		for i, event := range script.events[call] {
 			w.other(event, &now)()
 			now = w.read()
 			if before.has(chosen) && !now.has(chosen) {
@@ -317,7 +331,10 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 			}
 			g.others(event, &before, &now)
 			state = w.state(&now, seen, g, fate, pc)
-			visit(call, at, last, state)
+			fresh := visit(call, at, last, state)
+			if !fresh && state != last && call == len(script.events)-1 && i == len(script.events[call])-1 {
+				panic(commitKnown{})
+			}
 			last, before = state, now
 		}
 	}
@@ -346,10 +363,12 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 			}
 			return nil
 		}
-		p.after = func(string) error {
-			if call <= len(script.events) && slices.Contains(script.events[call-1], "gone") {
+		p.after = func(_ string, err error) error {
+			if err != nil || call > len(script.events) {
+				return err
+			} else if slices.Contains(script.events[call-1], "gone") {
 				return os.ErrNotExist
-			} else if call <= len(script.events) && slices.Contains(script.events[call-1], "late") {
+			} else if slices.Contains(script.events[call-1], "late") {
 				return errCommitTest
 			}
 			return nil
@@ -365,7 +384,7 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 	enter(end, outcome)
 	// Whatever is under a random name now has to be in the message.
 	random := []string{before[2].path, before[3].path}
-	if left := before[0].text; left == "xd" || left == "ed" || left == "eh" && g.atSrc && before[5].info == nil && len(kept) == 0 || w.staged && left != "-" && left != "chosen" {
+	if left := before[0].text; left == "xd" || left == "ed" || left == "eh" && g.atSrc && before[5].info == nil && len(kept) == 0 || w.staged && left != "-" {
 		random = append(random, w.src)
 	}
 	for _, name := range random {
@@ -378,7 +397,7 @@ func (w *commitWorld) run(script commitScript, visit func(call int, ghost commit
 // commitEnd tells which of Ends in the model a message is. A report asks the
 // user to look somewhere.
 func commitEnd(message string) string {
-	for _, look := range []string{"Check ", "Look for ", "was left at "} {
+	for _, look := range []string{"Check ", "Look for ", "left at ", "in the trash"} {
 		if strings.Contains(message, look) {
 			return "report"
 		}
@@ -428,7 +447,7 @@ func (w *commitWorld) explore() {
 						return
 					}
 					script := scripts[i]
-					worker.run(script, func(call int, ghost commitGhost, from, to string) {
+					worker.run(script, func(call int, ghost commitGhost, from, to string) bool {
 						lock.Lock()
 						i, fresh := id(to)
 						if from != "" && from != to {
@@ -437,11 +456,11 @@ func (w *commitWorld) explore() {
 						}
 						lock.Unlock()
 						if !fresh {
-							return
+							return false
 						}
 						checkCommitState(w.t, to)
 						if slices.Contains([]string{`"ok">>`, `"retry">>`, `"kept">>`, `"report">>`}, to[strings.LastIndex(to, ",")+1:]) {
-							return
+							return true
 						}
 						// Get here again, and then have each event happen.
 						disk := worker.read()
@@ -456,6 +475,7 @@ func (w *commitWorld) explore() {
 							longer = append(longer, commitScript{then, ghost})
 							lock.Unlock()
 						}
+						return true
 					})
 				}
 			})
@@ -530,6 +550,120 @@ func TestFmCommitGraph(t *testing.T) {
 	}
 }
 
+// TestFmCommitState checks what TestFmCommitGraph relies on. A state there has
+// the disk, the next call and what we would say of the entry, but not the
+// variables of the code. Two runs that come to one state could then still go on
+// in different ways, and the second is not followed.
+//
+// The code has no input but the kind of operation and what its calls answer.
+// So this gives it every answer to every call, in every order, also those that
+// no disk could give. What comes next may only depend on what the state has.
+func TestFmCommitState(t *testing.T) {
+	for kind := range 5 { // as in TestFmCommitGraph
+		over, staged, discard := kind%2 == 1 || kind == 4, kind >= 2, kind == 4
+		t.Run(fmt.Sprintf("over=%t,staged=%t,discard=%t", over, staged, discard), func(t *testing.T) {
+			t.Parallel()
+			commitOrders(t, over, staged, discard)
+		})
+	}
+}
+
+func commitOrders(t *testing.T, over, staged, discard bool) {
+	dir := t.TempDir()
+	src, dst := fmTestFile(t, dir, "src", "chosen"), fmTestFile(t, dir, "dst", "old")
+	chosen, old := fmTestInfo(t, src), fmTestInfo(t, dst)
+	// The same entry with other contents. SameFile looks at the identity only.
+	if err := os.Link(dst, dst+".written"); err != nil {
+		t.Skip(err)
+	}
+	fmTestFile(t, dir, "dst", "written to")
+	written, other := fmTestInfo(t, dst), fmTestInfo(t, fmTestFile(t, dir, "other", "other"))
+	if !os.SameFile(old, written) || old.Size() == written.Size() {
+		t.Fatal("not the same entry with other contents")
+	}
+	if err := os.Remove(dst); err != nil {
+		t.Fatal(err)
+	}
+	type answer struct {
+		name string
+		info os.FileInfo
+		err  error
+	}
+	calls := []answer{{"ok", nil, nil}, {"failed", nil, errCommitTest}, {"gone", nil, os.ErrNotExist}, {"unsupported", nil, errors.ErrUnsupported}}
+	looks := []answer{{"nothing", nil, os.ErrNotExist}, {"failed", nil, errCommitTest}, {"chosen", chosen, nil}, {"old", old, nil}, {"written", written, nil}, {"other", other, nil}}
+	total := 0
+	next := map[string]string{} // from a state and an answer to a state
+	after := map[string]string{}
+	for scripts := [][]answer{{}}; len(scripts) > 0; {
+		script := scripts[len(scripts)-1]
+		scripts = scripts[:len(scripts)-1]
+		call, last, history := 0, "", ""
+		var pub *fmPublication
+		reach := func(state string) {
+			if was, seen := next[last]; seen && was != state {
+				t.Fatalf("from %q to %q after%s, but to %q after%s", last, was, after[last], state, history)
+			}
+			next[last], after[last] = state, history
+		}
+		var kept []string
+		d := fmDestination{path: dst, parent: fmTestInfo(t, dir), discard: discard, kept: &kept}
+		ctx := &fmMutationContext{Context: context.Background(), publishing: func(p *fmPublication) {
+			pub = p
+			p.answer = func(step string, look bool) (os.FileInfo, error) {
+				state := step + " " + fmFates[p.outcome]
+				if call > 0 {
+					reach(state)
+				}
+				if call == len(script) {
+					answers := calls
+					if look {
+						answers = looks
+					} else if step == "clean" || step == "cleanUp" || strings.HasPrefix(step, "trash") || strings.HasSuffix(step, "Look") {
+						answers = append(slices.Clone(calls), answer{"changed", nil, errFmChanged}) // these look too
+					}
+					for _, a := range answers {
+						scripts = append(scripts, append(slices.Clone(script), a))
+					}
+					panic(commitKnown{})
+				}
+				a := script[call]
+				call++
+				last = state + ", " + a.name
+				history += " " + step + ": " + a.name
+				return a.info, a.err
+			}
+		}}
+		func() {
+			defer func() {
+				if stop := recover(); stop != nil && stop != any(commitKnown{}) {
+					panic(stop)
+				}
+			}()
+			if over {
+				// Only publish looks at the disk, and it has to be there.
+				if err := os.Link(dst+".written", dst); err != nil {
+					t.Fatal(err)
+				}
+				defer os.Remove(dst)
+				d.replace = old
+			}
+			outcome, err := d.publish(ctx, src, chosen, staged)
+			end := "ok"
+			if err != nil {
+				end = commitEnd(err.Error())
+			} else if len(kept) > 0 {
+				end = "kept"
+			}
+			if pub == nil || outcome != pub.outcome {
+				t.Fatal("did not start")
+			}
+			reach(end + " " + fmFates[outcome])
+			total++
+		}()
+	}
+	t.Logf("%d orders of answers", total)
+}
+
 // checkCommitState has the main promises of the model, for systems and test
 // runs without it.
 func checkCommitState(t *testing.T, state string) {
@@ -539,12 +673,15 @@ func checkCommitState(t *testing.T, state string) {
 	if f[13] == "TRUE" {
 		t.Fatal("destroyed a file that nobody gave up", state)
 	}
-	if !staged && f[12] == "FALSE" && !slices.Contains(f[5:10], "chosen") {
+	if (!staged || f[16] == "TRUE") && f[12] == "FALSE" && !slices.Contains(f[5:10], "chosen") {
 		t.Fatal("the chosen file is gone", state)
 	}
 	if (pc == "ok" || pc == "retry") && (held != "-" || spare != "-" || src == "xd" || src == "ed" || src == "eh" && f[14] == "TRUE" && trash == "-" ||
 		slices.Contains([]string{"xs", "es"}, dst) || !slices.Contains([]string{"-", "old", "hid", "eh"}, trash)) {
 		t.Fatal("moved a file of another program without a word", state)
+	}
+	if staged && src != "-" && (pc == "ok" || pc == "retry") {
+		t.Fatal("left our own copy without a word", state)
 	}
 	ends := slices.Contains([]string{"ok", "retry", "kept", "report"}, pc)
 	if ends && (fate == "stayed" && (f[14] == "TRUE" || f[15] == "TRUE") || fate == "moved" && f[16] == "FALSE") ||
@@ -622,7 +759,7 @@ func TestFmEntryKinds(t *testing.T) {
 				for _, plain := range []bool{false, true} {
 					t.Run(fmt.Sprintf("%s over %q, move %v, plain %v", k.name, old, move, plain), func(t *testing.T) {
 						dir := t.TempDir()
-						t.Cleanup(func() { removeStagedTree(dir) })
+						t.Cleanup(func() { fmRemoveCopy(dir, fmTestInfo(t, dir)) })
 						src, dst := filepath.Join(dir, "src"), filepath.Join(dir, "dst")
 						k.make(t, src)
 						want := describe(t, src)

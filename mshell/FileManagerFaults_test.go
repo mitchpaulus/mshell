@@ -89,11 +89,11 @@ func faultRun(t *testing.T, op string, system, at int, late, dead bool) (failed,
 			}
 			return nil
 		}
-		p.after = func(string) error {
-			if calls == at && late {
+		p.after = func(_ string, err error) error {
+			if calls == at && late && err == nil {
 				return errCommitTest
 			}
-			return nil
+			return err
 		}
 	}
 	fm.output = &fmOutput{wake: make(chan struct{}, 1)}

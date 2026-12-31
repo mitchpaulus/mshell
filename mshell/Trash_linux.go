@@ -22,6 +22,26 @@ func fmTrash(ctx context.Context, absPath string, expected os.FileInfo) (fmOutco
 // fmTrashOld moves the entry at absPath to the trash, to be restored to
 // original, which is on the same file system.
 func fmTrashOld(ctx context.Context, absPath, original string, expected os.FileInfo) (fmOutcome, error) {
+	dir, err := os.OpenFile(filepath.Dir(original), fmDirectoryFlags, 0)
+	if err != nil {
+		return fmStayed, err
+	}
+	defer dir.Close()
+	outcome, err := trashAnywhere(ctx, absPath, original, expected)
+	if outcome != fmMoved || err != nil {
+		return outcome, err
+	}
+	// The trash has the path from before the entry moved.
+	parent, err := dir.Stat()
+	if err != nil || !sameDirectory(filepath.Dir(original), parent) {
+		return outcome, fmt.Errorf("it is in the trash, but its directory was moved at the same moment, so check where it belongs before you restore it to %s", original)
+	}
+	return outcome, nil
+}
+
+// trashAnywhere uses the trash of the home directory, or else that of the file
+// system of the entry.
+func trashAnywhere(ctx context.Context, absPath, original string, expected os.FileInfo) (fmOutcome, error) {
 	home := os.Getenv("XDG_DATA_HOME")
 	if home == "" {
 		dir, err := os.UserHomeDir()

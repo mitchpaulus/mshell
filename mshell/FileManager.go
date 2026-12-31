@@ -2447,7 +2447,11 @@ func (fm *FileManager) clipboardPaste() {
 	}()
 	for _, paths := range [][]string{cut, copied} {
 		for _, src := range paths {
-			outcome := fm.pasteOne(src, done < len(cut), parent, &kept)
+			move, id := done < len(cut), ""
+			if move {
+				id = ids[done]
+			}
+			outcome := fm.pasteOne(src, move, id, parent, &kept)
 			retire, count, more := fmBatchStep(outcome, fm.failure != nil, fm.cancelled)
 			if retire {
 				retired++
@@ -2465,7 +2469,9 @@ func (fm *FileManager) clipboardPaste() {
 	}
 }
 
-func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept *[]string) fmOutcome {
+// pasteOne copies the entry at src, or moves it if it is the one that the cut
+// with this ID was made of.
+func (fm *FileManager) pasteOne(src string, move bool, id string, parent os.FileInfo, kept *[]string) fmOutcome {
 	base := filepath.Base(src)
 	dest := fmDestination{path: filepath.Join(fm.currentDir, base), parent: parent, kept: kept}
 	version := src == dest.path
@@ -2479,6 +2485,16 @@ func (fm *FileManager) pasteOne(src string, move bool, parent os.FileInfo, kept 
 		source, err = pins.entry(src)
 		if err != nil {
 			return err
+		}
+		if move {
+			// It stays open from here on, so install takes no other one.
+			entry, err := fmEntryID(pins[0])
+			if err != nil {
+				return err
+			}
+			if err := checkCut(id, entry); err != nil {
+				return fmt.Errorf("%s: %w", src, err)
+			}
 		}
 		existing, err = pins.entry(dest.path)
 		if errors.Is(err, fs.ErrNotExist) {

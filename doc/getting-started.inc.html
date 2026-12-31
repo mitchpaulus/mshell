@@ -895,8 +895,15 @@ The rest of the paste goes on, and the message at the end names every such file.
 </p>
 
 <p>
+A cut is of one entry, and a paste only moves that one.
+If another program replaced it in the meantime, the paste says so and moves nothing. Cut it again to move the new one.
+Some editors save by replacing the file, so this can also happen after you edit a file that you cut.
+</p>
+
+<p>
 If another program saves a file at the source or the destination during a rename, move, copy or overwrite, the file manager does not remove that file.
 The message says which paths to check when the names changed at the same moment.
+If a directory was moved meanwhile, the message has its new path or says that it is not certain.
 If it makes a hard link from the source to the destination at that moment, both names stay, and the paste stops with such a message.
 Once an entry has its new name, another program can replace it there, as it can replace any file.
 </p>
@@ -921,13 +928,18 @@ After a kill, look for these names in both directories:
 </p>
 
 <ul>
-    <li><code>name.fm-old-*</code> can be the only copy of a file: the one that was replaced, the one that was moved, or one that another program saved. Compare it with <code>name</code> before you delete it, or rename it back.</li>
+    <li><code>name.fm-old-*</code> can be the only copy of a file: the one that was replaced, the one that was moved, or one that another program saved. It can also be a finished copy that did not get its name. Compare it with <code>name</code> before you delete it, or rename it back.</li>
     <li><code>.fm-copy-*</code> and <code>.fm-stage-*</code> are unfinished copies. What they were copied from is still in place, so they can be deleted.</li>
-    <li>The original name of an entry you cut can have the old file from the destination. Check the contents before you paste that cut again.</li>
+    <li>The original name of an entry you cut can have the old file from the destination. Pasting that cut again does not move it.</li>
 </ul>
 
 <p>
-This does not cover a power cut, or another computer that changes the same files on a network drive at the same moment.
+None of this is promised after a power cut or a crash of the system, since the file manager does not wait until the disk has everything.
+A file that was just pasted can then be empty or missing, so wait a moment, or run <code>sync</code>, before you cut the power or delete what you copied.
+The exception is <code>writeFile</code> in a binding, which does not keep the old file:
+the new contents are on the disk before they replace it, so on most local file systems you have either the old or the new ones.
+Appending to a file is not covered.
+It is also not promised if another computer changes the same files on a network drive at the same moment.
 Keep a backup of files that matter.
 A few file systems can neither rename without replacing nor make hard links. Renaming, pasting and trashing files there fails.
 Long failure messages appear again on standard error when you leave.

@@ -121,7 +121,7 @@ func TestFmCommitBoundary(t *testing.T) {
 			if (err == nil) != (point == "complete") || fileText(t, dir, "file") != want {
 				t.Fatalf("commit %v, wanted %q", err, want)
 			}
-			if files, _ := filepath.Glob(filepath.Join(dir, ".fm-*")); len(files) != 0 {
+			if files, _ := filepath.Glob(filepath.Join(dir, "*.fm-*")); len(files) != 0 {
 				t.Fatalf("staging files left: %v", files)
 			}
 		})

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"io"
 	"os"
@@ -397,19 +396,14 @@ func (d fmDestination) copyEntry(ctx context.Context, src string, expected os.Fi
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if sameEntry(tmp, stage) {
-				removeStagedTree(tmp)
-			}
-		}()
-		if err := copyChildren(ctx, src, tmp, stage, false, nil); err != nil {
-			return err
+		if err = copyChildren(ctx, src, tmp, stage, false, nil); err == nil {
+			err = os.Chmod(tmp, info.Mode().Perm())
 		}
-		if err := os.Chmod(tmp, info.Mode().Perm()); err != nil {
-			return err
+		if err == nil && !sameEntry(src, info) {
+			err = errFmChanged
 		}
-		if !sameEntry(src, info) {
-			return errFmChanged
+		if err != nil {
+			return fmUnfinished(tmp, stage, err)
 		}
 		_, err = d.publish(ctx, tmp, stage, true)
 		return err
@@ -438,10 +432,7 @@ func (d fmDestination) copyLink(ctx context.Context, src string, info os.FileInf
 	if err != nil {
 		return err
 	}
-	tmp := filepath.Join(filepath.Dir(d.path), ".fm-copy-"+rand.Text())
-	if d.replace != nil {
-		tmp = fmAsideName(d.path) // see stage
-	}
+	tmp := fmAsideName(d.path) // see stage
 	if err := os.Symlink(target, tmp); err != nil {
 		return err
 	}
@@ -449,26 +440,11 @@ func (d fmDestination) copyLink(ctx context.Context, src string, info os.FileInf
 	if err != nil {
 		return err
 	}
-	err = errFmChanged
-	if sameEntry(src, info) {
-		_, err = d.publish(ctx, tmp, link, true)
+	if !sameEntry(src, info) {
+		return fmUnfinished(tmp, link, errFmChanged)
 	}
-	if err != nil && sameEntry(tmp, link) {
-		os.Remove(tmp)
-	}
+	_, err = d.publish(ctx, tmp, link, true)
 	return err
-}
-
-// removeStagedTree removes a copy that was not finished. Directories in it
-// can have the permissions of the original already.
-func removeStagedTree(dir string) {
-	filepath.WalkDir(dir, func(path string, entry os.DirEntry, err error) error {
-		if entry != nil && entry.IsDir() {
-			os.Chmod(path, 0700)
-		}
-		return nil
-	})
-	os.RemoveAll(dir)
 }
 
 func copyChildren(ctx context.Context, src, dest string, parent os.FileInfo, merge bool, kept *[]string) error {

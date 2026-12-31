@@ -29,7 +29,7 @@ const hubArgument = "__fm-hub"
 
 // hubProtocol is the version of what is sent. Change it with the frames, or
 // panes of different versions of msh misunderstand each other.
-const hubProtocol = 2
+const hubProtocol = 3
 
 const (
 	hubStartTimeout = 5 * time.Second  // for a hub to say that it listens

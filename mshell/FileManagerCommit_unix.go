@@ -28,6 +28,7 @@ func fmRename(from *os.File, src string, dir *os.File, dst string) error {
 // fmLinkExclusive is fmMoveExclusive for file systems without that. A
 // directory cannot have two names, but a rename of one only ever replaces
 // an empty directory. The slash makes it fail for anything else at src.
+// linked is false if there certainly is no second name.
 func fmLinkExclusive(from *os.File, src string, dir *os.File, dst string) (linked bool, err error) {
 	info, err := fmLookAt(from, src)
 	if err != nil {
@@ -38,7 +39,7 @@ func fmLinkExclusive(from *os.File, src string, dir *os.File, dst string) (linke
 	}
 	err = unix.Linkat(int(from.Fd()), filepath.Base(src), int(dir.Fd()), filepath.Base(dst), 0)
 	if fmUnsupported(err) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EMLINK) {
-		err = fmt.Errorf("this file system cannot do that without a risk of replacing another file: %w", err)
+		return false, fmt.Errorf("this file system cannot do that without a risk of replacing another file: %w", err)
 	}
 	return true, err
 }

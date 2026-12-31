@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 
 	"golang.org/x/sys/windows"
@@ -76,4 +77,19 @@ func fmOpenIdentity(path string, flags uint32) (*os.File, error) {
 		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
 	}
 	return os.NewFile(uintptr(h), path), nil
+}
+
+// A directory cannot be moved while we hold an entry in it open.
+func fmDirectoryPath(*os.File) string { return "" }
+
+// fmEntryID tells an entry from any other that gets its name later, also if
+// nobody holds it open. NTFS does not use an index again. Other file systems
+// can, so it has the time when the entry was made too.
+func fmEntryID(f *os.File) (string, error) {
+	var s windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &s); err != nil {
+		return "", &os.PathError{Op: "stat", Path: f.Name(), Err: err}
+	}
+	return fmt.Sprintf("%x.%x.%x.%x.%x", s.VolumeSerialNumber, s.FileIndexHigh, s.FileIndexLow,
+		s.CreationTime.HighDateTime, s.CreationTime.LowDateTime), nil
 }
