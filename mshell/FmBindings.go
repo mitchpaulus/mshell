@@ -167,6 +167,16 @@ func isLineEdit(k editOpKind) bool { return k <= opDeleteToEnd }
 // isMove reports whether the op only moves the cursor, or scrolls the help.
 func (op fmOp) isMove() bool { return op.kind <= fmOpUpBy }
 
+// movesAround reports whether the op only changes what is shown, so
+// cutting it short to leave loses nothing.
+func (op fmOp) movesAround() bool {
+	switch op.kind {
+	case fmOpParent, fmOpCd, fmOpReload:
+		return true
+	}
+	return op.isMove() || op.kind == fmOpCursorTo
+}
+
 // runsIn reports whether the op can run in mode m (section 5.2).
 func (op fmOp) runsIn(m fmMode) bool {
 	switch {

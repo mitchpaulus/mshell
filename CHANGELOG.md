@@ -158,6 +158,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A position, or a dict value, can be a quoted string, number, bool, path, rune, `none`, `null`,
   an enum member without payload values, or another list or dict pattern:
   `['cp' from to]`, `[...rest '--help']`, `[["num" a] ["op" "+"] ["num" b]]`, `{ 'cmd': 'move', 'to': [x y] }`.
+- The file manager follows changes to the directory shown, and to the folder previewed, as they happen. Listings, sizes and previews load in the background.
+  Press Escape to cancel a batch. A move already in progress settles before the next command, and a completed move leaves any newer cut of the same path alone.
+  Overwriting a file puts the old one in the trash. Without a trash it stays beside the new one, and a message names it.
+  Rename, paste and overwrite do not remove a file that another program saves at the same moment, and name every path to check if one did.
+  If a drive fails so that nobody can tell whether a cut entry moved, it leaves the clipboard, and the message says where to look.
+  On Linux, an entry on another filesystem goes to the trash of that filesystem instead of being copied.
+  On Windows, the system asks before trash deletes something for good, such as on a drive without a recycle bin.
+  Close older file managers before upgrading because they cannot read newly saved cuts.
+  Rename and paste protect newly occupied names, failed operations stay visible through queued quits, and a failed startup read discards pending commands.
+  A binding can reload, move to a named entry and act on it in order. A missing name or failed `fmCd` stops the binding.
+  A move onto another hard link to the same file keeps the cut pending.
+  A paste only moves the entry that was cut. If another program replaced it since, the paste says so, and you can cut it again.
+  Time-limited file manager bindings prepare a replacement before `writeFile` changes an existing file.
+  A cut after a rename uses the new name, and `yy` started while the parent loads follows the cursor to the directory you left.
+- The file manager's clipboard and bookmarks show at once in every file manager that is open. A small background process shares them while any is open.
 
 ### Changed
 
@@ -291,6 +306,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The file manager redraws when the terminal is resized, also while it asks a question. Before, it kept the old size until another program had run in it.
 - Pressing Enter after completing an executable path such as `` `./my-binary` `` now runs the command.
   A backtick path without a directory separator still pushes a path onto the stack.
 - Type checker: whether the elements of a list or the branches of an `if` or `match` have a common type no longer depends on their order.

@@ -29,8 +29,10 @@
 # gzip data written one after another decompresses as one. zlib does not.
 @data compressionGzip compress gz!
 @gz @gz + compressionGzip decompress ? utf8Str w
+# Its error counts bytes, and how many compress gives differs between versions of Go, so use the data above.
 @data compressionZlib compress z!
-@z @z + compressionZlib decompress str wl
+"78dacb48cdc9c957c84027b90070be08bb" hexDecode known!
+@known @known + compressionZlib decompress str wl
 
 # Data in another format, a changed checksum, and data that is not compressed.
 @gz compressionZlib decompress str wl

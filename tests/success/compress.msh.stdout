@@ -17,7 +17,7 @@ hello hello hello hello
 hello hello hello hello
 hello hello hello hello
 hello hello hello hello
-err(21 bytes follow the end of the zlib data)
+err(17 bytes follow the end of the zlib data)
 err(the data does not start with a zlib header)
 err(the data does not start with a gzip header)
 err(the zlib checksum does not match the decompressed data)

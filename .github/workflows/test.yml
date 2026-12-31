@@ -39,6 +39,15 @@ jobs:
     - name: Run Go unit tests
       run: cd mshell && go test -v
 
+    - name: Run file manager tests with the race detector
+      run: cd mshell && go test -race -run 'Test(Fm|DirWatch|Hub|Share|ReplaceFile|TerminalRead)'
+
+    - name: Check the file manager models and replay Go traces
+      run: |
+        curl -fsSL -o "$RUNNER_TEMP/tla2tools.jar" https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+        echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c
+        TLA2TOOLS="$RUNNER_TEMP/tla2tools.jar" formal-ver/file-manager/check.sh
+
     - name: Test mshell end-to-end
       run:  cd tests && ./test.sh
 
@@ -50,3 +59,35 @@ jobs:
 
     - name: Run awk example tests
       run: cd examples/awk && ./test.sh
+
+  file-manager-filesystems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: 'go.mod'
+    - name: Check the native file manager filesystem operations
+      working-directory: mshell
+      run: |
+        go build -o mshell
+        go test -run '^TestFm(BindingWrite|BindingWriteSymlinkParent|CommitBoundary|CommitState|CommitGraph|CutGraph|Faults|Kill|NoTrash|EntryKinds|RenameCase|LeftoverReceipt|PendingParent|RenameThenCut|FailedCdStopsPaste|CutHardLink|CutInPlace|ReloadBeforeCut|FileOpsTraces|ReplacedDuringQuestion|WrongEntry|RenameConflict|CopyTree|CopyLink|ReusedID|EscapeBeforeMutation|CdParent|RetireCut)$'
+
+  file-manager-proof:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: 'go.mod'
+    - name: Check the file manager commit proof
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends coq
+        formal-ver/file-manager/check-proof.sh
+    - name: Verify tests and proof reject faulty production transitions
+      run: formal-ver/file-manager/check-mutations.sh --proof

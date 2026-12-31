@@ -507,6 +507,11 @@ func main() {
 		return
 	}
 
+	if len(os.Args) == 3 && os.Args[1] == hubArgument {
+		os.Exit(RunFileManagerHub(os.Args[2]))
+		return
+	}
+
 	if len(os.Args) >= 2 && os.Args[1] == "fm" {
 		startDir := ""
 		if len(os.Args) >= 3 {

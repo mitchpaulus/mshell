@@ -121,7 +121,7 @@ func fmTestManager(t *testing.T, source string, entries ...string) *FileManager 
 		t.Fatal("the bindings failed")
 	}
 	fm := &FileManager{ev: ev, definitions: file.Definitions, rows: 20, cols: 80, currentDir: dir, startedIn: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
 	return fm
 }
 
@@ -274,7 +274,7 @@ func TestFmSelection(t *testing.T) {
 		t.Fatalf("selected across directories: %v", fm.selected.list())
 	}
 	feedInput(fm, "d")
-	cut, _ := loadClipboard()
+	cut, _ := fm.share.contents.clipboard.lists()
 	if len(cut) != 2 || fm.selected.len() != 0 {
 		t.Fatalf("cut %v, still selected %v", cut, fm.selected.list())
 	}
@@ -539,7 +539,7 @@ func TestFmResolveMatchesDefinition(t *testing.T) {
 func TestFmDefaultEffects(t *testing.T) {
 	fm := fmTestManager(t, "", "a/", "b.txt")
 	feedInput(fm, "jyy")
-	if _, copied := loadClipboard(); len(copied) != 1 {
+	if _, copied := fm.share.contents.clipboard.lists(); len(copied) != 1 {
 		t.Fatalf("y y copied %v", copied)
 	}
 	feedInput(fm, "ggl", "p")
@@ -547,7 +547,7 @@ func TestFmDefaultEffects(t *testing.T) {
 		t.Fatalf("p left %v", names(fm))
 	}
 	feedInput(fm, "c")
-	if cut, copied := loadClipboard(); len(cut)+len(copied) != 0 {
+	if cut, copied := fm.share.contents.clipboard.lists(); len(cut)+len(copied) != 0 {
 		t.Fatalf("c left %v %v", cut, copied)
 	}
 	if err := os.WriteFile(filepath.Join(fm.currentDir, "new"), nil, 0644); err != nil {

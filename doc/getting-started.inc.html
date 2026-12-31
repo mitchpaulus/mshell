@@ -779,11 +779,11 @@ and <code>fmHelp</code> and <code>fmHelpClose</code> to the help screen and back
         <tr> <td><code>fmTop</code>, <code>fmBottom</code></td> <td>Move the cursor to the first or last entry.</td> </tr>
         <tr> <td><code>fmDownBy FmDistance</code>, <code>fmUpBy FmDistance</code></td> <td>Move the cursor by a distance: <code>fmRows int</code> entries, or <code>fmPercent float</code> percent of the rows shown, so <code>50.0 fmPercent</code> is half a screen and follows the window as it is resized. It is at least one entry, and a distance of 0 or less makes the binding inert.</td> </tr>
         <tr> <td><code>fmSearchNext</code>, <code>fmSearchPrev</code></td> <td>Move the cursor to the next or previous match of the last search.</td> </tr>
-        <tr> <td><code>fmCursorTo str</code></td> <td>Put the cursor on the entry with this name, if there is one.</td> </tr>
+        <tr> <td><code>fmCursorTo str</code></td> <td>Put the cursor on the entry with this name. If it is missing, show an error and stop the binding.</td> </tr>
         <tr> <td colspan="2"><em>In <code>fmModeNormal</code>.</em></td> </tr>
         <tr> <td><code>fmOpen</code></td> <td>Enter the directory under the cursor, or open the file: a text file in <code>$EDITOR</code>, anything else with the system's opener.</td> </tr>
         <tr> <td><code>fmParent</code></td> <td>Show the parent directory, with the cursor on the one you left. On Windows, at a drive's root, show the drives.</td> </tr>
-        <tr> <td><code>fmCd str</code></td> <td>Show this directory, absolute or under the one shown. A bare <code>~/repos</code> is a <code>str</code> after <code>~</code> is replaced.</td> </tr>
+        <tr> <td><code>fmCd str</code></td> <td>Show this directory, absolute or under the one shown. Follow links and <code>..</code> in the order the operating system resolves them. If the path cannot be found, is not a directory or changes before the listing arrives, show an error and stop the binding. A bare <code>~/repos</code> is a <code>str</code> after <code>~</code> is replaced.</td> </tr>
         <tr> <td><code>fmReload</code></td> <td>Read the directory again.</td> </tr>
         <tr> <td><code>fmOpenEditor</code></td> <td>Open the selected files, or the file under the cursor, in <code>$EDITOR</code> (<code>vi</code> when that is not set).</td> </tr>
         <tr> <td><code>fmToggle</code></td> <td>Add the entry under the cursor to the selection, or take it out.</td> </tr>
@@ -828,7 +828,136 @@ Entries stay selected when you change directory, so entries from several directo
 or else on the entry under the cursor, and then clear the selection.
 A selected entry that no longer exists is left out, and the message after says how many were.
 The selection lasts while the file manager runs.
-The file-manager clipboard is a file, shared by every file manager you open, until it is pasted or cleared.
+</p>
+
+<p>
+Open file managers share the file-manager clipboard and bookmarks.
+If you try to paste or go to a bookmark before they have loaded, the file manager may ask you to try again.
+You can still cut, copy and set bookmarks.
+If too many unsaved changes build up, the file manager tells you when it skips a change.
+Saved bookmarks and clipboard entries survive closing the last file manager.
+Cut entries stay on the clipboard until you paste them, and copied entries stay until you clear it.
+Paste uses the list you started with, even if another file manager changes the clipboard.
+Finishing a move leaves a newer cut of the same path on the clipboard.
+Close older versions of the file manager before upgrading. They cannot read cuts saved by this version.
+If only part of the batch succeeds, the message gives the count and the remaining cut entries stay on the clipboard.
+If a drive stops answering and the file manager cannot tell whether an entry moved, that entry leaves the clipboard too,
+since another file can have its old name by then. The message says where to look. Cut the entry again if it is still there.
+If a change could not be saved or the file manager is still waiting for confirmation after two seconds when you quit,
+it prints a warning on standard error.
+</p>
+
+<p>
+Directory listings, file sizes and previews appear as they become available.
+The entries, and the preview of a folder, follow what other programs do.
+On some network drives, changes made by another computer are not reported.
+<code>fmReload</code> reads the directory again.
+When a binding uses the entries after <code>fmReload</code>, it waits for a read started after the request.
+For example, <code>[fmReload 'report' fmCursorTo fmCut]</code> with no selection cuts <code>report</code> or stops if it cannot be found.
+After a rename, the file manager waits for a fresh listing and selects the new name before running the next command.
+If you start <code>yy</code> while the parent directory is loading, it uses the cursor position established when the listing arrives.
+</p>
+
+<p>
+While a file operation is taking time, you can still move the cursor with the usual single keys.
+Other commands wait their turn, also quitting and going to the parent directory, so typing <code>pq</code> finishes the paste and then quits.
+If the operation fails, the file manager stays open to show why, even if you typed several quit keys.
+Press quit again after the message appears.
+If the starting directory cannot be read, the file manager discards pending commands before returning to the original directory.
+Press Escape to request cancellation and discard queued keys.
+You can leave a pending read immediately.
+Once a move or replacement has started, the file manager waits for the filesystem result before running another command or quitting.
+This can take as long as the filesystem takes to respond.
+If the current move finishes, it leaves the cut list and the rest of the batch stops.
+When only a directory is still loading, you can quit or go to the parent directory at once.
+Changes already made stay in place, and a system call that has started may still finish.
+An editor or a command given the terminal takes input itself until it returns.
+</p>
+
+<p>
+When you paste, choose <code>o</code> to overwrite an existing entry or <code>v</code> to use a numbered name.
+Declining a conflict cancels the rest of the paste and discards queued keys.
+The cancellation message stays visible through queued quits.
+If the source and destination of a move are hard links to the same file, overwriting is refused and the cut stays on the clipboard.
+Use a numbered name to move it instead.
+Moving a directory over another directory also requires a different name.
+Overwriting a folder by copying into it merges the contents and may replace matching names inside it.
+If the merge stops partway through, files already copied stay in place.
+If a new name is taken while a copy or move is in progress, paste reports a conflict.
+</p>
+
+<p>
+When you answer a rename, overwrite or trash question, the file manager checks the identity of the entry it opened before asking.
+A replacement at the same name cannot inherit that approval.
+Changes to the contents of the same open file can still occur.
+</p>
+
+<p>
+An overwrite puts the old file in the trash, with anything that another program wrote to it at the last moment.
+It takes up space until you empty the trash.
+If there is no trash for that file system, the old file stays under its name with <code>.fm-old-</code> and a random ending,
+in the directory of the new file or of the entry you moved.
+The rest of the paste goes on, and the message at the end names every such file.
+<code>writeFile</code> in a binding is different: like in a script, it replaces the contents without keeping the old ones.
+</p>
+
+<p>
+A cut is of one entry, and a paste only moves that one.
+If another program replaced it in the meantime, the paste says so and moves nothing. Cut it again to move the new one.
+Some editors save by replacing the file, so this can also happen after you edit a file that you cut.
+</p>
+
+<p>
+If another program saves a file at the source or the destination during a rename, move, copy or overwrite, the file manager does not remove that file.
+The message says which paths to check when the names changed at the same moment.
+If a directory was moved meanwhile, the message has its new path or says that it is not certain.
+If it makes a hard link from the source to the destination at that moment, both names stay, and the paste stops with such a message. On Windows the move is completed instead.
+Once an entry has its new name, another program can replace it there, as it can replace any file.
+</p>
+
+<p>
+What a sudden end of the file manager, such as a kill, can leave depends on the file system:
+</p>
+
+<table>
+    <thead>
+        <tr> <th>File system</th> <th>Overwrite</th> <th>After a kill</th> </tr>
+    </thead>
+    <tbody>
+        <tr> <td>Most local ones on Linux, APFS on macOS</td> <td>Swaps the two files in one step</td> <td>The name always has the old or the new file.</td> </tr>
+        <tr> <td>Windows, sshfs</td> <td>Renames the old file to <code>name.fm-old-*</code> first</td> <td>The name can be missing.</td> </tr>
+        <tr> <td>NFS, Windows drives in WSL</td> <td>The same, and then makes a hard link</td> <td>The name can be missing, or an entry you moved can have both its names.</td> </tr>
+    </tbody>
+</table>
+
+<p>
+After a kill, look for these names in both directories:
+</p>
+
+<ul>
+    <li><code>name.fm-old-*</code> can be the only copy of a file: the one that was replaced, the one that was moved, or one that another program saved. It can also be a finished copy that did not get its name. Compare it with <code>name</code> before you delete it, or rename it back.</li>
+    <li><code>.fm-copy-*</code> and <code>.fm-stage-*</code> are unfinished copies. What they were copied from is still in place, so they can be deleted.</li>
+    <li>The original name of an entry you cut can have the old file from the destination. Pasting that cut again does not move it.</li>
+</ul>
+
+<p>
+None of this is promised after a power cut or a crash of the system, since the file manager does not wait until the disk has everything.
+A file that was just pasted can then be empty or missing, so wait a moment, or run <code>sync</code>, before you cut the power or delete what you copied.
+The exception is <code>writeFile</code> in a binding, which does not keep the old file:
+the new contents are on the disk before they replace it, so on most local file systems you have either the old or the new ones.
+Appending to a file is not covered.
+It is also not promised if another computer changes the same files on a network drive at the same moment.
+Keep a backup of files that matter.
+A few file systems can neither rename without replacing nor make hard links. Renaming, pasting and trashing files there fails.
+Long failure messages appear again on standard error when you leave.
+</p>
+
+<p>
+On Linux, an entry goes to the trash of its own file system.
+That is <code>~/.local/share/Trash</code>, or <code>.Trash/&lt;user id&gt;</code> or <code>.Trash-&lt;user id&gt;</code> at the top of another file system.
+If none can be made there, trashing fails.
+If it is not certain that an entry reached the trash, the trash keeps the note of where it came from, so that it can be restored.
+On Windows, the system asks before it deletes something for good, such as on a drive without a recycle bin.
 </p>
 
 <h2 id="getting-started-fm-prompts">Prompts</h2>
@@ -843,7 +972,7 @@ The file-manager clipboard is a file, shared by every file manager you open, unt
     </thead>
     <tbody>
         <tr> <td><code>fmPromptSearch</code></td> <td><code>/</code> and an empty line; the matches are highlighted as you type</td> <td>Put the cursor on the first match at or after it. Case does not matter.</td> </tr>
-        <tr> <td><code>fmPromptRename</code></td> <td><code>rename:</code> and the name of the entry under the cursor, the cursor before its extension</td> <td>Rename the entry, and put the cursor on it.</td> </tr>
+        <tr> <td><code>fmPromptRename</code></td> <td><code>rename:</code> and the name of the entry under the cursor, the cursor before its extension</td> <td>Give the entry an unused name in the same directory and put the cursor on it.</td> </tr>
         <tr> <td><code>fmPromptAsk str str (str FmState -- Maybe[FmProgram])</code></td> <td>The first string as the label, the second as the line, the cursor at its end</td> <td>Run the quotation with the line and the state, and then the program it returns.</td> </tr>
     </tbody>
 </table>
@@ -851,7 +980,7 @@ The file-manager clipboard is a file, shared by every file manager you open, unt
 <p>
 The line holds at most 4096 bytes, so any path fits. An edit that would make it longer is not done, and a message says so.
 The quotation of <code>fmPromptAsk</code> runs after the line has closed, so the state it is given is in <code>fmModeNormal</code>,
-and like a <code>fmFunc</code> quotation it runs on its own stack and is stopped after 1 second.
+and like a <code>fmFunc</code> quotation it runs on its own stack with a 1 second time limit.
 Anything slow or interactive goes in the program it returns, as an <code>fmRun</code> or <code>fmRunWait</code>:
 </p>
 
@@ -896,7 +1025,24 @@ The mode and the prompt line are kept, so <code>fmRun</code> pressed while renam
 <p>
 A <code>fmFunc</code> quotation, and the quotations of <code>fmPromptAsk</code> and <code>fmRunOps</code>, are given an <code>FmState</code>.
 A <code>fmFunc</code> returns <code>just</code> the program to run, or <code>none</code> to decline,
-and runs as a shell binding's quotation does: on its own stack, stopped after 1 second, with what it prints not shown, and a failure shown at the bottom.
+and runs on its own stack.
+The file manager captures its output and shows failures at the bottom.
+After 1 second the file manager requests cancellation and discards the result.
+Some system calls cannot be interrupted.
+While a cancelled quotation finishes, you can browse files, but another quotation and the return to the calling shell may have to wait.
+Use <code>fmRun</code> or <code>fmRunWait</code> for slow or interactive work.
+</p>
+
+<p>
+In the time-limited quotations of <code>fmFunc</code> and <code>fmPromptAsk</code>,
+<code>writeFile</code> prepares a replacement before changing the destination.
+It requires a writable directory and follows links to existing regular files.
+Replacement preserves ordinary permission bits, but other hard links still refer to the old file and ownership and other metadata can change.
+New files start with mode <code>0600</code> on Unix.
+<code>appendFile</code> appends directly to an existing regular file.
+Both operations reject special files.
+Cancellation can stop a write before the final rename or append begins.
+A write already in progress may finish, and an append can be partial on error.
 </p>
 
 <table class="function-table">

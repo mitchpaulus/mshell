@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,10 +16,8 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
-	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -31,12 +30,20 @@ type previewRequest struct {
 	maxLines   int
 	onlineOnly bool // file data is only in the cloud; do not read it
 	gen        uint64
+	serial     uint64
 	// Pixel size that an image preview must fit in. Zero when images are
 	// not drawn.
 	imageW int
 	imageH int
 	// Width over height of one image pixel on screen.
 	pixelAspect float64
+	// maxCols is the most of a line that any preview pane can show.
+	maxCols int
+	// known is the stamp of the preview shown already, if there is one.
+	known previewStamp
+	// watcher is set to have a folder watched. The watch reports to changed.
+	watcher *dirWatcher
+	changed chan<- struct{}
 }
 
 type previewResult struct {
@@ -44,6 +51,10 @@ type previewResult struct {
 	lines []string
 	image imagePreview // drawn below the lines, if the file is an image
 	gen   uint64
+	serial uint64
+	stamp previewStamp
+	same  bool      // the preview shown is still right, and there are no lines
+	watch *dirWatch // of a folder, or nil
 }
 
 // imagePreview is an image preview encoded as sixel data.
@@ -57,6 +68,12 @@ type imagePreview struct {
 type folderStateRequest struct {
 	dir   string
 	names []string
+}
+
+// folderState is the sync status of a folder.
+type folderState struct {
+	path  string
+	state cloudFileState
 }
 
 // folderStateRenderInterval limits how often arriving folder states redraw the screen.
@@ -145,7 +162,7 @@ func (fm *FileManager) cloudState(entry os.DirEntry) cloudFileState {
 		return cloudFileNotManaged
 	}
 	if entry.IsDir() {
-		if state, ok := fm.folderCloudStates[fm.selectedEntryPath(entry)]; ok {
+		if state, ok := fm.folderCloudStates[string(fm.entryPath(entry.Name()))]; ok {
 			return state
 		}
 	}
@@ -192,6 +209,7 @@ type FileManager struct {
 	oldState   term.State
 
 	currentDir string
+	listing    fmListing // how entries follows currentDir (FileManagerListing.go)
 	entries    []os.DirEntry
 	cursor     int
 	offset     int
@@ -202,12 +220,12 @@ type FileManager struct {
 	// while rendering, so a background worker fills this map by folder path.
 	folderCloudStates     map[string]cloudFileState
 	folderStateReqCh      chan folderStateRequest
+	folderStateChan       chan []folderState // what the worker found
 	folderStatesRequested bool // the current listing's folders were sent to the worker
 
-	// File sizes in bytes by path, -1 when the size cannot be read. Filled as
-	// entries are drawn, since sizes need a stat call per file outside
-	// Windows. Cached until the directory is reloaded.
-	entrySizes map[string]int64
+	// File sizes by name. Filled as entries are drawn, since sizes need a
+	// stat call per file outside Windows.
+	entrySizes map[string]entrySize
 
 	// Directory summary for the bottom row. The total size is shown only once
 	// every file's size is in entrySizes: always on Windows, where sizes come
@@ -219,13 +237,20 @@ type FileManager struct {
 
 	hostname string
 	username string
+	userNameReady <-chan string
 
 	previewCache  map[string][]string // cached preview lines per file path
 	previewReqCh  chan previewRequest  // sends requests to the preview worker
 	previewChan   chan previewResult   // receives results from the preview worker
-	previewDone   chan struct{}        // closed, under renderMu, to shut down background goroutines
-	previewWG     sync.WaitGroup       // the preview receiver; the workers are not waited for
-	previewGen    uint64               // bumped on selection change; stale results are dropped
+	previewDone   chan struct{}        // closed to shut down the background workers, which are not waited for
+	previewGen    uint64               // bumped when the directory or the size changes; older results are dropped
+	previewSerial, previewShown uint64
+	previewStamps map[string]previewStamp // of the previews in previewCache
+	previewFor     string        // the path of the last request, or ""
+	previewPaused  bool // leave folder handles closed during edits
+	previewUnsure  bool          // what is previewed may have changed since
+	previewWatch   *dirWatch     // of the previewed folder, or nil
+	previewChanged chan struct{} // holds one report of that watch
 	previewImages map[string]imagePreview // cached image per file path, for image files
 	// Paths in the order their images were cached, oldest first, and the
 	// total size of the cached images. Used to drop the oldest images once
@@ -242,16 +267,51 @@ type FileManager struct {
 
 	ttyOut *os.File // where TUI output goes (may differ from stdout)
 
-	bookmarks map[byte]string
+	output *fmOutput
+	// What drawing uses again for every frame, so it allocates nothing:
+	// the frame, a name being shortened, and a path (entryPath).
+	screen  bytes.Buffer
+	label   []byte
+	path    []byte
+	pathDir string // the directory in path, of pathLen bytes
+	pathLen int
+
+	// lower holds the entries' names in lower case (lowerNames).
+	lower fmLowerNames
+	help  fmHelpText
+	probe  []byte // terminal replies until DA1, nil after negotiation
+	sizes  fmSizes
+	queued []TerminalToken
+	// Optional UI-thread observation points for FileOps trace validation.
+	observe func()
+	pasteProgress func(int) // UI count, independent of the disk observations
+	publishing func(*fmPublication) // for tests, on the worker
+	busy, cancelled bool
+	onlyMoving bool // the rest of the program running only moves around
+	jobNotice <-chan time.Time
+	quoteKeys *keymap[*fmBindingEntry] // stable bindings while a user quotation runs
+	quoteLimit <-chan struct{} // timeout requested by runUserQuote
+	quoteReturning <-chan struct{} // a cancelled quote still owns the evaluator
+
+	share fmShare // the clipboard and the bookmarks (FileManagerShare.go)
 
 	// Status message (shown once at bottom, cleared on first keypress)
 	statusMsg string
+	reports   []string // full errors that did not fit on the status line
+	failure   *fmReceipt // keep the error until a frame carrying it was written
 
 	// The evaluator whose key bindings and definitions the file manager
 	// uses, and the context its quotes run in (FileManagerInput.go).
 	ev          *EvalState
 	context     ExecuteContext
 	definitions []MShellDefinition
+
+	// reader reads the terminal for waitInput, and resized gets a report
+	// when the terminal changes size (FileManagerLoop.go).
+	reader  *terminalReader
+	resized chan os.Signal
+	// ended is closed when the file manager ends.
+	ended chan struct{}
 
 	// input is what the terminal sent, read with the shell's lexer, and
 	// keys what the key resolver keeps between keys.
@@ -261,8 +321,9 @@ type FileManager struct {
 	// popup is set while the pending keys wait for more, and the bindings
 	// that can follow are listed.
 	popup bool
-	// asking is set while a question's box is up.
-	asking     bool
+	// question gives the lines of the question waiting for an answer, to
+	// fit the screen's size, or is nil.
+	question   func() []string
 	line       fmLine
 	helpOffset int
 
@@ -284,10 +345,6 @@ type FileManager struct {
 	bracketedPaste  bool
 	kittyKeys       bool
 	kittyKeysPushed bool
-
-	// renderMu serializes render() calls between the main loop and the
-	// preview receiver goroutine.
-	renderMu sync.Mutex
 }
 
 // RunFileManager runs as a standalone subcommand (msh fm). It loads the
@@ -324,9 +381,9 @@ func RunFileManager(startDir string) int {
 
 	// Print the final directory to stdout so callers can cd to it.
 	if fm.quitNoCd {
-		fmt.Fprintln(os.Stdout, fm.startedIn)
+		fmPrintln(os.Stdout, fm.startedIn)
 	} else {
-		fmt.Fprintln(os.Stdout, fm.currentDir)
+		fmPrintln(os.Stdout, fm.currentDir)
 	}
 	return 0
 }
@@ -373,6 +430,11 @@ func RunFileManagerBuiltin(ev *EvalState, context ExecuteContext, definitions []
 	if err := fm.run(); err != nil {
 		return "", nil
 	}
+	// The terminal is already restored. A builtin must not give its caller
+	// the live evaluator back while a cancelled native call still owns it.
+	if fm.quoteReturning != nil {
+		<-fm.quoteReturning
+	}
 	if fm.exitResult != nil {
 		return "", fm.exitResult
 	}
@@ -391,8 +453,12 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 		definitions: definitions,
 		ttyOut:      ttyOut,
 		stdInFd:     int(os.Stdin.Fd()),
-		input:       &StdinReaderState{array: make([]byte, 1024), read: os.Stdin.Read},
+		resized:     newResizeReports(),
+		ended:       make(chan struct{}),
+
+		previewChanged: make(chan struct{}, 1),
 	}
+	fm.input = &StdinReaderState{array: make([]byte, 1024), read: fm.waitInput}
 	cols, rows, err := term.GetSize(int(ttyOut.Fd()))
 	if err != nil {
 		return nil, fmt.Errorf("Error getting terminal size: %s", err)
@@ -401,7 +467,6 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 	fm.cols = cols
 
 	fm.initUserInfo()
-	fm.bookmarks = loadBookmarks()
 
 	fm.startedIn, err = os.Getwd()
 	if err != nil {
@@ -409,94 +474,107 @@ func newFileManager(ev *EvalState, context ExecuteContext, definitions []MShellD
 	}
 	fm.currentDir = fm.startedIn
 	if startDir != "" {
-		if info, err := os.Stat(startDir); err == nil && info.IsDir() {
-			fm.currentDir, _ = filepath.Abs(startDir)
-		} else {
-			fm.statusMsg = fmt.Sprintf("Directory not found: %s", startDir)
+		if !filepath.IsAbs(startDir) {
+			startDir = filepath.Join(fm.startedIn, startDir)
 		}
+		fm.currentDir = filepath.Clean(startDir)
+		fm.listing.initial = true
 	}
+	// Without a watcher, a directory is read again when the user asks.
+	fm.listing.watcher, _ = newDirWatcher()
 	fm.loadDirectory()
 	return fm, nil
 }
 
 // run takes the terminal and runs the file manager until it ends.
 func (fm *FileManager) run() error {
+	fm.startSharing()
+	defer func() {
+		if !fm.share.close() {
+			fmPrintln(os.Stderr, "Some changes to the file manager's clipboard or bookmarks may not have been saved.")
+		}
+	}()
+	defer close(fm.ended)
+	defer func() {
+		fm.line.pins.close()
+		fm.listing.pins.close()
+	}()
+	defer fm.stopWatching()
+	// Resizes are reported from before takeTerminal asks for the size, so
+	// none is missed.
+	reader, err := watchTerminal(fm.stdInFd, fm.resized)
+	if err != nil {
+		return err
+	}
+	fm.reader = reader
+	defer reader.stop()
 	if err := fm.takeTerminal(); err != nil {
 		return fmt.Errorf("Error entering raw mode: %s", err)
 	}
-	defer fm.releaseTerminal()
+	defer func() {
+		fm.releaseTerminal()
+		for _, message := range fm.reports {
+			fmPrintln(os.Stderr, message)
+		}
+		if fm.failure != nil && !fm.failure.written.Load() && !fm.failure.reported {
+			fmPrintln(os.Stderr, terminalSafeText(fm.failure.message, false))
+		}
+	}()
 	fm.mainLoop()
 	return nil
 }
 
 func (fm *FileManager) initUserInfo() {
 	fm.hostname, _ = os.Hostname()
-	if u, err := user.Current(); err == nil {
-		fm.username = u.Username
-	} else {
-		fm.username = os.Getenv("USER")
-	}
+	// An account lookup can contact a directory service. Start with
+	// the environment so the first frame does not depend on that service.
+	fm.username = os.Getenv("USER")
+	name := make(chan string, 1)
+	fm.userNameReady = name
+	go func() {
+		if u, err := user.Current(); err == nil {
+			name <- u.Username
+		}
+		close(name)
+	}()
 }
 
 func (fm *FileManager) startPreviewLoop() {
 	fm.previewReqCh = make(chan previewRequest, 1)
-	fm.previewChan = make(chan previewResult, 1)
+	// Ownership of a watch transfers only when the UI receives it.
+	fm.previewChan = make(chan previewResult)
 	fm.previewDone = make(chan struct{})
 
-	// Worker goroutine: computes previews, coalescing rapid requests.
-	// Shutdown does not wait for it: a read can block for a long time (a file
-	// being downloaded, a network drive that stopped responding) and Go cannot
-	// cancel it. When the read returns, the worker sees previewDone and exits.
+	// Only one read per path: repeated changes to a stuck path cannot
+	// occupy both slots. Keep only the latest request while they are busy.
+	requests, replies, stop := fm.previewReqCh, fm.previewChan, fm.previewDone
+	preview := makePreview
 	go func() {
+		active := map[string]bool{}
+		finished := make(chan string, 2)
+		var next previewRequest
 		for {
 			select {
-			case <-fm.previewDone:
+			case <-stop:
 				return
-			case req := <-fm.previewReqCh:
-				// Drain and keep only the newest request.
-				for {
-					select {
-					case newer := <-fm.previewReqCh:
-						req = newer
-					default:
-						goto COMPUTE
-					}
-				}
-			COMPUTE:
-				lines, image := makePreview(req)
+			case next = <-requests:
+			case path := <-finished:
+				delete(active, path)
+			}
+			if next.path == "" || active[next.path] || len(active) == 2 {
+				continue
+			}
+			active[next.path] = true
+			go func(req previewRequest) {
+				result := answerPreview(req, preview)
 				select {
-				case <-fm.previewDone:
-					return
-				case fm.previewChan <- previewResult{
-					path:  req.path,
-					lines: lines,
-					image: image,
-					gen:   req.gen,
-				}:
+				case <-stop:
+					result.watch.stop()
+				case replies <- result:
+					finished <- req.path
 				}
-			}
-		}
-	}()
-
-	// Receiver goroutine: applies results and re-renders.
-	fm.previewWG.Add(1)
-	go func() {
-		defer fm.previewWG.Done()
-		for {
-			select {
-			case <-fm.previewDone:
-				return
-			case result := <-fm.previewChan:
-				fm.renderMu.Lock()
-				if !fm.backgroundStopped() && result.gen == fm.previewGen {
-					fm.previewCache[result.path] = result.lines
-					if result.image.sixel != nil {
-						fm.cacheImagePreview(result.path, result.image)
-					}
-					fm.render()
-				}
-				fm.renderMu.Unlock()
-			}
+			}(next)
+			next = previewRequest{}
 		}
 	}()
 }
@@ -511,7 +589,14 @@ var makePreview = func(req previewRequest) ([]string, imagePreview) {
 		lines, sixel := previewImage(req.path, req.imageW, req.imageH, req.pixelAspect)
 		return lines, imagePreview{sixel: sixel, imageW: req.imageW}
 	}
-	return computePreview(req.entry, req.path, req.maxLines, req.onlineOnly), imagePreview{}
+	lines := computePreview(req.entry, req.path, req.maxLines, req.onlineOnly)
+	if req.maxCols > 0 {
+		// A line can be a whole file. Every frame would measure all of it.
+		for i := range lines {
+			lines[i] = truncateMiddle(lines[i], req.maxCols)
+		}
+	}
+	return lines, imagePreview{}
 }
 
 // storageProviderStateLookupFactory creates the folder status lookup. Tests
@@ -519,13 +604,14 @@ var makePreview = func(req previewRequest) ([]string, imagePreview) {
 var storageProviderStateLookupFactory = newStorageProviderStateLookup
 
 // startFolderStateWorker looks up the sync status of folders in cloud sync
-// folders and re-renders as results arrive. It stops when previewDone is
+// folders and sends what it finds to the UI loop. It stops when previewDone is
 // closed. Shutdown does not wait for it, because a COM call into the sync
 // provider can hang (for example while OneDrive is unresponsive). If that
 // happens, folder markers stop appearing, the file manager keeps working, and
 // the goroutine exits whenever the call returns.
 func (fm *FileManager) startFolderStateWorker() {
 	fm.folderStateReqCh = make(chan folderStateRequest, 1)
+	fm.folderStateChan = make(chan []folderState)
 	newLookup := storageProviderStateLookupFactory
 	go func() {
 		// Folder markers are optional. A panic here turns them off for the rest
@@ -568,37 +654,26 @@ func (fm *FileManager) startFolderStateWorker() {
 				}
 			}
 
-			var lastRender time.Time
-			dirty := false
-			found := func(name string, value uint32) {
-				path := filepath.Join(req.dir, name)
-				state := cloudFileStateFromStorageProvider(value)
-				fm.renderMu.Lock()
-				defer fm.renderMu.Unlock()
-				if fm.backgroundStopped() {
+			var states []folderState
+			var lastSend time.Time
+			send := func() {
+				if len(states) == 0 {
 					return
 				}
-				if old, seen := fm.folderCloudStates[path]; seen && old == state {
-					return
+				select {
+				case <-fm.previewDone:
+				case fm.folderStateChan <- states:
 				}
-				fm.folderCloudStates[path] = state
-				dirty = true
-				if time.Since(lastRender) >= folderStateRenderInterval {
-					fm.render()
-					lastRender = time.Now()
-					dirty = false
-				}
+				states = nil
+				lastSend = time.Now()
 			}
-			lookup(req.dir, req.names, stop, found)
-
-			func() {
-				// Unlock with defer so a panic in render cannot leave the lock held.
-				fm.renderMu.Lock()
-				defer fm.renderMu.Unlock()
-				if dirty && !fm.backgroundStopped() {
-					fm.render()
+			lookup(req.dir, req.names, stop, func(name string, value uint32) {
+				states = append(states, folderState{filepath.Join(req.dir, name), cloudFileStateFromStorageProvider(value)})
+				if time.Since(lastSend) >= folderStateRenderInterval {
+					send()
 				}
-			}()
+			})
+			send()
 		}
 	}()
 }
@@ -606,7 +681,7 @@ func (fm *FileManager) startFolderStateWorker() {
 // scheduleFolderStates sends the folders of the current listing to the folder
 // state worker, once per directory load. Folders on screen are sent first.
 func (fm *FileManager) scheduleFolderStates() {
-	if fm.folderStatesRequested || fm.folderStateReqCh == nil {
+	if fm.folderStatesRequested || fm.folderStateReqCh == nil || fm.listing.loading {
 		return
 	}
 	fm.folderStatesRequested = true
@@ -642,50 +717,45 @@ func (fm *FileManager) scheduleFolderStates() {
 	}
 }
 
-// stopPreviewLoop shuts down background work. previewDone is closed while
-// holding renderMu, so once this returns no background goroutine will draw on
-// the terminal again, even one that is still stuck in a slow call.
+// stopPreviewLoop shuts down background work. It does not wait for a worker
+// stuck in a slow call. Such a worker cannot draw: only the UI loop does.
 func (fm *FileManager) stopPreviewLoop() {
-	fm.renderMu.Lock()
 	close(fm.previewDone)
-	fm.renderMu.Unlock()
-	fm.previewWG.Wait()
-}
-
-// backgroundStopped reports whether stopPreviewLoop has run. Callers must hold
-// renderMu.
-func (fm *FileManager) backgroundStopped() bool {
-	select {
-	case <-fm.previewDone:
-		return true
-	default:
-		return false
-	}
 }
 
 // schedulePreview sends a preview request for the currently selected entry.
 // Safe to call on every cursor/directory change; the worker coalesces rapid
-// requests and stale results are dropped via the generation number.
+// requests. A preview already there is shown meanwhile, and only checked.
 func (fm *FileManager) schedulePreview() {
+	if fm.previewPaused || fm.previewReqCh == nil {
+		return
+	}
 	if len(fm.entries) == 0 || fm.cursor >= len(fm.entries) {
+		fm.followPreview("")
 		return
 	}
 	entry := fm.entries[fm.cursor]
-	path := fm.selectedEntryPath(entry)
+	path := fm.previewFor
+	if string(fm.entryPath(entry.Name())) != path {
+		path = fm.selectedEntryPath(entry)
+	}
+	fm.followPreview(path)
 
 	imageW, imageH := fm.imagePreviewSize()
 	if image, ok := fm.previewImages[path]; ok && image.imageW != imageW {
 		// The preview pane changed width since the image was made.
 		fm.dropImagePreview(path)
+		fm.previewFor = ""
 	}
 
-	if _, ok := fm.previewCache[path]; ok {
-		return // already cached
+	if fm.previewFor == path && !fm.previewUnsure {
+		return // shown, or being made
 	}
+	fm.previewFor, fm.previewUnsure = path, false
 
-	fm.previewGen++
-
+	fm.previewSerial++
 	req := previewRequest{
+		serial:      fm.previewSerial,
 		path:        path,
 		entry:       entry,
 		maxLines:    fm.visibleRows(),
@@ -694,6 +764,13 @@ func (fm *FileManager) schedulePreview() {
 		imageW:      imageW,
 		imageH:      imageH,
 		pixelAspect: fm.sixel.pixelAspect,
+		maxCols:     fm.cols,
+	}
+	if _, ok := fm.previewCache[path]; ok {
+		req.known = fm.previewStamps[path]
+	}
+	if entry.IsDir() && !fm.showingWindowsVolumes && !fm.previewWatch.live(path) {
+		req.watcher, req.changed = fm.listing.watcher, fm.previewChanged
 	}
 
 	// Non-blocking send; if the channel is full the worker will drain
@@ -739,6 +816,7 @@ func (fm *FileManager) cacheImagePreview(path string, image imagePreview) {
 	fm.dropImagePreview(path)
 	fm.previewImages[path] = image
 	fm.previewImageBytes += len(image.sixel)
+	fm.previewImageOrder = slices.DeleteFunc(fm.previewImageOrder, func(p string) bool { return p == path })
 	fm.previewImageOrder = append(fm.previewImageOrder, path)
 	for fm.previewImageBytes > maxImageCacheBytes && len(fm.previewImageOrder) > 1 {
 		oldest := fm.previewImageOrder[0]
@@ -747,6 +825,19 @@ func (fm *FileManager) cacheImagePreview(path string, image imagePreview) {
 			fm.dropImagePreview(oldest)
 		}
 	}
+}
+
+// dropPreviews removes every preview, and those still being made.
+func (fm *FileManager) dropPreviews() {
+	fm.previewGen++
+	fm.previewWatch.stop()
+	fm.previewWatch = nil
+	fm.previewFor = ""
+	fm.previewStamps = make(map[string]previewStamp)
+	fm.previewCache = make(map[string][]string)
+	fm.previewImages = make(map[string]imagePreview)
+	fm.previewImageOrder = nil
+	fm.previewImageBytes = 0
 }
 
 // dropImagePreview removes a cached image and its preview text, so the next
@@ -764,10 +855,10 @@ func (fm *FileManager) dropImagePreview(path string) {
 // selectedImage returns the sixel data to draw for the selected entry, or nil
 // if there is none or it was made for a different pane width.
 func (fm *FileManager) selectedImage() []byte {
-	if len(fm.entries) == 0 || fm.cursor >= len(fm.entries) {
+	if len(fm.previewImages) == 0 || fm.cursor >= len(fm.entries) {
 		return nil
 	}
-	image, ok := fm.previewImages[fm.selectedEntryPath(fm.entries[fm.cursor])]
+	image, ok := fm.previewImages[string(fm.entryPath(fm.entries[fm.cursor].Name()))]
 	if !ok {
 		return nil
 	}
@@ -779,80 +870,36 @@ func (fm *FileManager) selectedImage() []byte {
 
 func (fm *FileManager) mainLoop() {
 	if term.IsTerminal(fm.stdInFd) && term.IsTerminal(int(fm.ttyOut.Fd())) {
-		detected, kitty := detectTerminal(fm.ttyOut, fm.stdInFd, fm.cols, fm.rows, os.Getenv("MSH_KITTY_KEYS") != "0")
-		setting, set := os.LookupEnv(cellPixelsEnvVar)
-		var message string
-		fm.sixel, message = applyCellPixelsSetting(detected, setting, set)
-		if message != "" && fm.statusMsg == "" {
-			fm.statusMsg = message
+		fm.probe = make([]byte, 0, 128)
+		if os.Getenv("MSH_KITTY_KEYS") != "0" {
+			fm.control("\033[?u")
 		}
-		fm.kittyKeys = kitty
-		fm.setKittyKeys(true)
+		fm.control("\033[16t\033[14t\033[c")
 	}
 	fm.startPreviewLoop()
 	fm.startFolderStateWorker()
 	defer fm.stopPreviewLoop()
+	fm.loop()
+}
 
+// loop draws and handles input until the file manager ends.
+func (fm *FileManager) loop() {
 	for {
-		fm.renderMu.Lock()
-		fm.schedulePreview()
-		fm.scheduleFolderStates()
-		fm.render()
-		fm.renderMu.Unlock()
-
+		fm.previewPaused = false
+		if fm.keys.n == 0 {
+			fm.takeHeldListing()
+		}
+		fm.refresh()
 		if fm.handleNextInput() {
 			return
 		}
 	}
 }
 
-func (fm *FileManager) loadDirectory() {
-	fm.showingWindowsVolumes = false
-	fm.inCloudSyncRoot = isCloudSyncRoot(fm.currentDir)
-	fm.folderStatesRequested = false
-	fm.resetEntrySizes()
-	entries, err := os.ReadDir(fm.currentDir)
-	if err != nil {
-		fm.entries = nil
-		return
-	}
-	entries = filterIgnoredFileManagerEntries(entries)
-
-	sort.SliceStable(entries, func(i, j int) bool {
-		iDir := entries[i].IsDir()
-		jDir := entries[j].IsDir()
-		if iDir != jDir {
-			return iDir
-		}
-		return VersionSortComparer(strings.ToLower(entries[i].Name()), strings.ToLower(entries[j].Name())) < 0
-	})
-
-	fm.entries = entries
-	fm.previewCache = make(map[string][]string)
-	fm.previewImages = make(map[string]imagePreview)
-	fm.previewImageOrder = nil
-	fm.previewImageBytes = 0
-	fm.searchActive = false
-	fm.searchMatches = fm.searchMatches[:0]
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			fm.dirCount++
-			continue
-		}
-		fm.fileCount++
-		// On Windows a file's size comes with the directory listing, so the
-		// total costs nothing. A symbolic link shows its target's size, which
-		// needs a stat call, so links wait until they are drawn.
-		if runtime.GOOS == "windows" && entry.Type()&fs.ModeSymlink == 0 {
-			fm.entryBytes(entry)
-		}
-	}
-}
-
 // resetEntrySizes clears the size cache and the directory summary.
 func (fm *FileManager) resetEntrySizes() {
-	fm.entrySizes = make(map[string]int64)
+	fm.sizes.generation++
+	fm.entrySizes = make(map[string]entrySize)
 	fm.dirCount = 0
 	fm.fileCount = 0
 	fm.knownSizes = 0
@@ -889,15 +936,31 @@ func (fm *FileManager) selectedEntryPath(entry os.DirEntry) string {
 	return filepath.Join(fm.currentDir, entry.Name())
 }
 
+// entryPath is selectedEntryPath in a buffer that the next call uses again.
+func (fm *FileManager) entryPath(name string) []byte {
+	if fm.showingWindowsVolumes {
+		fm.pathLen = 0
+		fm.path = append(append(fm.path[:0], name...), '\\')
+		return fm.path
+	}
+	if fm.pathLen == 0 || fm.pathDir != fm.currentDir {
+		fm.path, fm.pathDir = fm.path[:0], fm.currentDir
+		if fm.currentDir != "" {
+			fm.path = append(fm.path, filepath.Clean(fm.currentDir)...)
+			if !os.IsPathSeparator(fm.path[len(fm.path)-1]) {
+				fm.path = append(fm.path, filepath.Separator)
+			}
+		}
+		fm.pathLen = len(fm.path)
+	}
+	fm.path = append(fm.path[:fm.pathLen], name...)
+	return fm.path
+}
+
 func (fm *FileManager) showWindowsVolumes() {
+	fm.leaveListing()
 	fm.entries = mountedWindowsVolumes()
-	fm.previewCache = make(map[string][]string)
-	fm.previewImages = make(map[string]imagePreview)
-	fm.previewImageOrder = nil
-	fm.previewImageBytes = 0
-	fm.resetEntrySizes()
-	fm.searchActive = false
-	fm.searchMatches = fm.searchMatches[:0]
+	fm.dropPreviews()
 	fm.showingWindowsVolumes = true
 	fm.cursor = 0
 	fm.offset = 0
@@ -962,14 +1025,8 @@ func (fm *FileManager) adjustScroll() {
 }
 
 func (fm *FileManager) leftPaneWidth() int {
-	cutPaths, copyPaths := loadClipboard()
-	clipSet := make(map[string]bool)
-	for _, p := range cutPaths {
-		clipSet[p] = true
-	}
-	for _, p := range copyPaths {
-		clipSet[p] = true
-	}
+	clipboard := &fm.share.contents.clipboard
+	clips := clipboard.cut.len()+clipboard.copy.len() > 0
 
 	maxLen := 0
 	visible := fm.visibleRows()
@@ -983,9 +1040,11 @@ func (fm *FileManager) leftPaneWidth() int {
 		if fm.entries[i].IsDir() {
 			nameLen++ // for '/'
 		}
-		entryPath := fm.selectedEntryPath(fm.entries[i])
-		if clipSet[entryPath] {
-			nameLen += 2 // indent for clipboard entries
+		if clips {
+			path := fm.entryPath(name)
+			if clipboard.cut.hasBytes(path) || clipboard.copy.hasBytes(path) {
+				nameLen += 2 // indent for clipboard entries
+			}
 		}
 		if nameLen > maxLen {
 			maxLen = nameLen
@@ -1017,59 +1076,39 @@ func (fm *FileManager) showSizeColumn(leftW int, markerW int) bool {
 	return leftW-1-2-markerW-sizeCols >= minNameColsWithSize
 }
 
-// entrySize returns the formatted size of a file, or "" for a directory or a
-// file whose size cannot be read. Symbolic links show the size of their target.
-// On Windows the size comes from the directory listing, so reading it never
-// downloads a cloud only file.
-func (fm *FileManager) entrySize(entry os.DirEntry) string {
+// appendEntrySize appends the size of a file as the size column shows it, or
+// nothing for a directory or a file whose size cannot be read. Symbolic links
+// show the size of their target. On Windows the size comes from the directory
+// listing, so reading it never downloads a cloud only file.
+func (fm *FileManager) appendEntrySize(b []byte, entry os.DirEntry) []byte {
 	if entry.IsDir() {
-		return ""
+		return b
 	}
-	size := fm.entryBytes(entry)
-	if size < 0 {
-		return ""
+	size, known := fm.entrySizes[entry.Name()]
+	if !known || size.bytes < 0 {
+		return b
 	}
-	return formatColumnSize(size)
+	return appendColumnSize(b, size.bytes)
 }
 
-// entryBytes returns the size in bytes of a file, or -1 when it cannot be
-// read, and caches it in entrySizes.
-func (fm *FileManager) entryBytes(entry os.DirEntry) int64 {
-	path := fm.selectedEntryPath(entry)
-	if size, ok := fm.entrySizes[path]; ok {
-		return size
-	}
-	size := int64(-1)
-	var info fs.FileInfo
-	var err error
-	if entry.Type()&fs.ModeSymlink != 0 {
-		info, err = os.Stat(path)
-	} else {
-		info, err = entry.Info()
-	}
-	if err == nil && info != nil && !info.IsDir() {
-		size = info.Size()
-	}
-	if fm.entrySizes == nil {
-		fm.entrySizes = make(map[string]int64)
-	}
-	fm.entrySizes[path] = size
-	fm.knownSizes++
-	if size > 0 {
-		fm.totalFileSize += size
-	}
-	return size
-}
-
-// directorySummary describes the current directory for the bottom row, such
+// appendDirectorySummary describes the current directory for the bottom row, such
 // as "3 directories, 12 files, 4.5 MiB". The total size is left off until
 // every file's size is known, so showing it never costs extra stat calls.
-func (fm *FileManager) directorySummary() string {
+func (fm *FileManager) appendDirectorySummary(b []byte) []byte {
 	if fm.showingWindowsVolumes {
-		return ""
+		return b
 	}
-	if fm.dirCount == 0 && fm.fileCount == 0 {
-		return "empty directory"
+	switch {
+	case fm.listing.loading:
+		return append(b, "loading..."...)
+	case fm.busy:
+		return append(b, "Working... (Esc to cancel)"...)
+	case fm.listing.err != nil && errors.Is(fm.listing.err, fs.ErrNotExist):
+		return append(b, "this directory does not exist"...)
+	case fm.listing.err != nil:
+		return append(b, "cannot read this directory"...)
+	case fm.dirCount == 0 && fm.fileCount == 0:
+		return append(b, "empty directory"...)
 	}
 	dirNoun := "directories"
 	if fm.dirCount == 1 {
@@ -1079,39 +1118,41 @@ func (fm *FileManager) directorySummary() string {
 	if fm.fileCount == 1 {
 		fileNoun = "file"
 	}
-	summary := fmt.Sprintf("%d %s, %d %s", fm.dirCount, dirNoun, fm.fileCount, fileNoun)
+	b = append(append(strconv.AppendInt(b, int64(fm.dirCount), 10), ' '), dirNoun...)
+	b = append(append(strconv.AppendInt(append(b, ", "...), int64(fm.fileCount), 10), ' '), fileNoun...)
 	if fm.fileCount > 0 && fm.knownSizes >= fm.fileCount {
-		summary += ", " + formatPreviewSize(fm.totalFileSize)
+		b = appendPreviewSize(append(b, ", "...), fm.totalFileSize)
 	}
-	return summary
+	return b
 }
 
-// formatColumnSize formats a byte count in at most four columns, like ls -h:
+// appendColumnSize formats a byte count in at most four columns, like ls -h:
 // bytes as a plain number, then K, M, G, T, P in powers of 1024, with one
 // decimal below 10.
-func formatColumnSize(size int64) string {
+func appendColumnSize(b []byte, size int64) []byte {
 	if size < 1024 {
-		return strconv.FormatInt(size, 10)
+		return strconv.AppendInt(b, size, 10)
 	}
 	value := float64(size)
-	for _, unit := range []string{"K", "M", "G", "T", "P", "E"} {
+	for _, unit := range []byte("KMGTPE") {
 		value /= 1024
 		// Move to the next unit where rounding would reach four digits.
-		if value < 999.5 || unit == "E" {
+		if value < 999.5 || unit == 'E' {
+			decimals := 0
 			if value < 9.95 {
-				return fmt.Sprintf("%.1f%s", value, unit)
+				decimals = 1
 			}
-			return fmt.Sprintf("%.0f%s", value, unit)
+			return append(strconv.AppendFloat(b, value, 'f', decimals, 64), unit)
 		}
 	}
-	return ""
+	return b
 }
 
-// sizeColor returns the color for a size from formatColumnSize, so each unit
+// sizeColor returns the color for a size from appendColumnSize, so each unit
 // stands out from the next: bytes are dim, then kilobytes plain, megabytes
 // cyan, gigabytes yellow, and anything larger magenta.
-func sizeColor(size string) string {
-	if size == "" {
+func sizeColor(size []byte) string {
+	if len(size) == 0 {
 		return "\033[39m"
 	}
 	switch size[len(size)-1] {
@@ -1129,53 +1170,91 @@ func sizeColor(size string) string {
 
 // truncateMiddle truncates s to maxRunes by replacing the middle with "..".
 func truncateMiddle(s string, maxRunes int) string {
-	runes := []rune(s)
-	if len(runes) <= maxRunes {
+	start, end, cut := truncatedParts(s, maxRunes)
+	if !cut {
 		return s
 	}
-	if maxRunes <= 2 {
-		return string(runes[:maxRunes])
+	if end == len(s) && maxRunes <= 2 {
+		return s[:start]
 	}
-	// Split available space: more on the left
-	leftLen := (maxRunes - 2 + 1) / 2
-	rightLen := maxRunes - 2 - leftLen
-	return string(runes[:leftLen]) + ".." + string(runes[len(runes)-rightLen:])
+	return s[:start] + ".." + s[end:]
 }
 
-func (fm *FileManager) writeHighlightedName(buf *bytes.Buffer, name string, isDir bool, isCursor bool) {
-	if !fm.searchActive || len(fm.searchTerm) == 0 {
-		buf.WriteString(name)
+// truncatedParts gives what truncateMiddle keeps of s: s[:start] and
+// s[end:], and whether it leaves anything out.
+func truncatedParts[T string | []byte](s T, maxRunes int) (start, end int, cut bool) {
+	maxRunes = max(maxRunes, 0)
+	if len(s) <= maxRunes || runesLen(s, maxRunes) == len(s) {
+		return len(s), len(s), false
+	}
+	if maxRunes <= 2 {
+		return runesLen(s, maxRunes), len(s), true
+	}
+	// Split available space: more on the left
+	left := (maxRunes - 2 + 1) / 2
+	end = len(s)
+	for range maxRunes - 2 - left {
+		if s[end-1] < utf8.RuneSelf {
+			end--
+			continue
+		}
+		_, n := utf8.DecodeLastRune([]byte(s[max(0, end-utf8.UTFMax):end]))
+		end -= n
+	}
+	return runesLen(s, left), end, true
+}
+
+// runesLen is how many bytes the first n runes of s take, or all of s.
+func runesLen[T string | []byte](s T, n int) int {
+	i := 0
+	for ; n > 0 && i < len(s); n-- {
+		if s[i] < utf8.RuneSelf {
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRune([]byte(s[i:min(len(s), i+utf8.UTFMax)]))
+		i += size
+	}
+	return i
+}
+
+// writeTruncated writes s as truncateMiddle gives it.
+func writeTruncated(buf *bytes.Buffer, s string, maxRunes int) {
+	start, end, cut := truncatedParts(s, maxRunes)
+	buf.WriteString(s[:start])
+	if cut && maxRunes > 2 {
+		buf.WriteString("..")
+		buf.WriteString(s[end:])
+	}
+}
+
+// spaces is written in parts by writeSpaces.
+const spaces = "                                                                "
+
+func writeSpaces(buf *bytes.Buffer, n int) {
+	for ; n > len(spaces); n -= len(spaces) {
+		buf.WriteString(spaces)
+	}
+	if n > 0 {
+		buf.WriteString(spaces[:n])
+	}
+}
+
+// writeHighlightedName writes a name with the first match of the search in it
+// highlighted.
+func (fm *FileManager) writeHighlightedName(buf *bytes.Buffer, name []byte, isDir bool, isCursor bool) {
+	start, end := -1, -1
+	if fm.searchActive && len(fm.searchTerm) > 0 {
+		start, end = matchLowered(name, fm.searchTerm)
+	}
+	if start < 0 {
+		buf.Write(name)
 		return
 	}
-
-	nameLower := strings.ToLower(name)
-	matchStart := strings.Index(nameLower, fm.searchTerm)
-	if matchStart < 0 {
-		buf.WriteString(name)
-		return
-	}
-
-	runes := []rune(name)
-	termRunes := utf8.RuneCountInString(fm.searchTerm)
-
-	// Find rune index of match start
-	runeIdx := 0
-	byteIdx := 0
-	for runeIdx < len(runes) && byteIdx < matchStart {
-		byteIdx += utf8.RuneLen(runes[runeIdx])
-		runeIdx++
-	}
-	matchRuneStart := runeIdx
-	matchRuneEnd := matchRuneStart + termRunes
-	if matchRuneEnd > len(runes) {
-		matchRuneEnd = len(runes)
-	}
-
-	// Write pre-match
-	buf.WriteString(string(runes[:matchRuneStart]))
+	buf.Write(name[:start])
 	// Highlight: yellow background
 	buf.WriteString("\033[33;1m")
-	buf.WriteString(string(runes[matchRuneStart:matchRuneEnd]))
+	buf.Write(name[start:end])
 	// Restore previous style
 	buf.WriteString("\033[22;39m")
 	if isDir {
@@ -1185,11 +1264,73 @@ func (fm *FileManager) writeHighlightedName(buf *bytes.Buffer, name string, isDi
 		buf.WriteString("\033[7m")
 	}
 	// Write post-match
-	buf.WriteString(string(runes[matchRuneEnd:]))
+	buf.Write(name[end:])
 }
 
+// matchLowered finds the first match of term, which is in lower case, in
+// name in lower case, and gives the bytes of name that it is, or -1.
+func matchLowered(name []byte, term string) (start, end int) {
+	ascii := true
+	for _, c := range name {
+		ascii = ascii && c < utf8.RuneSelf
+	}
+	if !ascii {
+		// Lower case can take another number of bytes.
+		at := strings.Index(strings.ToLower(string(name)), term)
+		if at < 0 {
+			return -1, -1
+		}
+		for start < at && start < len(name) {
+			_, n := utf8.DecodeRune(name[start:])
+			start += n
+		}
+		return start, start + runesLen(name[start:], utf8.RuneCountInString(term))
+	}
+next:
+	for start = 0; start+len(term) <= len(name); start++ {
+		for i := range len(term) {
+			c := name[start+i]
+			if 'A' <= c && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != term[i] {
+				continue next
+			}
+		}
+		return start, start + len(term)
+	}
+	return -1, -1
+}
+
+// writeMove moves the terminal's cursor to a row and column, from 1.
+func writeMove(buf *bytes.Buffer, row, col int) {
+	b := append(buf.AvailableBuffer(), "\033["...)
+	b = append(strconv.AppendInt(b, int64(row), 10), ';')
+	buf.Write(append(strconv.AppendInt(b, int64(col), 10), 'H'))
+}
+
+// appendCount appends how many files are cut or copied, for the header.
+func appendCount(b []byte, what string, n int) []byte {
+	if n == 0 {
+		return b
+	}
+	b = append(strconv.AppendInt(append(b, what...), int64(n), 10), " file"...)
+	if n != 1 {
+		b = append(b, 's')
+	}
+	return b
+}
+
+// render draws the whole screen. It runs for every key, so it allocates
+// nothing once its buffers have grown.
 func (fm *FileManager) render() {
-	var buf bytes.Buffer
+	// A transient notice must not take the place of a pending error.
+	if fm.failure != nil && !strings.HasPrefix(fm.statusMsg, fm.failure.message) {
+		fm.statusMsg = fm.failure.message
+	}
+	buf := &fm.screen
+	buf.Reset()
+	fm.sizes.undrawn = false
 
 	// Hide the cursor, move it to top-left, clear screen
 	buf.WriteString("\033[?25l\033[H\033[2J")
@@ -1208,71 +1349,46 @@ func (fm *FileManager) render() {
 		rightW = 0
 	}
 
-	// Load clipboard for display
-	cutPaths, copyPaths := loadClipboard()
-	cutSet := make(map[string]bool)
-	copySet := make(map[string]bool)
-	for _, p := range cutPaths {
-		cutSet[p] = true
-	}
-	for _, p := range copyPaths {
-		copySet[p] = true
+	clipboard := &fm.share.contents.clipboard
+	cuts, copies, selects := clipboard.cut.len(), clipboard.copy.len(), fm.selected.len()
+
+	// Clipboard status suffix
+	var clipBuf [96]byte
+	clipStatus := appendCount(clipBuf[:0], " CUT ", cuts)
+	clipStatus = appendCount(clipStatus, " COPY ", copies)
+	if selects > 0 {
+		clipStatus = strconv.AppendInt(append(clipStatus, " SELECTED "...), int64(selects), 10)
 	}
 
 	// Header row
-	headerDir := fm.currentDir
+	header := append(append(fm.label[:0], ' '), fm.username...)
+	header = append(append(append(header, '@'), fm.hostname...), ": "...)
 	if fm.showingWindowsVolumes {
-		headerDir = "Windows volumes"
+		header = append(header, "Windows volumes"...)
+	} else {
+		header = append(header, fm.currentDir...)
 	}
-	header := fmt.Sprintf(" %s@%s: %s", fm.username, fm.hostname, headerDir)
-
-	// Clipboard status suffix
-	clipStatus := ""
-	if len(cutPaths) > 0 {
-		noun := "file"
-		if len(cutPaths) != 1 {
-			noun = "files"
-		}
-		clipStatus = fmt.Sprintf(" CUT %d %s", len(cutPaths), noun)
+	headerRunes := utf8.RuneCount(header)
+	if headerRunes+len(clipStatus) > fm.cols {
+		headerRunes = fm.cols - len(clipStatus)
+		header = truncateLabel(header, headerRunes)
 	}
-	if len(copyPaths) > 0 {
-		noun := "file"
-		if len(copyPaths) != 1 {
-			noun = "files"
-		}
-		clipStatus += fmt.Sprintf(" COPY %d %s", len(copyPaths), noun)
-	}
-	if fm.selected.len() > 0 {
-		clipStatus += fmt.Sprintf(" SELECTED %d", fm.selected.len())
-	}
-
-	headerRunes := utf8.RuneCountInString(header)
-	clipStatusRunes := utf8.RuneCountInString(clipStatus)
-
 	buf.WriteString("\033[7m") // reverse video
-	if headerRunes+clipStatusRunes > fm.cols {
-		header = truncateMiddle(header, fm.cols-clipStatusRunes)
-		headerRunes = fm.cols - clipStatusRunes
-	}
-	buf.WriteString(header)
+	buf.Write(header)
+	fm.label = header
 	// Pad between header and clip status
-	pad := fm.cols - headerRunes - clipStatusRunes
-	if pad > 0 {
-		buf.WriteString(strings.Repeat(" ", pad))
-	}
-	if clipStatus != "" {
+	writeSpaces(buf, fm.cols-headerRunes-len(clipStatus))
+	if len(clipStatus) > 0 {
 		buf.WriteString("\033[36m") // cyan
-		buf.WriteString(clipStatus)
+		buf.Write(clipStatus)
 		buf.WriteString("\033[39m") // reset fg, keep reverse
 	}
 	buf.WriteString("\033[0m")
 
-	if fm.mode == fmModeHelp {
-		fm.renderHelp(&buf)
-		if fm.popup {
-			fm.drawOverlayBox(&buf, fm.popupLines())
-		}
-		fm.ttyOut.Write(buf.Bytes())
+	if fm.mode == fmModeHelp && fm.failure == nil {
+		fm.renderHelp(buf)
+		fm.drawBoxes(buf)
+		fm.writeFrame(fmFrame{text: buf.Bytes()})
 		return
 	}
 
@@ -1287,21 +1403,27 @@ func (fm *FileManager) render() {
 		// Left pane entry
 		if idx < len(fm.entries) {
 			entry := fm.entries[idx]
-			name := entry.Name()
-			if entry.IsDir() {
-				name += "/"
+			isDir := entry.IsDir()
+			name := append(fm.label[:0], entry.Name()...)
+			if isDir {
+				name = append(name, '/')
 			}
+			fm.label = name
 
-			entryPath := fm.selectedEntryPath(entry)
-			inCut := cutSet[entryPath]
-			inCopy := copySet[entryPath]
+			inCut, inCopy, isSelected := false, false, false
+			if cuts+copies+selects > 0 {
+				path := fm.entryPath(entry.Name())
+				inCut = clipboard.cut.hasBytes(path)
+				inCopy = clipboard.copy.hasBytes(path)
+				isSelected = fm.selected.hasBytes(path)
+			}
 			inClip := inCut || inCopy
 			indent := 0
 			if inClip {
 				indent = 2
 			}
 
-			nameRunes := utf8.RuneCountInString(name)
+			nameRunes := utf8.RuneCount(name)
 
 			if idx == fm.cursor {
 				buf.WriteString("\033[7m") // reverse video for selected
@@ -1312,7 +1434,7 @@ func (fm *FileManager) render() {
 				// Paint the slot first so the selected row's highlight covers it,
 				// then draw the marker and jump to the name column. The jump keeps
 				// the name aligned however wide the terminal draws the marker.
-				buf.WriteString(strings.Repeat(" ", markerW))
+				writeSpaces(buf, markerW)
 				marker, color := cloudStateMarker(fm.cloudState(entry))
 				if marker != "" {
 					buf.WriteString("\033[2G")
@@ -1322,60 +1444,56 @@ func (fm *FileManager) render() {
 					buf.WriteString(marker)
 					buf.WriteString("\033[39m")
 				}
-				fmt.Fprintf(&buf, "\033[%dG", 1+markerW)
+				buf.WriteString("\033[")
+				buf.Write(strconv.AppendInt(buf.AvailableBuffer(), int64(1+markerW), 10))
+				buf.WriteByte('G')
 			}
 
-			if inCut {
-				buf.WriteString("\033[31m") // red
-			} else if inCopy {
-				buf.WriteString("\033[32m") // green
-			} else if entry.IsDir() {
-				buf.WriteString("\033[34m") // blue for directories
+			nameColor := ""
+			switch {
+			case inCut:
+				nameColor = "\033[31m" // red
+			case inCopy:
+				nameColor = "\033[32m" // green
+			case isDir:
+				nameColor = "\033[34m" // blue for directories
 			}
+			buf.WriteString(nameColor)
 
 			availW := leftW - 1 - indent - markerW - sizeW // 1 for the space before the name
 			if availW < 0 {
 				availW = 0
 			}
 			if nameRunes > availW {
-				name = truncateMiddle(name, availW)
+				name = truncateLabel(name, availW)
 				nameRunes = availW
 			}
-			if fm.selected.has(entryPath) {
+			if isSelected {
 				// A selected entry is marked in the space before its name.
 				buf.WriteString("\033[35m*")
-				switch {
-				case inCut:
-					buf.WriteString("\033[31m")
-				case inCopy:
-					buf.WriteString("\033[32m")
-				case entry.IsDir():
-					buf.WriteString("\033[34m")
-				default:
-					buf.WriteString("\033[39m")
+				if nameColor == "" {
+					nameColor = "\033[39m"
 				}
+				buf.WriteString(nameColor)
 			} else {
-				buf.WriteString(" ")
+				buf.WriteByte(' ')
 			}
-			if indent > 0 {
-				buf.WriteString(strings.Repeat(" ", indent))
-			}
-			fm.writeHighlightedName(&buf, name, entry.IsDir(), idx == fm.cursor)
+			writeSpaces(buf, indent)
+			fm.writeHighlightedName(buf, name, isDir, idx == fm.cursor)
 			// Pad to leftW
-			padLeft := availW - nameRunes
-			if padLeft > 0 {
-				buf.WriteString(strings.Repeat(" ", padLeft))
-			}
+			writeSpaces(buf, availW-nameRunes)
 
 			if sizeW > 0 {
 				// Colored by unit on normal rows. The selected row is reverse
 				// video, where the name's color is the highlight, so leave it
 				// alone to keep the highlight one color across the row.
-				size := fm.entrySize(entry)
+				var sizeBuf [24]byte
+				size := fm.appendEntrySize(sizeBuf[:0], entry)
 				if idx != fm.cursor {
 					buf.WriteString(sizeColor(size))
 				}
-				fmt.Fprintf(&buf, "%*s", sizeW, size)
+				writeSpaces(buf, sizeW-len(size))
+				buf.Write(size)
 				if idx != fm.cursor {
 					buf.WriteString("\033[39m")
 				}
@@ -1385,7 +1503,7 @@ func (fm *FileManager) render() {
 				buf.WriteString("\033[0m")
 			}
 		} else {
-			buf.WriteString(strings.Repeat(" ", leftW))
+			writeSpaces(buf, leftW)
 		}
 
 		// Separator
@@ -1393,21 +1511,18 @@ func (fm *FileManager) render() {
 
 		// Right pane
 		if row < len(previewLines) {
-			line := previewLines[row]
-			lineRunes := utf8.RuneCountInString(line)
-			if lineRunes > rightW {
-				line = truncateMiddle(line, rightW)
-			}
-			buf.WriteString(line)
+			writeTruncated(buf, previewLines[row], rightW)
 		}
 	}
 
 	// Image preview, drawn over the empty preview rows. Overlays are text
 	// drawn on top of the preview, so the image is left off while one shows.
-	if image := fm.selectedImage(); image != nil && !fm.popup && !fm.asking {
+	var frame fmFrame
+	if image := fm.selectedImage(); image != nil && !fm.popup && fm.question == nil {
 		buf.WriteString("\0337") // save cursor position
-		fmt.Fprintf(&buf, "\033[%d;%dH", imagePreviewRow, leftW+5)
-		buf.Write(image)
+		writeMove(buf, imagePreviewRow, leftW+5)
+		// The immutable image can be several MiB. Hand it straight to the writer.
+		frame.split, frame.image = buf.Len(), image
 		buf.WriteString("\0338") // restore cursor position
 	}
 
@@ -1417,43 +1532,72 @@ func (fm *FileManager) render() {
 	if fm.mode == fmModeInsert {
 		if fm.statusMsg != "" {
 			buf.WriteString("\r\n")
-			fm.writeStatus(&buf)
+			fm.writeStatus(buf)
 		}
 		buf.WriteString("\r\n")
-		cursorCol = fm.writeLine(&buf)
+		cursorCol = fm.writeLine(buf)
 	} else if fm.statusMsg != "" {
 		buf.WriteString("\r\n")
-		fm.writeStatus(&buf)
-	} else if summary := fm.directorySummary(); summary != "" {
-		buf.WriteString("\r\n")
-		summary = " " + summary
-		if utf8.RuneCountInString(summary) > fm.cols {
-			summary = string([]rune(summary)[:fm.cols])
+		fm.writeStatus(buf)
+	} else {
+		summary := fm.appendDirectorySummary(append(fm.label[:0], ' '))
+		fm.label = summary
+		if len(summary) > 1 {
+			buf.WriteString("\r\n\033[90m") // dim gray
+			buf.Write(summary[:runesLen(summary, fm.cols)])
+			buf.WriteString("\033[0m")
 		}
-		buf.WriteString("\033[90m") // dim gray
-		buf.WriteString(summary)
-		buf.WriteString("\033[0m")
 	}
 
-	if fm.popup {
-		fm.drawOverlayBox(&buf, fm.popupLines())
-	}
-	if cursorCol > 0 {
-		fmt.Fprintf(&buf, "\033[%d;%dH\033[?25h", fm.rows, cursorCol)
+	fm.drawBoxes(buf)
+	if cursorCol > 0 && fm.question == nil {
+		writeMove(buf, fm.rows, cursorCol)
+		buf.WriteString("\033[?25h")
 	}
 
-	fm.ttyOut.Write(buf.Bytes())
+	frame.text = buf.Bytes()
+	frame.receipt = fm.failure
+	fm.writeFrame(frame)
+}
+
+// truncateLabel is truncateMiddle in the label's own bytes.
+func truncateLabel(label []byte, maxRunes int) []byte {
+	start, end, cut := truncatedParts(label, maxRunes)
+	if !cut || maxRunes <= 2 {
+		return label[:start]
+	}
+	// At least three bytes are left out, so the dots fit in between.
+	return append(append(label[:start], ".."...), label[end:]...)
 }
 
 // writeStatus writes the status message, in one row.
 func (fm *FileManager) writeStatus(buf *bytes.Buffer) {
 	msg := terminalSafeText(fm.statusMsg, false)
 	if utf8.RuneCountInString(msg) > fm.cols {
-		msg = string([]rune(msg)[:fm.cols])
+		if fm.failure != nil {
+			// Allow the terminal to wrap the full diagnostic. Repeat it
+			// outside the alternate screen even after a successful write.
+			if !fm.failure.reported {
+				fm.failure.reported = true
+				fm.reports = append(fm.reports, msg)
+			}
+		} else {
+			msg = string([]rune(msg)[:fm.cols])
+		}
 	}
 	buf.WriteString("\033[33m") // yellow
 	buf.WriteString(msg)
 	buf.WriteString("\033[0m")
+}
+
+// drawBoxes draws the prefix popup or the question, over the screen.
+func (fm *FileManager) drawBoxes(buf *bytes.Buffer) {
+	if fm.popup {
+		fm.drawOverlayBox(buf, fm.popupLines())
+	}
+	if fm.question != nil {
+		fm.drawOverlayBox(buf, fm.question())
+	}
 }
 
 func (fm *FileManager) drawOverlayBox(buf *bytes.Buffer, lines []string) {
@@ -1466,7 +1610,7 @@ func (fm *FileManager) drawOverlayBox(buf *bytes.Buffer, lines []string) {
 	}
 	boxW += 2
 	if boxW > fm.cols-4 {
-		boxW = fm.cols - 4
+		boxW = max(fm.cols-4, 1)
 	}
 
 	startCol := (fm.cols - boxW) / 2
@@ -1508,18 +1652,8 @@ func (fm *FileManager) bookmarkLines(set bool) []string {
 	} else {
 		lines = append(lines, " Go to bookmark: ")
 	}
-	for c := byte('0'); c <= '9'; c++ {
-		if dir, ok := fm.bookmarks[c]; ok {
-			lines = append(lines, fmt.Sprintf("  %c  %s", c, dir))
-		}
-	}
-	for c := byte('a'); c <= 'z'; c++ {
-		if dir, ok := fm.bookmarks[c]; ok {
-			lines = append(lines, fmt.Sprintf("  %c  %s", c, dir))
-		}
-	}
-	for c := byte('A'); c <= 'Z'; c++ {
-		if dir, ok := fm.bookmarks[c]; ok {
+	for _, c := range bookmarkKeys {
+		if dir, ok := fm.share.contents.bookmarks[byte(c)]; ok {
 			lines = append(lines, fmt.Sprintf("  %c  %s", c, dir))
 		}
 	}
@@ -1534,15 +1668,14 @@ func (fm *FileManager) getPreview() []string {
 		return nil
 	}
 
-	entry := fm.entries[fm.cursor]
-	path := fm.selectedEntryPath(entry)
-
-	if cached, ok := fm.previewCache[path]; ok {
+	if cached, ok := fm.previewCache[string(fm.entryPath(fm.entries[fm.cursor].Name()))]; ok {
 		return cached
 	}
 
-	return []string{" Loading..."}
+	return loadingPreview
 }
+
+var loadingPreview = []string{" Loading..."}
 
 func computePreview(entry os.DirEntry, path string, maxLines int, onlineOnly bool) []string {
 	// Reading a cloud only file would download it, which can take a long time
@@ -1552,19 +1685,10 @@ func computePreview(entry os.DirEntry, path string, maxLines int, onlineOnly boo
 	}
 
 	if entry.IsDir() {
-		subEntries, err := os.ReadDir(path)
+		subEntries, err := readFmDirectory(path)
 		if err != nil {
 			return []string{" (cannot read)"}
 		}
-		subEntries = filterIgnoredFileManagerEntries(subEntries)
-		sort.SliceStable(subEntries, func(i, j int) bool {
-			iDir := subEntries[i].IsDir()
-			jDir := subEntries[j].IsDir()
-			if iDir != jDir {
-				return iDir
-			}
-			return VersionSortComparer(strings.ToLower(subEntries[i].Name()), strings.ToLower(subEntries[j].Name())) < 0
-		})
 		var lines []string
 		for i, e := range subEntries {
 			if i >= maxLines {
@@ -1616,32 +1740,36 @@ func computePreview(entry os.DirEntry, path string, maxLines int, onlineOnly boo
 	}
 	defer f.Close()
 
-	probe := make([]byte, 512)
-	n, _ := f.Read(probe)
-	if n > 0 && bytes.ContainsRune(probe[:n], 0) {
-		return []string{" (binary file)"}
-	}
-
-	// Read the start of the file for the text preview. The pane shows at
-	// most a screen of lines, so there is no need to read more.
-	f.Seek(0, 0)
-	data, err := io.ReadAll(io.LimitReader(f, maxTextPreviewBytes))
-	if err != nil {
-		return []string{" (cannot read)"}
-	}
-
-	allLines := strings.Split(string(data), "\n")
-	var lines []string
-	for i, line := range allLines {
-		if i >= maxLines {
+	// Read the start of the file for the text preview, until there are
+	// enough lines. The pane shows at most a screen of them.
+	data := make([]byte, 0, 32<<10)
+	for newlines := 0; newlines < max(maxLines, 1) && len(data) < maxTextPreviewBytes; {
+		data = slices.Grow(data, 32<<10)
+		n, err := f.Read(data[len(data):min(cap(data), maxTextPreviewBytes)])
+		if len(data) == 0 && bytes.IndexByte(data[:min(n, 512)], 0) >= 0 {
+			return []string{" (binary file)"}
+		}
+		newlines += bytes.Count(data[len(data):len(data)+n], newline)
+		data = data[:len(data)+n]
+		if err == io.EOF {
 			break
 		}
+		if err != nil {
+			return []string{" (cannot read)"}
+		}
+	}
+
+	var lines []string
+	for more := true; more && len(lines) < maxLines; {
+		var line []byte
+		line, data, more = bytes.Cut(data, newline)
 		// Replace tabs with spaces for display
-		line = strings.ReplaceAll(line, "\t", "    ")
-		lines = append(lines, " "+line)
+		lines = append(lines, " "+strings.ReplaceAll(string(line), "\t", "    "))
 	}
 	return lines
 }
+
+var newline = []byte{'\n'}
 
 // maxTextPreviewBytes is the most read from a file for its text preview.
 const maxTextPreviewBytes = 1 << 20
@@ -1897,19 +2025,19 @@ func truncatePreviewLines(lines []string, maxLines int) []string {
 	return truncated
 }
 
-func formatPreviewSize(size int64) string {
-	if size < 1024 {
-		return fmt.Sprintf("%d B", size)
-	}
+func formatPreviewSize(size int64) string { return string(appendPreviewSize(nil, size)) }
 
-	value := float64(size)
-	for _, unit := range []string{"KiB", "MiB", "GiB", "TiB"} {
-		value /= 1024
-		if value < 1024 {
-			return fmt.Sprintf("%.1f %s", value, unit)
-		}
+func appendPreviewSize(b []byte, size int64) []byte {
+	if size < 1024 {
+		return append(strconv.AppendInt(b, size, 10), " B"...)
 	}
-	return fmt.Sprintf("%.1f PiB", value/1024)
+	value := float64(size) / 1024
+	units := "KMGTP"
+	for value >= 1024 && len(units) > 1 {
+		value, units = value/1024, units[1:]
+	}
+	b = append(strconv.AppendFloat(b, value, 'f', 1, 64), ' ', units[0])
+	return append(b, "iB"...)
 }
 
 // updateSearchLive follows the search line as it changes: the matches are
@@ -1952,11 +2080,46 @@ func (fm *FileManager) commitSearch(query string) {
 
 func (fm *FileManager) buildSearchMatches() {
 	fm.searchMatches = fm.searchMatches[:0]
-	for i, e := range fm.entries {
-		if strings.Contains(strings.ToLower(e.Name()), fm.searchTerm) {
-			fm.searchMatches = append(fm.searchMatches, i)
-		}
+	if fm.searchTerm == "" || strings.Contains(fm.searchTerm, "\x00") {
+		return
 	}
+	names := fm.lowerNames()
+	for i, at := 0, 0; ; {
+		found := strings.Index(names.text[at:], fm.searchTerm)
+		if found < 0 {
+			return
+		}
+		at += found
+		for names.ends[i] <= at {
+			i++
+		}
+		fm.searchMatches = append(fm.searchMatches, i)
+		at = names.ends[i]
+	}
+}
+
+// fmLowerNames are the names of entries in lower case, in one string that a
+// search scans once: each with a NUL after it, which no name has, at ends.
+type fmLowerNames struct {
+	entries []os.DirEntry // which ones
+	text    string
+	ends    []int
+}
+
+func (fm *FileManager) lowerNames() *fmLowerNames {
+	l := &fm.lower
+	if len(l.entries) == len(fm.entries) && (len(l.entries) == 0 || &l.entries[0] == &fm.entries[0]) {
+		return l
+	}
+	l.entries, l.ends = fm.entries, l.ends[:0]
+	var text strings.Builder
+	for _, e := range fm.entries {
+		text.WriteString(strings.ToLower(e.Name()))
+		text.WriteByte(0)
+		l.ends = append(l.ends, text.Len())
+	}
+	l.text = text.String()
+	return l
 }
 
 func (fm *FileManager) searchNext() {
@@ -1991,32 +2154,47 @@ func (fm *FileManager) searchPrev() {
 	fm.adjustScroll()
 }
 
-// commitRename renames the current entry, and puts the cursor on it.
-func (fm *FileManager) commitRename(newName string) {
-	if len(fm.entries) == 0 || fm.cursor >= len(fm.entries) {
-		return
-	}
-	oldName := fm.entries[fm.cursor].Name()
-	if newName == "" || newName == oldName {
+// commitRename renames an entry, and puts the cursor on it.
+func (fm *FileManager) commitRename(line fmLine) {
+	oldPath, newName := line.renames, string(line.text)
+	if newName == "" || newName == filepath.Base(oldPath) {
 		return
 	}
 
-	oldPath := filepath.Join(fm.currentDir, oldName)
-	newPath := filepath.Join(fm.currentDir, newName)
-	err := os.Rename(oldPath, newPath)
-	if err != nil {
-		fm.statusMsg = "Rename: " + err.Error()
+	if filepath.Base(newName) != newName || newName == "." || newName == ".." {
+		fm.fail("Rename: enter a single name.")
 		return
 	}
-
-	fm.loadDirectory()
-	// Try to select the renamed entry
-	for i, e := range fm.entries {
-		if e.Name() == newName {
-			fm.cursor = i
-			fm.adjustScroll()
-			break
+	dest := fmDestination{path: filepath.Join(filepath.Dir(oldPath), newName), parent: line.parent}
+	if !fm.releasePreviewWatch() {
+		return
+	}
+	if outcome, ok := fm.moveJob("Rename", func(ctx context.Context) (fmOutcome, error) {
+		return dest.install(ctx, oldPath, line.source)
+	}); !ok {
+		if outcome != fmStayed {
+			fm.loadDirectory()
 		}
+		return
+	}
+
+	// A read already in flight can still contain the old name. Resolve
+	// the cursor before either the rest of this binding or queued keys
+	// get to use it, even if a watcher has not reported the rename yet.
+	fm.reload()
+	if !fm.finishReload() {
+		return
+	}
+	if !fm.fileOp("Rename", func(ctx context.Context) error {
+		if !sameEntry(dest.path, line.source) {
+			return errFmChanged
+		}
+		return dest.checkParent()
+	}) {
+		return
+	}
+	if fm.currentDir != filepath.Dir(dest.path) || !fm.selectName(newName) {
+		fm.fail("Rename succeeded but cannot select " + dest.path)
 	}
 }
 
@@ -2033,12 +2211,7 @@ func (fm *FileManager) enterSelected() {
 		return
 	}
 	if !entry.IsDir() {
-		switch runtime.GOOS {
-		case "windows":
-			fm.openFileWindows(entry)
-		case "linux", "darwin":
-			fm.openFileUnix(entry)
-		}
+		fm.openFile(fm.selectedEntryPath(entry))
 		return
 	}
 	newDir := filepath.Join(fm.currentDir, entry.Name())
@@ -2066,28 +2239,30 @@ func (fm *FileManager) goParent() {
 	fm.offset = 0
 	fm.loadDirectory()
 
-	// Try to restore cursor to previous directory
-	for i, e := range fm.entries {
-		if e.Name() == oldName {
-			fm.cursor = i
-			fm.adjustScroll()
-			break
-		}
-	}
+	fm.cursorTo(oldName)
 }
 
 // openEditor opens the selected files, or the current one, in $EDITOR.
 // Directories are left out.
 func (fm *FileManager) openEditor() {
 	paths, missing := fm.targets()
-	var files []string
-	for _, p := range paths {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			files = append(files, p)
-		}
+	if len(paths) == 0 {
+		return
 	}
+	files, ok := fmWork(fm, func(ctx context.Context) []string {
+		var files []string
+		for _, p := range paths {
+			if ctx.Err() != nil {
+				break
+			}
+			if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+				files = append(files, p)
+			}
+		}
+		return files
+	})
 	fm.noteMissing(missing)
-	if len(files) == 0 {
+	if !ok || len(files) == 0 {
 		return
 	}
 
@@ -2128,60 +2303,40 @@ func isBinaryFile(path string) bool {
 	return n > 0 && bytes.ContainsRune(probe[:n], 0)
 }
 
-func (fm *FileManager) openFileWindows(entry os.DirEntry) {
-	filePath := filepath.Join(fm.currentDir, entry.Name())
-
-	editor := os.Getenv("EDITOR")
-	if editor != "" && !isBinaryFile(filePath) {
-		// Open text file in editor, same as 'e' binding
-		var err error
-		fm.runWithTerminal(func() { err = fm.runEditor(editor, filePath) })
-
-		if err == nil {
-			return
-		}
-		// Editor failed; fall through to Start-Process
-	}
-
-	// Binary file, no $EDITOR, or editor failed: open with Windows default app
-	command, args, err := defaultAppCommand(filePath, runtime.GOOS)
-	if err != nil {
-		fm.statusMsg = err.Error()
+func (fm *FileManager) openFile(path string) {
+	if !fm.openable(path) {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, command, args...)
-	cmd.Stdin = nil
-	if err := cmd.Run(); err != nil && ctx.Err() == context.DeadlineExceeded {
-		fm.statusMsg = "Start-Process timed out (OneDrive?)"
-	}
-}
-
-func (fm *FileManager) openFileUnix(entry os.DirEntry) {
-	filePath := filepath.Join(fm.currentDir, entry.Name())
-
-	editor := os.Getenv("EDITOR")
-	if editor != "" && !isBinaryFile(filePath) {
-		// Open text file in editor, same as 'e' binding
-		var err error
-		fm.runWithTerminal(func() { err = fm.runEditor(editor, filePath) })
-
-		if err == nil {
+	if editor := os.Getenv("EDITOR"); editor != "" {
+		binary, ok := fmWork(fm, func(context.Context) bool { return isBinaryFile(path) })
+		if !ok {
 			return
 		}
-		// Editor failed; fall through to xdg-open/open
+		if !binary {
+			var err error
+			fm.runWithTerminal(func() { err = fm.runEditor(editor, path) })
+			if err == nil || fm.quit {
+				return
+			}
+		}
 	}
-
-	// Binary file, no $EDITOR, or editor failed: open with system default
-	command, args, err := defaultAppCommand(filePath, runtime.GOOS)
-	if err != nil {
-		fm.statusMsg = err.Error()
-		return
-	}
-	cmd := exec.Command(command, args...)
-	cmd.Stdin = nil
-	cmd.Start()
+	fm.fileOp("Open", func(ctx context.Context) error {
+		command, args, err := defaultAppCommand(path, runtime.GOOS)
+		if err != nil {
+			return err
+		}
+		if runtime.GOOS == "windows" {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			return exec.CommandContext(ctx, command, args...).Run()
+		}
+		cmd := exec.Command(command, args...)
+		if err := cmd.Start(); err != nil {
+			return err
+		}
+		go cmd.Wait()
+		return nil
+	})
 }
 
 // Clipboard actions
@@ -2203,36 +2358,35 @@ func (fm *FileManager) yankSystemClipboard(kind yankKind) {
 		return
 	}
 
-	texts := make([]string, len(paths))
-	var label string
-	for i, absPath := range paths {
-		switch kind {
-		case yankFileName:
-			texts[i] = filepath.Base(absPath)
-			label = "name"
-		case yankFullPath:
-			texts[i] = absPath
-			label = "path"
-		case yankGitPath:
-			rel, err := gitRelativePath(absPath)
-			if err != nil {
-				fm.statusMsg = err.Error()
-				return
+	var label, text string
+	if !fm.fileOp("Clipboard", func(ctx context.Context) error {
+		texts := make([]string, len(paths))
+		for i, absPath := range paths {
+			switch kind {
+			case yankFileName:
+				texts[i] = filepath.Base(absPath)
+				label = "name"
+			case yankFullPath:
+				texts[i] = absPath
+				label = "path"
+			case yankGitPath:
+				rel, err := gitRelativePath(absPath)
+				if err != nil {
+					return err
+				}
+				texts[i] = rel
+				label = "git path"
 			}
-			texts[i] = rel
-			label = "git path"
 		}
-	}
-	text := strings.Join(texts, "\n")
-
-	if err := writeSystemClipboard(text); err != nil {
-		fm.statusMsg = fmt.Sprintf("Clipboard: %s", err.Error())
+		text = strings.Join(texts, "\n")
+		return writeSystemClipboardContext(ctx, text)
+	}) {
 		return
 	}
-	if len(texts) == 1 {
+	if len(paths) == 1 {
 		fm.statusMsg = fmt.Sprintf("Copied %s: %s", label, text)
 	} else {
-		fm.statusMsg = fmt.Sprintf("Copied %d %ss", len(texts), label)
+		fm.statusMsg = fmt.Sprintf("Copied %d %ss", len(paths), label)
 	}
 }
 
@@ -2258,73 +2412,150 @@ func gitRelativePath(absPath string) (string, error) {
 }
 
 func (fm *FileManager) clipboardPaste() {
-	cutPaths, copyPaths := loadClipboard()
-	if len(cutPaths) == 0 && len(copyPaths) == 0 {
+	if !fm.shareReady() {
+		fm.fail(fm.statusMsg)
 		return
 	}
-
-	if !fm.pasteClipboardPaths("cut", cutPaths) {
+	// Freeze the batch before the first wait. Another pane can edit the
+	// clipboard during any file call or question.
+	cut, copied := fm.share.contents.clipboard.lists()
+	ids := fm.share.contents.idsFor(cut)
+	total := len(cut) + len(copied)
+	if total == 0 || !fm.releasePreviewWatch() {
 		return
 	}
-	if !fm.pasteClipboardPaths("copy", copyPaths) {
-		return
+	parent := fm.listing.identity
+	retired, done := 0, 0
+	var kept []string // replaced entries that no trash could take
+	defer func() {
+		if n := min(retired, len(cut)); n > 0 {
+			fm.editShare(shareEdit{kind: shareEditUncut, paths: cut[:n], ids: ids[:n]})
+		}
+		if done != total && retired > 0 {
+			fm.fail(fmt.Sprintf("Pasted %d of %d. %s", done, total, fm.statusMsg))
+		}
+		if len(kept) > 0 {
+			message := "No trash could take what was replaced. It is still at " + strings.Join(kept, ", ")
+			if fm.failure != nil {
+				message = strings.TrimSuffix(fm.statusMsg, ".") + ". " + message
+			}
+			fm.fail(message)
+		}
+		if retired > 0 {
+			fm.loadDirectory()
+		}
+	}()
+	for _, paths := range [][]string{cut, copied} {
+		for _, src := range paths {
+			move, id := done < len(cut), ""
+			if move {
+				id = ids[done]
+			}
+			outcome := fm.pasteOne(src, move, id, parent, &kept)
+			retire, count, more := fmBatchStep(outcome, fm.failure != nil, fm.cancelled)
+			if retire {
+				retired++
+			}
+			if count {
+				done++
+			}
+			if fm.pasteProgress != nil {
+				fm.pasteProgress(done)
+			}
+			if !more {
+				return
+			}
+		}
 	}
-
-	if len(cutPaths) > 0 {
-		_ = saveClipboard(nil, copyPaths)
-	}
-	fm.loadDirectory()
-	fm.clampCursor()
-	fm.adjustScroll()
 }
 
-func (fm *FileManager) pasteClipboardPaths(op string, paths []string) bool {
-	for _, src := range paths {
-		base := filepath.Base(src)
-		dest := filepath.Join(fm.currentDir, base)
-		if src == dest {
-			if op == "cut" {
-				continue
-			}
-			// Copy to same directory: go straight to versioned name
-			dest = versionedPath(dest)
-		} else if _, err := os.Lstat(dest); err == nil {
-			// Destination exists but is a different file
-			choice := fm.promptConflict(base)
-			if choice == 0 {
-				// Cancel
-				return false
-			}
-			if choice == 2 {
-				// Version number
-				dest = versionedPath(dest)
-			}
-			// choice == 1: overwrite, use dest as-is
+// pasteOne copies the entry at src, or moves it if it is the one that the cut
+// with this ID was made of.
+func (fm *FileManager) pasteOne(src string, move bool, id string, parent os.FileInfo, kept *[]string) fmOutcome {
+	base := filepath.Base(src)
+	dest := fmDestination{path: filepath.Join(fm.currentDir, base), parent: parent, kept: kept}
+	version := src == dest.path
+	var source, existing os.FileInfo
+	var pins fmPins
+	if !fm.doFileOp("Paste", func(ctx context.Context) error {
+		if err := dest.checkParent(); err != nil {
+			return err
 		}
-
-		if op == "cut" {
-			if err := os.Rename(src, dest); err != nil {
-				return false
+		var err error
+		source, err = pins.entry(src)
+		if err != nil {
+			return err
+		}
+		if move {
+			// It stays open from here on, so install takes no other one.
+			entry, err := fmEntryID(pins[0])
+			if err != nil {
+				return err
 			}
-		} else {
-			if err := CopyFile(src, dest); err != nil {
-				return false
+			if err := checkCut(id, entry); err != nil {
+				return fmt.Errorf("%s: %w", src, err)
 			}
+		}
+		existing, err = pins.entry(dest.path)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}, false, pins.close) {
+		return fmStayed
+	}
+	defer pins.close()
+	if version && move {
+		return fmMoved // it was seen there just now
+	}
+	if existing != nil && !version {
+		switch fm.promptConflict(base) {
+		case 0:
+			// Even a queued quit can answer the question before its
+			// frame reaches the terminal. Report the cancellation and
+			// discard type-ahead just as Escape does during a file call.
+			fm.cancelled = true
+			fm.queued = nil
+			fm.fail("Paste cancelled.")
+			return fmStayed
+		case 1:
+			dest.replace = existing
+		case 2:
+			version = true
 		}
 	}
-	return true
+	outcome, _ := fm.moveJob("Paste", func(ctx context.Context) (fmOutcome, error) {
+		if version {
+			name, err := versionedPathContext(ctx, dest.path)
+			if err != nil {
+				return fmStayed, err
+			}
+			dest.path = name
+		}
+		if move {
+			return dest.install(ctx, src, source)
+		}
+		// Whatever a copy did, its source stayed. It counts only when all of
+		// it is done: a merge can have stopped in the middle.
+		if err := dest.copyEntry(ctx, src, source); err != nil {
+			return fmStayed, err
+		}
+		return fmMoved, nil
+	})
+	return outcome
 }
 
 // promptConflict asks the user how to handle a name conflict.
 // Returns 0=cancel, 1=overwrite, 2=version number.
 func (fm *FileManager) promptConflict(name string) int {
-	key, ok := fm.ask([]string{
+	lines := []string{
 		fmt.Sprintf(" \"%s\" already exists ", name),
 		"",
 		"  o  Overwrite",
 		"  v  Rename with version number",
 		"  Esc  Cancel",
-	})
+	}
+	key, ok := fm.ask(func() []string { return lines })
 	if !ok {
 		return 0
 	}
@@ -2338,9 +2569,9 @@ func (fm *FileManager) promptConflict(name string) int {
 	}
 }
 
-// versionedPath returns a path with a version number appended, e.g.
+// versionedPathContext returns a path with a version number appended, e.g.
 // "file.txt" -> "file (1).txt", "dir" -> "dir (1)".
-func versionedPath(dest string) string {
+func versionedPathContext(ctx context.Context, dest string) (string, error) {
 	dir := filepath.Dir(dest)
 	base := filepath.Base(dest)
 	ext := filepath.Ext(base)
@@ -2348,8 +2579,13 @@ func versionedPath(dest string) string {
 
 	for i := 1; ; i++ {
 		candidate := filepath.Join(dir, fmt.Sprintf("%s (%d)%s", stem, i, ext))
-		if _, err := os.Lstat(candidate); err != nil {
-			return candidate
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if _, err := os.Lstat(candidate); errors.Is(err, fs.ErrNotExist) {
+			return candidate, nil
+		} else if err != nil {
+			return "", err
 		}
 	}
 }
@@ -2361,32 +2597,85 @@ func versionedPath(dest string) string {
 func (fm *FileManager) deleteEntry() {
 	paths, missing := fm.targets()
 	defer fm.noteMissing(missing)
-	if len(paths) == 0 || !fm.promptDelete(paths) {
+	if len(paths) == 0 {
 		return
 	}
-	for _, p := range paths {
-		if err := TrashFile(p); err != nil {
-			fm.statusMsg = fmt.Sprintf("Trash: %s", err.Error())
-			break
+	// Retain identities across the confirmation, even if a watch reports
+	// a replacement with the same name while the question is on screen.
+	dir, parent := fm.currentDir, fm.listing.identity
+	before := make([]os.FileInfo, len(paths))
+	var pins fmPins
+	if !fm.doFileOp("Trash", func(ctx context.Context) error {
+		for i, p := range paths {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if filepath.Dir(p) == dir {
+				if err := (fmDestination{path: p, parent: parent}).checkParent(); err != nil {
+					return err
+				}
+			}
+			info, err := pins.entry(p)
+			if err != nil {
+				return err
+			}
+			before[i] = info
+		}
+		return nil
+	}, false, pins.close) {
+		return
+	}
+	defer pins.close()
+	if !fm.promptDelete(paths) || !fm.releasePreviewWatch() {
+		return
+	}
+	for i, p := range paths {
+		if outcome, ok := fm.moveJob("Trash", func(ctx context.Context) (fmOutcome, error) {
+			return fmTrash(ctx, p, before[i])
+		}); !ok {
+			if i > 0 {
+				fm.fail(fmt.Sprintf("Trashed %d of %d. %s", i, len(paths), fm.statusMsg))
+			}
+			if i > 0 || outcome != fmStayed {
+				fm.loadDirectory()
+			}
+			return
 		}
 	}
 	fm.loadDirectory()
-	fm.clampCursor()
-	fm.adjustScroll()
 }
 
 // promptDelete asks before entries go to the trash. Returns true if the
 // user confirms.
 func (fm *FileManager) promptDelete(paths []string) bool {
+	// For non-empty directories, show entry count
+	inside := 0
+	if len(paths) == 1 {
+		count, ok := fmWork(fm, func(context.Context) int {
+			info, err := os.Lstat(paths[0])
+			if err != nil || !info.IsDir() {
+				return 0
+			}
+			subEntries, _ := os.ReadDir(paths[0])
+			return len(filterIgnoredFileManagerEntries(subEntries))
+		})
+		if !ok {
+			return false
+		}
+		inside = count
+	}
+	key, ok := fm.ask(func() []string { return fm.deleteLines(paths, inside) })
+	return ok && answerRune(key) == 'y'
+}
+
+// deleteLines are the lines of the question before entries go to the trash.
+// inside is how many entries a single directory holds.
+func (fm *FileManager) deleteLines(paths []string, inside int) []string {
 	var lines []string
 	if len(paths) == 1 {
 		lines = append(lines, fmt.Sprintf(" Delete \"%s\"? ", filepath.Base(paths[0])))
-		// For non-empty directories, show entry count
-		if subEntries, err := os.ReadDir(paths[0]); err == nil {
-			subEntries = filterIgnoredFileManagerEntries(subEntries)
-			if len(subEntries) > 0 {
-				lines = append(lines, fmt.Sprintf(" (directory with %d entries) ", len(subEntries)))
-			}
+		if inside > 0 {
+			lines = append(lines, fmt.Sprintf(" (directory with %d entries) ", inside))
 		}
 	} else {
 		lines = append(lines, fmt.Sprintf(" Delete %d entries? ", len(paths)))
@@ -2403,116 +2692,20 @@ func (fm *FileManager) promptDelete(paths []string) bool {
 	lines = append(lines, "")
 	lines = append(lines, "  y  Confirm")
 	lines = append(lines, "  Esc  Cancel")
-
-	key, ok := fm.ask(lines)
-	return ok && answerRune(key) == 'y'
+	return lines
 }
 
 // Bookmarks
 
-const bookmarksFileName = "fm_bookmarks"
-
-func bookmarksFilePath() (string, error) {
-	dir, err := GetHistoryDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, bookmarksFileName), nil
-}
-
-func loadBookmarks() map[byte]string {
-	bookmarks := make(map[byte]string)
-	path, err := bookmarksFilePath()
-	if err != nil {
-		return bookmarks
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return bookmarks
-	}
-	for _, line := range strings.Split(string(data), "\n") {
-		if len(line) >= 3 && line[1] == ' ' {
-			bookmarks[line[0]] = line[2:]
-		}
-	}
-	return bookmarks
-}
+// bookmarkKeys are the keys a bookmark can have, in the order they are
+// listed.
+const bookmarkKeys = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 func isBookmarkChar(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 // Clipboard
-
-const clipboardFileName = "fm_clipboard"
-
-func clipboardFilePath() (string, error) {
-	dir, err := GetHistoryDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(dir, clipboardFileName), nil
-}
-
-func loadClipboard() ([]string, []string) {
-	path, err := clipboardFilePath()
-	if err != nil {
-		return nil, nil
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, nil
-	}
-	trimmed := strings.TrimRight(string(data), "\n")
-	if trimmed == "" {
-		return nil, nil
-	}
-	clipboard := newClipboardLists(nil, nil)
-	dirty := false
-	for line := range strings.SplitSeq(trimmed, "\n") {
-		op, path, found := strings.Cut(line, "\t")
-		if !found || path == "" || (op != "cut" && op != "copy") {
-			dirty = true
-			continue
-		}
-		clipboard.add(op, path)
-	}
-	cutPaths, copyPaths := clipboard.lists()
-	if dirty {
-		_ = saveClipboard(cutPaths, copyPaths)
-	}
-	return cutPaths, copyPaths
-}
-
-func saveClipboard(cutPaths []string, copyPaths []string) error {
-	if len(cutPaths) == 0 && len(copyPaths) == 0 {
-		return clearClipboard()
-	}
-	path, err := clipboardFilePath()
-	if err != nil {
-		return err
-	}
-	var sb strings.Builder
-	for _, p := range cutPaths {
-		sb.WriteString("cut\t")
-		sb.WriteString(p)
-		sb.WriteByte('\n')
-	}
-	for _, p := range copyPaths {
-		sb.WriteString("copy\t")
-		sb.WriteString(p)
-		sb.WriteByte('\n')
-	}
-	return os.WriteFile(path, []byte(sb.String()), 0644)
-}
-
-func clearClipboard() error {
-	path, err := clipboardFilePath()
-	if err != nil {
-		return err
-	}
-	return os.Remove(path)
-}
 
 // pathSet is a set of paths that keeps the order they were added in.
 // Adding, taking out and looking up a path take no scan of the set.
@@ -2526,6 +2719,11 @@ type pathSet struct {
 
 func (s *pathSet) has(path string) bool {
 	_, ok := s.at[path]
+	return ok
+}
+
+func (s *pathSet) hasBytes(path []byte) bool {
+	_, ok := s.at[string(path)]
 	return ok
 }
 
@@ -2599,50 +2797,4 @@ func (c *clipboardLists) add(op string, path string) {
 // lists gives the cut and copy lists, in the order their paths were added.
 func (c *clipboardLists) lists() ([]string, []string) {
 	return c.cut.list(), c.copy.list()
-}
-
-// addClipboardPaths adds paths to the cut or the copy list, reading and
-// writing the clipboard once.
-func addClipboardPaths(op string, paths []string) error {
-	if len(paths) == 0 {
-		return nil
-	}
-	clipboard := newClipboardLists(loadClipboard())
-	for _, p := range paths {
-		clipboard.add(op, p)
-	}
-	return saveClipboard(clipboard.lists())
-}
-
-func saveBookmarks(bookmarks map[byte]string) error {
-	path, err := bookmarksFilePath()
-	if err != nil {
-		return err
-	}
-	var sb strings.Builder
-	for c := byte('0'); c <= '9'; c++ {
-		if dir, ok := bookmarks[c]; ok {
-			sb.WriteByte(c)
-			sb.WriteByte(' ')
-			sb.WriteString(dir)
-			sb.WriteByte('\n')
-		}
-	}
-	for c := byte('a'); c <= 'z'; c++ {
-		if dir, ok := bookmarks[c]; ok {
-			sb.WriteByte(c)
-			sb.WriteByte(' ')
-			sb.WriteString(dir)
-			sb.WriteByte('\n')
-		}
-	}
-	for c := byte('A'); c <= 'Z'; c++ {
-		if dir, ok := bookmarks[c]; ok {
-			sb.WriteByte(c)
-			sb.WriteByte(' ')
-			sb.WriteString(dir)
-			sb.WriteByte('\n')
-		}
-	}
-	return os.WriteFile(path, []byte(sb.String()), 0644)
 }

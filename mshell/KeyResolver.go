@@ -485,6 +485,7 @@ type keymap[E keyBinding] struct {
 	kind    *keymapKind[E]
 	entries []E
 	tries   []bindingTrie[E]
+	version int // changes with the bindings
 }
 
 // ready sets the keymap up as kind on first use, with its defaults added
@@ -504,6 +505,7 @@ func (k *keymap[E]) ready(state *EvalState, kind *keymapKind[E]) *keymap[E] {
 // recompute works out which bindings are inert, and builds each mode's
 // trie of the bindings in force.
 func (k *keymap[E]) recompute() {
+	k.version++
 	recomputeInert(k.entries)
 	for m := range k.tries {
 		k.tries[m].build(k.entries, uint8(m))

@@ -21,24 +21,6 @@ func (e testDirEntry) IsDir() bool                { return e.isDir }
 func (e testDirEntry) Type() fs.FileMode          { return 0 }
 func (e testDirEntry) Info() (fs.FileInfo, error) { return nil, nil }
 
-// A path added goes after those already in its list, once, and leaves the
-// other list.
-func TestClipboardListsAdd(t *testing.T) {
-	c := newClipboardLists([]string{"/a", "/b"}, []string{"/x"})
-	for _, add := range []struct{ op, path string }{
-		{"copy", "/a"}, {"cut", "/c"}, {"cut", "/b"}, {"copy", "/d"}, {"cut", "/a"}, {"cut", "/x"},
-	} {
-		c.add(add.op, add.path)
-	}
-	cut, copied := c.lists()
-	if want := []string{"/b", "/c", "/a", "/x"}; !reflect.DeepEqual(cut, want) {
-		t.Errorf("cut %v, want %v", cut, want)
-	}
-	if want := []string{"/d"}; !reflect.DeepEqual(copied, want) {
-		t.Errorf("copy %v, want %v", copied, want)
-	}
-}
-
 // A pathSet keeps its order and finds its paths after squeezing out the
 // gaps that removals leave.
 func TestPathSetRemove(t *testing.T) {
@@ -63,27 +45,17 @@ func TestPathSetRemove(t *testing.T) {
 	}
 }
 
-// Reading the clipboard drops lines that are not an op and a path, and
-// writes the file back without them.
-func TestLoadClipboardDropsBadLines(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	path, err := clipboardFilePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	os.WriteFile(path, []byte("cut\t/a\n\nbad\t/b\ncopy\t/a\nno tab\ncut\t\ncopy\t/c\ncut\t/d\ncut\t/d\n"), 0644)
-	cut, copied := loadClipboard()
-	if !reflect.DeepEqual(cut, []string{"/d"}) || !reflect.DeepEqual(copied, []string{"/a", "/c"}) {
-		t.Fatalf("cut %v, copy %v", cut, copied)
-	}
-	data, _ := os.ReadFile(path)
-	if want := "cut\t/d\ncopy\t/a\ncopy\t/c\n"; string(data) != want {
-		t.Errorf("file %q, want %q", data, want)
+// The clipboard's file is read without the lines that are not an op and a
+// path. A path goes after those already in its list, once, and leaves the
+// other list.
+func TestParseClipboard(t *testing.T) {
+	c := &fmContents{}
+	parseClipboard(c, "cut\t/a\n\nbad\t/b\ncopy\t/a\nno tab\ncut\t\ncopy\t/c\ncut\t/d\ncut\t/d\ncut\t/e\ncut\t/a\ncut\t/d\n")
+	if got, want := clipboardText(c), "cut\t/d\ncut\t/e\ncut\t/a\ncopy\t/c\n"; got != want {
+		t.Errorf("%q, want %q", got, want)
 	}
 }
 
-// Cutting a large selection reads and writes the clipboard once, not once
-// for each entry.
 func BenchmarkClipboardAddSelection(b *testing.B) {
 	b.Setenv("XDG_DATA_HOME", b.TempDir())
 	dir := b.TempDir()
@@ -91,9 +63,9 @@ func BenchmarkClipboardAddSelection(b *testing.B) {
 		os.WriteFile(filepath.Join(dir, "file"+strconv.Itoa(i)), nil, 0644)
 	}
 	fm := &FileManager{rows: 20, cols: 80, currentDir: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
 	for b.Loop() {
-		clearClipboard()
+		fm.share.edit(shareEdit{kind: shareEditClear})
 		fm.invertSelection()
 		fm.clipboardAdd("cut")
 	}
@@ -230,7 +202,7 @@ func TestFormatColumnSize(t *testing.T) {
 		{1 << 62, "4.0E"},
 	}
 	for _, c := range cases {
-		got := formatColumnSize(c.size)
+		got := string(appendColumnSize(nil, c.size))
 		if got != c.want {
 			t.Errorf("formatColumnSize(%d) = %q, want %q", c.size, got, c.want)
 		}
@@ -243,7 +215,7 @@ func TestFormatColumnSize(t *testing.T) {
 func TestSizeColorDiffersByUnit(t *testing.T) {
 	seen := map[string]string{}
 	for _, size := range []string{"556", "5.4K", "12M", "3.0G", "1.0T"} {
-		color := sizeColor(size)
+		color := sizeColor([]byte(size))
 		if other, ok := seen[color]; ok {
 			t.Errorf("sizeColor(%q) = sizeColor(%q)", size, other)
 		}
@@ -262,7 +234,8 @@ func TestRenderSelectedDirectoryKeepsHighlightColor(t *testing.T) {
 	}
 	defer out.Close()
 	fm := &FileManager{rows: 5, cols: 80, currentDir: dir, ttyOut: out}
-	fm.loadDirectory()
+	loadTestListing(fm)
+	finishTestSizes(fm)
 	fm.render()
 	data, err := os.ReadFile(out.Name())
 	if err != nil {
@@ -291,10 +264,11 @@ func TestEntrySize(t *testing.T) {
 		t.Fatal(err)
 	}
 	fm := &FileManager{rows: 20, cols: 200, currentDir: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
+	finishTestSizes(fm)
 	got := map[string]string{}
 	for _, entry := range fm.entries {
-		got[entry.Name()] = fm.entrySize(entry)
+		got[entry.Name()] = string(fm.appendEntrySize(nil, entry))
 	}
 	want := map[string]string{"a.txt": "2.0K", "sub": ""}
 	if !reflect.DeepEqual(got, want) {
@@ -334,6 +308,7 @@ func TestEnterSelectedWindowsVolumeSwitchesCurrentDirectory(t *testing.T) {
 	}
 
 	fm.enterSelected()
+	finishTestListing(fm)
 
 	if fm.currentDir != `F:\` {
 		t.Fatalf("currentDir = %q, want %q", fm.currentDir, `F:\`)
@@ -343,31 +318,48 @@ func TestEnterSelectedWindowsVolumeSwitchesCurrentDirectory(t *testing.T) {
 	}
 }
 
+// Unit fixtures have no event loop. Explicitly deliver the reads that
+// would normally arrive as the user browses.
+func loadTestListing(fm *FileManager) {
+	fm.loadDirectory()
+	finishTestListing(fm)
+}
+
+func finishTestListing(fm *FileManager) {
+	for fm.listing.reading[fm.listing.dir] && fm.listing.held == nil && fm.listing.readDir == nil {
+		fm.takeListing(<-fm.listing.done)
+	}
+}
+
+func finishTestSizes(fm *FileManager) {
+	fm.scheduleSizes()
+	for fm.sizes.active != 0 {
+		fm.takeSizes(<-fm.sizes.done)
+	}
+}
+
 // feedInput gives the file manager each chunk as one read, and handles its
 // input until the input ends. It reports whether a binding quit.
 func feedInput(fm *FileManager, chunks ...string) bool {
 	fm.input = &StdinReaderState{array: make([]byte, 1024), read: chunkReads(chunks...)}
-	for !fm.handleNextInput() {
+	for {
+		token, err := fm.nextToken()
+		if err != nil || fm.handleToken(token) {
+			break
+		}
+		finishTestListing(fm)
 	}
 	return fm.quit
 }
 
 func TestHandleInputIgnoresLateTerminalReplies(t *testing.T) {
-	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	clipboard, err := clipboardFilePath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(clipboard, []byte("copy\t/some/file\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-
 	fm := &FileManager{
 		rows:      20,
 		cols:      80,
 		entries:   []os.DirEntry{testDirEntry{name: "a"}, testDirEntry{name: "b"}, testDirEntry{name: "c"}},
 		statusMsg: "keep me",
 	}
+	fm.share.edit(shareEdit{kind: shareEditCopy, paths: []string{"/some/file"}})
 
 	// The replies to the startup queries, as Windows Terminal sends them,
 	// arriving after startup stopped waiting.
@@ -379,8 +371,8 @@ func TestHandleInputIgnoresLateTerminalReplies(t *testing.T) {
 	if fm.statusMsg != "keep me" {
 		t.Fatalf("status message changed to %q", fm.statusMsg)
 	}
-	if _, err := os.Stat(clipboard); err != nil {
-		t.Fatalf("clipboard was cleared: %v", err)
+	if fm.share.contents.clipboard.copy.len() != 1 {
+		t.Fatal("clipboard was cleared")
 	}
 
 	// Keys after the replies still work.
@@ -429,25 +421,23 @@ func TestDirectorySummary(t *testing.T) {
 		t.Fatal(err)
 	}
 	fm := &FileManager{rows: 20, cols: 200, currentDir: dir}
-	fm.loadDirectory()
+	loadTestListing(fm)
 
 	// Outside Windows, sizes cost a stat call each, so the total waits until
 	// every file has been drawn.
 	if runtime.GOOS != "windows" {
-		if got, want := fm.directorySummary(), "1 directory, 2 files"; got != want {
+		if got, want := string(fm.appendDirectorySummary(nil)), "1 directory, 2 files"; got != want {
 			t.Fatalf("summary before drawing = %q, want %q", got, want)
 		}
 	}
-	for _, entry := range fm.entries {
-		fm.entrySize(entry)
-	}
-	if got, want := fm.directorySummary(), "1 directory, 2 files, 2.0 KiB"; got != want {
+	finishTestSizes(fm)
+	if got, want := string(fm.appendDirectorySummary(nil)), "1 directory, 2 files, 2.0 KiB"; got != want {
 		t.Fatalf("summary = %q, want %q", got, want)
 	}
 
 	fm.currentDir = t.TempDir()
-	fm.loadDirectory()
-	if got, want := fm.directorySummary(), "empty directory"; got != want {
+	loadTestListing(fm)
+	if got, want := string(fm.appendDirectorySummary(nil)), "empty directory"; got != want {
 		t.Fatalf("empty summary = %q, want %q", got, want)
 	}
 }
@@ -463,7 +453,8 @@ func TestRenderShowsDirectorySummary(t *testing.T) {
 	}
 	defer out.Close()
 	fm := &FileManager{rows: 5, cols: 200, currentDir: dir, ttyOut: out}
-	fm.loadDirectory()
+	loadTestListing(fm)
+	finishTestSizes(fm)
 	fm.render()
 	data, err := os.ReadFile(out.Name())
 	if err != nil {

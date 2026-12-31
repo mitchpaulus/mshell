@@ -202,6 +202,7 @@ const promptTimeout = 3 * time.Second
 // evalCancel stops an evaluation from another goroutine. The evaluator
 // stops before its next item, and a process it is waiting on is killed.
 type evalCancel struct {
+	interruptIO bool // allow a file manager binding to abandon a slow system call
 	requested atomic.Bool
 	done      chan struct{}
 	once      sync.Once
