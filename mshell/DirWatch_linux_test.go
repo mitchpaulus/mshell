@@ -4,6 +4,7 @@ import (
 	"sync/atomic"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -45,9 +46,12 @@ func TestFmGrowingFile(t *testing.T) {
 	var reads atomic.Int32
 	x := startFmTerminalWith(t, func(dir string) ([]os.DirEntry, error) {
 		reads.Add(1)
-		return readFmDirectory(dir)
-	}, "", 12, 80, "a.log", "b")
-	x.waitFrame("the sizes", has("2 files, 6 B"))
+		entries, err := readFmDirectory(dir)
+		return slices.DeleteFunc(entries, func(e os.DirEntry) bool { return e.Name() == "unwatched" }), err
+	}, "", 12, 80, "a.log", "b", "unwatched")
+	// The first frame can show the listing from before the watch, which has
+	// three files. A write before the watched one is in is read again.
+	x.waitFrame("the watched listing", has("2 files, 6 B"))
 	before := reads.Load()
 	x.must(os.WriteFile(x.path("a.log"), make([]byte, 3000), 0644))
 	x.waitFrame("the new size", has("2.9 KiB"))
