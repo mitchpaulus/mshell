@@ -662,14 +662,16 @@ func (s *TermState) commandStyleSpansInto(dst []styleSpan, command SourceText) [
 	tokens := s.lineTokens.get(command)
 	if s.lineTokens.errAt >= 0 { return dst }
 
-	commandLiteralIndex := -1
-	firstTokenIsBinary := false
-	if s.context.Pbm != nil {
-		commandLiteralIndex = s.commandLiteralTokenIndex(tokens)
-		_, firstTokenIsBinary = s.isFirstTokenBinary(tokens)
-	}
+	seenFirst, commandLine := false, false
 	var offset ByteOffset
-	for i, t := range tokens {
+	for i := range tokens {
+		t := &tokens[i]
+		isCommand := false
+		if !seenFirst && t.Type != WHITESPACE && t.Type != LINECOMMENT {
+			seenFirst = true
+			commandLine = s.isSimpleCliCommand(t.Type, t.Lexeme)
+			isCommand = commandLine
+		}
 		var sgr string
 		switch t.Type {
 		case STRING, SINGLEQUOTESTRING, FORMATSTRING, FORMATSTRINGSTART, FORMATSTRINGMID, FORMATSTRINGEND, RUNE: sgr = "\033[31m"
@@ -681,18 +683,11 @@ func (s *TermState) commandStyleSpansInto(dst []styleSpan, command SourceText) [
 		case VARSTORE, ENVSTORE: sgr = "\033[32m"
 		case VARRETRIEVE, ENVRETREIVE, ENVCHECK: sgr = "\033[33m"
 		case LITERAL:
-			underline := false
-			if firstTokenIsBinary {
-				if _, ok := BuiltInList[t.Lexeme]; ok || IsDefinitionDefined(t.Lexeme, s.stdLibDefs) { underline = true }
+			if commandLine && !isCommand {
+				if _, ok := BuiltInList[t.Lexeme]; ok || IsDefinitionDefined(t.Lexeme, s.stdLibDefs) { sgr = "\033[4m" }
 			}
-			if i == commandLiteralIndex {
-				sgr = "\033[4;34m"
-			} else if underline {
-				sgr = "\033[4m"
-			}
-		default:
-			if i == commandLiteralIndex { sgr = "\033[4;34m" }
 		}
+		if isCommand { sgr = "\033[4;34m" }
 		end := offset + ByteOffset(len(t.Lexeme))
 		if sgr != "" { dst = append(dst, styleSpan{Start: offset, End: end, SGR: sgr}) }
 		offset = end

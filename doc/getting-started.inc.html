@@ -341,6 +341,13 @@ Commands, built-ins and definitions are left as they are.
 In a list literal, where a string is always quoted, a completed file or argument is quoted whatever its text.
 </p>
 
+<p>
+At the start of an interactive line, a path in backticks runs as a command if it contains a directory separator and points to an executable regular file.
+For example, <code>`./my tool` --help</code> runs the local program, while <code>`my tool`</code> pushes a path onto the stack even if the file is executable.
+Directories and non-executable files also stay paths.
+On Windows, both <code>/</code> and <code>\</code> count as separators, and mshell recognizes <code>.exe</code>, <code>.com</code>, <code>.cmd</code>, <code>.bat</code> and <code>.msh</code>.
+</p>
+
 <h1 id="getting-started-key-bindings">Key bindings <a class="section-link" href="#getting-started-key-bindings" aria-label="Permalink">§</a> <a class="back-to-top" href="#getting-started-top">Back to top</a></h1>
 
 <p>
